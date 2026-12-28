@@ -93,41 +93,37 @@ async function main(): Promise<number> {
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
     page.on("console", (message) => {
-      if (message.type() === "error" && !/favicon/i.test(message.text())) {
+      if (message.type() === "error" && !/favicon|ERR_TUNNEL|fonts\.googleapis|fonts\.gstatic/i.test(message.text())) {
         errors.push(`console: ${message.text()}`);
       }
     });
 
     await page.goto(`http://127.0.0.1:${server.port}/`, { waitUntil: "domcontentloaded" });
-    await page.getByRole("heading", { level: 1 }).filter({ hasText: "KRONOS" }).waitFor();
-    // Simplify: Call tab first — one decision card + one headline record.
-    await page.waitForSelector("#kronos-call", { timeout: 20_000 });
-    const callBody = await page.locator("#kronos-call").innerText();
-    for (const text of ["Lifetime record:", "One headline, all eras pooled"]) {
-      if (!callBody.includes(text)) throw new Error(`#kronos-call did not contain: ${text}`);
+    // Space exact UI: Call tab first — decision card, Quiet Zone on the
+    // first page, pooled headline labeled only "Record".
+    await page.waitForSelector("#kronos-first", { timeout: 30_000 });
+    const callBody = await page.locator("main").innerText();
+    for (const text of ["KRONOS", "QUIET ZONE", "RECORD", "Since creation"]) {
+      if (!callBody.includes(text)) throw new Error(`Call tab did not contain: ${text}\n---\n${callBody.slice(0, 1200)}`);
     }
-    if (await page.locator("#kronos-brain").count()) {
-      throw new Error("Brain panel should be behind More, not on the Call tab");
+    if (await page.locator("#kronos-brain").isVisible().catch(() => false)) {
+      throw new Error("Brain fold should be behind More, not visible on Call");
     }
 
-    // History tab: latest calls + full audit preserved.
+    // History tab: call-by-call rows + exports preserved.
     await page.getByRole("tab", { name: "History", exact: true }).click();
-    await page.waitForSelector("#kronos-audit", { timeout: 20_000 });
-    const auditBody = await page.locator("#kronos-audit").innerText();
-    if (!auditBody.includes("FULL HISTORY · AUDIT")) throw new Error("#kronos-audit did not contain: FULL HISTORY · AUDIT");
+    await page.waitForSelector("#kronos-history", { timeout: 20_000 });
+    const historyBody = await page.locator("#kronos-history").innerText();
+    if (!historyBody.includes("Export JSON")) throw new Error("#kronos-history did not contain: Export JSON");
 
-    // More tab: eras/books/shadows/brain/evidence/alerts breakdowns.
+    // More tab: record/brain/shadow folds present.
     await page.getByRole("tab", { name: "More", exact: true }).click();
     await page.waitForSelector("#kronos-brain", { timeout: 20_000 });
     const checks: Array<[string, string]> = [
-      ["#kronos-record", "RECORD BREAKDOWN"],
+      ["#kronos-record", "THE RECORD"],
       ["#kronos-brain", "THE 29 FACTORS"],
-      ["#kronos-evidence", "FEED HEALTH · EVIDENCE SCORECARDS"],
-      ["#kronos-evidence", "CALIBRATION · UNCERTAINTY SCORECARD"],
-      ["#kronos-evidence", "EDGE CONFIDENCE · VS SIMPLE BASELINES"],
-      ["#kronos-evidence", "FACTOR SCOREBOARD"],
-      ["#kronos-evidence", "Kalshi open market"],
-      ["#kronos-alerts", "ALERTS · THIS DEVICE"],
+      ["#kronos-shadows", "SHADOWS"],
+      ["#kronos-more", "NOTES"],
     ];
     for (const [selector, text] of checks) {
       const body = await page.locator(selector).innerText();
@@ -136,10 +132,10 @@ async function main(): Promise<number> {
 
     // Back to Call: decision card again.
     await page.getByRole("tab", { name: "Call", exact: true }).click();
-    await page.waitForSelector("#kronos-call", { timeout: 20_000 });
+    await page.waitForSelector("#kronos-first", { timeout: 20_000 });
     if (errors.length) throw new Error(`Browser errors:\n${errors.join("\n")}`);
 
-    console.log("Browser smoke test passed: Call decision card + headline, History audit, More breakdowns, tab navigation worked, no console errors.");
+    console.log("Browser smoke test passed: Space exact Call/Quiet/Record, History exports, More folds, tab navigation, no console errors.");
     return 0;
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
