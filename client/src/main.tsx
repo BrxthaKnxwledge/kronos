@@ -1,9 +1,44 @@
 import { spaceQueryClient } from "@hatch/space-sdk/client";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { StrictMode } from "react";
+import { Component, StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
+
+// Error boundary (K-BUG-37): one malformed field must not white-screen
+// the whole app including the record. Plain-language fallback + retry.
+class KronosErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  override componentDidCatch(error: unknown) {
+    console.error("[kronos] render failed", error);
+  }
+  override render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div style={{ padding: "3rem 1.25rem", textAlign: "center", fontFamily: "ui-monospace, monospace" }}>
+        <p style={{ fontWeight: 700 }}>⚠ Kronos hit a display error.</p>
+        <p style={{ marginTop: "0.75rem", lineHeight: 1.5 }}>
+          Your record and history are stored safely on the server — nothing was lost or changed.
+          Reloading usually clears this.
+        </p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          style={{
+            marginTop: "1.25rem", minHeight: "3rem", padding: "0.5rem 1.25rem",
+            borderRadius: "0.5rem", border: "1px solid currentColor",
+            background: "transparent", color: "inherit", fontWeight: 700, cursor: "pointer",
+          }}
+        >
+          ⟳ Reload Kronos
+        </button>
+      </div>
+    );
+  }
+}
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {
@@ -35,7 +70,7 @@ createRoot(rootEl).render(
   <StrictMode>
     <QueryClientProvider client={spaceQueryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
-        <App />
+        <KronosErrorBoundary><App /></KronosErrorBoundary>
       </div>
     </QueryClientProvider>
   </StrictMode>,

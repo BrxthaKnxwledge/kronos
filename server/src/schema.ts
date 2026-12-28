@@ -180,6 +180,9 @@ export const radarShadowLog = sqliteTable("radar_shadow_log", {
   brainUncappedProbUp: real("brain_uncapped_prob_up"),
   brainCappedProbUp: real("brain_capped_prob_up"),
   marketMidUp: real("market_mid_up"),
+  // Gate E2 (migration 0021): same-instant executable asks, percent.
+  marketAskUp: real("market_ask_up"),
+  marketAskDown: real("market_ask_down"),
   shadow12Agreeing: integer("shadow12_agreeing"),
   shadow12Available: integer("shadow12_available"),
   result: text("result", { enum: ["UP", "DOWN"] }),
@@ -343,6 +346,10 @@ export const methodologyShadowLog = sqliteTable("methodology_shadow_log", {
   brainProbUp: real("brain_prob_up"),
   brainUncappedProbUp: real("brain_uncapped_prob_up"),
   marketMidUp: real("market_mid_up"),
+  // Gate E2 (migration 0021): same-instant executable asks, percent;
+  // pre-E2 rows stay null/unpriced, never backfilled or derived 100-up.
+  marketAskUp: real("market_ask_up"),
+  marketAskDown: real("market_ask_down"),
   detailJson: text("detail_json"),
   result: text("result", { enum: ["UP", "DOWN"] }),
   voidedAt: integer("voided_at", { mode: "timestamp_ms" }),

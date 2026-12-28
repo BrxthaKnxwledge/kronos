@@ -53,15 +53,12 @@ describe("fix 1: both eras labeled, separate, never pooled", () => {
 
   test("era lines behind More; Call headline pooling disclosed, no pooled ALL-TIME", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
-    expect(app).toContain("Methodology A era (new, from 2026-12-28)");
-    expect(app).toContain("Prior kronos29 (separate, never pooled)");
-    expect(app).toContain("no prior kronos29 rows in this standalone record");
+    // Space exact UI: pooled headline labeled only "Record", era/book
+    // breakdowns separate behind More.
+    expect(app).toContain("<h2>Record</h2>");
+    expect(app).toContain("entire record since creation, all eras and cohorts pooled");
     expect(app).not.toContain("ALL-TIME ");
-    // Simplify: one headline on Call, pooling stated in its own label;
-    // the separate era lines render only inside the More tab.
-    expect(app).toContain("One headline, all eras pooled");
-    expect(app.indexOf('tab === "more"')).toBeLessThan(app.indexOf("<EraRecordLines"));
-    expect(app.split("<EraRecordLines").length - 1).toBe(1);
+    expect(app.indexOf('tab !== "more"')).toBeLessThan(app.indexOf("Books breakdown (separate lines"));
   });
 });
 
@@ -170,8 +167,8 @@ describe("fix 4: proxy label — locked-print estimate, not official BRTI", () =
   });
   test("UI/docs surfaces carry the label", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
-    expect(app).toContain("SPOT MEDIAN (BRTI PROXY)");
-    expect(app).toContain("not official BRTI; grading uses official Kalshi settlement only");
+    expect(app).toContain("proxy/estimate, not official BRTI");
+    expect(app).toContain("Grading uses official Kalshi/CF Benchmarks settlement only");
     expect(app).not.toContain("BRTI APPROX (MEDIAN)");
   });
 });
@@ -188,7 +185,8 @@ describe("fix 5: Quiet counter pass every minute + missed-flip qualifier", () =>
     expect(QUIET_COUNTER_MISSED_FLIP_LABEL).toContain("every minute");
     expect(QUIET_COUNTER_MISSED_FLIP_LABEL).toContain("can be missed");
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
-    expect(app).toContain("a Quiet flip that starts and ends between passes can be missed");
+    const adapter = readFileSync(new URL("../../client/src/spaceState.ts", import.meta.url), "utf8");
+    expect(adapter).toContain("flips between server passes can be missed");
   });
 });
 

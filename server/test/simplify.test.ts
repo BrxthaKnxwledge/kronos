@@ -22,54 +22,44 @@ describe("simplify: Call | History | More tabs", () => {
   });
 
   test("one decision card; duplicate call panels gone", () => {
-    expect(app.split('aria-label="Decision card"').length - 1).toBe(2); // live + unavailable fallback
+    expect(app.split("<MergedDecisionCard").length - 1).toBe(1); // one decision card (Space exact mock)
     expect(app).not.toContain("Decision cockpit");
-    expect(app).not.toContain('title="⧗ SIGNAL"');
-    expect(app).not.toContain('title="CONFIDENCE"');
-    expect(app).not.toContain('title="LIVE TELEMETRY"');
-    expect(app).not.toContain('title="ORDER FLOW"');
+    // Space exact UI: detail panels exist only behind More fold.
+    const moreAt = app.indexOf('tab !== "more"');
+    expect(app.indexOf('title="⧗ SIGNAL"')).toBeGreaterThan(moreAt);
+    expect(app.indexOf('title="CONFIDENCE"')).toBeGreaterThan(moreAt);
     expect(app).not.toContain("StickyCallBar");
   });
 });
 
 describe("simplify: one headline lifetime record", () => {
   test("headline shows right, wrong (losses), and $5 with trade W-L", () => {
-    expect(app).toContain("Lifetime record:");
-    expect(app).toContain("{r.right}R");
-    expect(app).toContain("{r.wrong}W");
-    expect(app).toContain("· $5 ");
-    expect(app).toContain("{r.tradeWins}–{r.tradeLosses} on {r.trades} trades");
+    expect(app).toContain("<h2>Record</h2>");
+    expect(app).toContain("d.record.allEpochs.right}W");
+    expect(app).toContain("d.record.allEpochs.wrong}L");
+    expect(app).toContain("Since creation · {d.record.allEpochs.trades} trades");
   });
 
   test("pooling is disclosed, never silent; scope is on-time official settlement", () => {
-    expect(app).toContain(
-      "One headline, all eras pooled — on-time minute-5 calls only, graded on official settlement, losses included.",
-    );
-    expect(app).toContain("Era, book, and shadow breakdowns stay separate in More, never pooled there.");
+    expect(app).toContain("entire record since creation, all eras and cohorts pooled (losses + $5 book)");
+    expect(app).toContain("breakdowns below stay separate by era/cohort/book");
   });
 
   test("era/book lines render once, inside More only", () => {
-    const moreAt = app.indexOf('tab === "more"');
+    const moreAt = app.indexOf('tab !== "more"');
     expect(moreAt).toBeGreaterThan(-1);
-    expect(app.split("<EraRecordLines").length - 1).toBe(1);
-    expect(app.split("<BookRecordLines").length - 1).toBe(1);
-    expect(app.indexOf("<EraRecordLines")).toBeGreaterThan(moreAt);
-    expect(app.indexOf("<BookRecordLines")).toBeGreaterThan(moreAt);
-    // Shadows (radar/methodology) also live behind More.
-    expect(app.indexOf("<FlipPanel")).toBeGreaterThan(moreAt);
-    expect(app).toContain("Breakdowns and shadows live here — eras, books, and every shadow stay separate, never pooled.");
+    expect(app.indexOf("Books breakdown (separate lines")).toBeGreaterThan(moreAt);
+    expect(app.indexOf("Weight-0 evidence panels")).toBeGreaterThan(moreAt);
   });
 });
 
 describe("simplify: history preserved + Pages banner retained", () => {
   test("History tab keeps latest calls, full audit, and exports", () => {
-    const historyAt = app.indexOf('tab === "history"');
-    const moreAt = app.indexOf('tab === "more"');
+    const historyAt = app.indexOf('tab !== "history"');
+    const moreAt = app.indexOf('tab !== "more"');
     expect(historyAt).toBeGreaterThan(-1);
-    expect(app.indexOf('title="HISTORY · LATEST CALLS"')).toBeGreaterThan(historyAt);
-    expect(app.indexOf('title="HISTORY · LATEST CALLS"')).toBeLessThan(moreAt);
-    expect(app.indexOf("<AuditPanel")).toBeGreaterThan(historyAt);
-    expect(app.indexOf("<AuditPanel")).toBeLessThan(moreAt);
+    expect(app.indexOf("<HistoryPanel")).toBeGreaterThan(historyAt);
+    expect(app.indexOf("<HistoryPanel")).toBeLessThan(moreAt);
     expect(app).toContain("Export JSON");
     expect(app).toContain("Export CSV");
   });

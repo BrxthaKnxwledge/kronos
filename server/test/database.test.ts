@@ -91,7 +91,7 @@ describe("SQLite migrations", () => {
       ]));
 
       const migrationsResult = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsResult.rows[0]?.n)).toBe(20);
+      expect(Number(migrationsResult.rows[0]?.n)).toBe(21);
 
       await opened.db.insert(schema.windows).values({
         ticker: "KXBTC15M-PERSIST-00",
@@ -106,7 +106,7 @@ describe("SQLite migrations", () => {
       const rows = await opened.db.select().from(schema.windows);
       expect(rows.map((r) => r.ticker)).toEqual(["KXBTC15M-PERSIST-00"]);
       const migrationsAgain = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsAgain.rows[0]?.n)).toBe(20);
+      expect(Number(migrationsAgain.rows[0]?.n)).toBe(21);
     } finally {
       try { opened.client.close(); } catch { /* already closed */ }
       await rm(tempDir, { recursive: true, force: true });

@@ -287,7 +287,7 @@ export function createActionTable(): ActionTable {
 
 // The action handlers only use ctx.db and ctx.invalidateQueries. Fill the rest
 // of Ctx with no-op / unavailable stubs so the same handlers run unchanged.
-function createStandaloneCtx(db: AppDb): Ctx {
+function createStandaloneCtx(db: AppDb, isOwner = false): Ctx {
   const unavailable = (what: string): never => {
     throw new Error(`${what} is not available in the standalone server.`);
   };
@@ -296,6 +296,10 @@ function createStandaloneCtx(db: AppDb): Ctx {
   });
   return {
     slug: "kronos",
+    // Authenticated standalone requests are the owner (Basic auth gate
+    // runs before action dispatch); unauthenticated local mode and the
+    // scheduler are not, so owner-only actions fail closed there.
+    viewer: { isOwner } as unknown as Ctx["viewer"],
     invocationId: crypto.randomUUID(),
     spaceDir: ROOT_DIR,
     db: (() => db) as unknown as Ctx["db"],
@@ -501,7 +505,7 @@ export function createApp(config: StandaloneConfig): AppHandler {
     if (typeof actionName !== "string" || actionName.length === 0 || actionName.length > 100) {
       return jsonResponse({ error: "Missing action name." }, 400);
     }
-    const ctx = createStandaloneCtx(config.db);
+    const ctx = createStandaloneCtx(config.db, config.auth != null);
     try {
       const data = await runAction(table, ctx, actionName, args ?? {});
       log.log(`[action] ${actionName} ${Date.now() - started}ms ok`);

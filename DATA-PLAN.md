@@ -170,3 +170,17 @@
 - Scope label: `summary` (the CARD ↔ ROW CHECK audit, mismatch list, and all-row counts) stays over all rows so a filter cannot hide an integrity failure. The box is labeled `CARD ↔ ROW CHECK · ALL ROWS`, and while any filter is active it shows a scope line: all recorded rows, not only the matching windows. The timing summary and filtered record still follow the filters.
 - Checked with `bun run typecheck`, focused server tests (`audit`, `database`, `point-in-time`, `followups`), seeded browser preview of the summary/count/filter, and the production build. No schema migration is needed.
 - Push: a fake Apple Web Push subscription (valid P-256 keys, endpoint `https://web.push.apple.com/fake-iphone-...`) was accepted by `subscribePush` over public HTTPS; `sendTestPush` made a real outbound POST to Apple and got HTTP 400 refusal (expected for a fake token), and `unsubscribePush` removed the row. Not checked: real push delivery to an iPhone. This VM has no physical iPhone, iOS Safari push subscription, or real Apple device token; installing the site to an iPhone Home Screen, enabling alerts, and seeing the test notification on the device were not possible here. That final device step needs a real iPhone on the public HTTPS page.
+
+## Space parity sync (2026-12-28, personal use; product parked)
+Client renders the exact Kronos Space UI (simplify mock, Quiet Zone on
+Call page, countdown ring next to call, supplied K-clock logo +
+pull-to-refresh, pooled headline labeled only "Record") via
+client/src/spaceState.ts adapting this repo's hardened getState.
+Space-only shadow logs (coverage/factor16/factor4) show honest zero
+here — never imported; Space record canonical and separate, never
+merged. Gate E2: migration 0021 stores same-instant UP/DOWN asks on
+radar + methodology shadow logs (pre-E2 null, never backfilled).
+Gate E1: owner-only exportReadOnly (ExportSpec v2 standalone, 7
+evidence tables; push/secret + ops tables never exported).
+Pages remains a static preview (PublicFeed fallback, no invented
+call/record); brain/Quiet 58/recording/grading/history untouched.

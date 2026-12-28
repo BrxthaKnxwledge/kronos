@@ -141,6 +141,13 @@
       "when": 1798480000000,
       "tag": "0020_methodology_a_shadows_quiet_counters",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798481000000,
+      "tag": "0021_gate_e2_shadow_ask_storage",
+      "breakpoints": true
     }
   ]
 }

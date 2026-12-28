@@ -36,6 +36,7 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, desc, eq, isNull, lt, sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { exportReadOnly } from "./exportReadOnly";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
 import {
   generateOwnerToken, generateVapidKeys, hashOwnerToken, mapWithConcurrency,
@@ -2522,6 +2523,15 @@ async function gradeQuietLog(ctx: Ctx): Promise<number> {
   return graded;
 }
 
+
+// Gate E2: stored ask percent (0.1 rounding), honest null when absent,
+// crossed, >=100% or garbage; never derived as 100 - other side.
+function storedAskPct(m: any, direction: "UP" | "DOWN", askLevels: Snapshot["askLevels"]): number | null {
+  const ask = decisionAsk(m, direction, askLevels);
+  if (ask == null || !Number.isFinite(ask) || ask <= 0 || ask >= 1) return null;
+  return Math.round(ask * 1000) / 10;
+}
+
 async function ensureRadarLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null): Promise<void> {
   const m = snap.market;
   if (!m || !radar) return;
@@ -2547,6 +2557,8 @@ async function ensureRadarLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Rad
     brainUncappedProbUp: brain.uncappedProbUp,
     brainCappedProbUp: brain.probUp,
     marketMidUp: marketMidUp(m),
+    marketAskUp: storedAskPct(m, "UP", snap.askLevels),
+    marketAskDown: storedAskPct(m, "DOWN", snap.askLevels),
     scalpState: radar.scalp.state,
     scalpSide: radar.scalp.pick?.side ?? null,
     shadow12Agreeing: radar.shadow12.agreeing,
@@ -2667,6 +2679,8 @@ async function ensureMethodologyShadowLog(ctx: Ctx, snap: Snapshot, brain: Brain
     brainProbUp: brain.probUp,
     brainUncappedProbUp: brain.uncappedProbUp,
     marketMidUp: marketMidUp(m),
+    marketAskUp: storedAskPct(m, "UP", snap.askLevels),
+    marketAskDown: storedAskPct(m, "DOWN", snap.askLevels),
   };
   if (brain.shadows.signs && elapsedMin <= 6.5) {
     rows.push({
@@ -4457,6 +4471,7 @@ async function recordMinute5Inner(
 }
 
 export const Actions = {
+  exportReadOnly,
   getState: defineAction({
     description: "Returns Kronos's live window, original 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; radar shadow weight 0), minute-5 call state, $5 paper decision, record totals, and recent ledger rows (latest 25, current window included) with settlement proof fields; full history is paged through getHistory. Records the minute-5 call and grades settled windows opportunistically.",
     request: z.object({}),
