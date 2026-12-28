@@ -1,0 +1,27 @@
+# Kronos on Render (alternative host — see DEPLOY.md "Managed hosts").
+# NOTE: Render Free cannot attach a persistent disk and sleeps after
+# 15 idle minutes, so Free does NOT work for Kronos. This blueprint uses
+# the Starter instance ($7/mo) + 1GB disk ($0.25/mo). Prefer Railway/Fly.
+# Create via Render dashboard -> New -> Blueprint -> this repo.
+# Set AUTH_USER / AUTH_PASSWORD when prompted (sync: false = dashboard only).
+
+services:
+  - type: web
+    name: kronos
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    region: virginia
+    healthCheckPath: /healthz
+    numInstances: 1
+    disk:
+      name: kronos-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: AUTH_USER
+        sync: false
+      - key: AUTH_PASSWORD
+        sync: false
+      - key: TRUST_PROXY
+        value: "true"

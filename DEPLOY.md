@@ -95,7 +95,66 @@ Set `TRUST_PROXY=true` when a trusted reverse proxy sits in front of the contain
 
 ## Managed hosts
 
-On Fly.io, Render, Railway, or a similar host: deploy this repository with the `Dockerfile`, attach a persistent disk or volume at `/data`, set `AUTH_USER` and `AUTH_PASSWORD`, and let the host provide HTTPS. Use container port `3000` and health path `/healthz`. Keep one instance.
+Config-as-code is committed for three hosts. All of them: deploy this
+repository's `Dockerfile`, attach a persistent volume at `/data`, set
+`AUTH_USER` + `AUTH_PASSWORD` + `TRUST_PROXY=true`, keep exactly one
+instance (single SQLite writer), health path `/healthz`. The hosted
+record is separate from the canonical Space record — never merge them.
+Prices checked 2026-12-28; re-check before committing a card.
+
+### Railway (recommended — free, no card)
+
+`railway.toml` at the repo root. Free plan: $0, no credit card, $5 of
+usage credit every month (new accounts also get a one-time $5/30-day
+trial), 0.5 GB volume, HTTPS on `*.up.railway.app`. Kronos idles at
+~85 MB RAM, so metered usage is roughly $1.50/month — inside the free
+credit. Free services sleep after ~5–10 minutes without outbound
+traffic; Kronos polls market feeds every minute, which keeps it awake,
+but if the credit ever runs out the service is suspended until the
+next month (windows in between grade as missed — honest, not backfilled).
+Hobby ($5/mo, card required) removes sleeping and raises the volume to
+5 GB if that ever matters.
+
+1. railway.com → sign in with GitHub → New Project → Deploy from GitHub
+   repo → `BrxthaKnxwledge/kronos` (branch `main`).
+2. Service → Variables: `AUTH_USER`, `AUTH_PASSWORD`, `TRUST_PROXY=true`,
+   and `RAILWAY_RUN_UID=0` (Railway volumes mount root-owned; the image
+   runs as `bun`/uid 1000 and could not write `/data` otherwise).
+3. Service → Settings → Volumes → add volume, mount path `/data`.
+4. Service → Settings → Networking → Generate Domain (public HTTPS URL).
+5. Open the URL, sign in with the Basic-auth credentials, check the
+   Call tab; `curl https://<domain>/healthz` should return `{"ok":true}`.
+
+### Fly.io (free with card on file)
+
+`fly.toml` at the repo root. Free plan: $5/month of usage included once
+a card is added (no card = $1 credit, machines stopped after 5 minutes
+— unusable). shared-cpu-1x/256 MB ($2.19/mo) + 1 GB volume ($0.15/mo)
+≈ $2.34/mo, inside the allowance; exceeding $5 in a month bills the
+whole month, so set a billing alert. `auto_stop_machines = "off"` and
+`min_machines_running = 1` are already set — the timer must run 24/7.
+
+```bash
+fly launch --no-deploy            # accept/adjust the app name in fly.toml
+fly volumes create kronos_data --size 1 --region iad
+fly secrets set AUTH_USER=... AUTH_PASSWORD=...
+fly deploy
+```
+
+### Render (paid only — Free does not work)
+
+`render.yaml` blueprint. Render Free sleeps after 15 idle minutes and
+cannot attach a persistent disk, so it cannot run Kronos. Starter
+($7/mo) + 1 GB disk ($0.25/mo) = $7.25/mo. Prefer Railway or Fly.
+
+### Not suitable
+
+Cloudflare Containers requires the $5/mo Workers Paid plan and its disk
+is ephemeral (resets on sleep) — no persistent SQLite volume, so it
+cannot host Kronos as-is. Koyeb closed its free plan to new signups
+($29/mo Pro). Oracle Cloud Always Free (ARM VM) is $0 but needs a
+credit/debit card for identity verification and manual VM/Docker/Caddy
+setup; idle instances can be reclaimed.
 
 ## After deploy
 

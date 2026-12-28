@@ -1,0 +1,21 @@
+# Kronos on Railway — recommended free/cheap host (see DEPLOY.md "Managed hosts").
+# Deploy from this GitHub repo; Railway builds the root Dockerfile.
+# Required service variables (set in Railway dashboard, never commit values):
+#   AUTH_USER, AUTH_PASSWORD   (server refuses to start without them)
+#   TRUST_PROXY=true           (Railway edge proxy sets X-Forwarded-For)
+#   RAILWAY_RUN_UID=0          (Railway volumes mount root-owned; image USER is bun/uid 1000)
+# Attach a Volume mounted at /data (SQLite record lives at /data/kronos.db).
+# Keep exactly 1 replica (single SQLite writer). Leave Serverless/app-sleeping
+# OFF on paid plans; on Free, the every-minute outbound feed polls keep it awake.
+# Railway injects PORT; the server reads it. HTTPS is automatic on *.up.railway.app.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+numReplicas = 1
+healthcheckPath = "/healthz"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
