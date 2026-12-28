@@ -15,17 +15,25 @@ describe("paper sizing", () => {
     expect(paperCost(10, 0.5, 0.18)).toBeCloseTo(5.18, 10);
   });
 
-  test("paperSize stays within the stake and uses the whole budget closely", () => {
+  test("L2: paperSize is whole contracts, largest count inside the budget", () => {
     for (const ask of [0.05, 0.25, 0.5, 0.75, 0.95]) {
       for (const stake of [5, 10]) {
         const size = paperSize(ask, stake);
+        expect(Number.isInteger(size.contracts)).toBe(true);
         expect(size.contracts).toBeGreaterThan(0);
         expect(size.fee).toBeCloseTo(kalshiFeeCents(size.contracts, ask) / 100, 10);
         expect(size.cost).toBeCloseTo(paperCost(size.contracts, ask, size.fee), 10);
         expect(size.cost).toBeLessThanOrEqual(stake + 1e-9);
-        expect(size.cost).toBeGreaterThan(stake - 0.05);
+        // One more whole contract would break the budget (integer sizing
+        // can leave real cash unspent — that is the point, not a bug).
+        const next = size.contracts + 1;
+        expect(next * ask + kalshiFeeCents(next, ask) / 100).toBeGreaterThan(stake);
       }
     }
+    // Exact: 55c, $5 -> 8 contracts (440c + 14c fee); 9 would be 495+16=511c.
+    expect(paperSize(0.55, 5)).toEqual({ contracts: 8, fee: 0.14, cost: 4.54 });
+    // No whole contract fits -> zero, never a fractional fill.
+    expect(paperSize(0.99, 0.5).contracts).toBe(0);
   });
 
   test("paperSize uses fewer contracts at higher prices", () => {

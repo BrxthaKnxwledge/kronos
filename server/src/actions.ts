@@ -4,6 +4,11 @@
 // invented, renormalized transparently. The 29-factor probability IS the
 // call everywhere (cockpit, flip risk, edge/NO TRADE gates, minute-5
 // recording/grading); the Quiet Zone cap (58.0 + NO TRADE) applies on top.
+// Methodology A era (2026-12-28): M8 HMM-underflow = null chop + Quiet
+// fail-closed WAIT, L1 exact-compare direction / half-up display, L2
+// integer contracts + per-level fees (paper.ts). M9/M10 are weight-0
+// shadows; M5 lifetime aggregates; M18 server Quiet counters. Brain
+// changes in this batch are ONLY M8 + L1 (+ L2 paper sizing).
 // Extreme Equation v2 was REMOVED completely on 2026-12-26 at the owner's
 // direction — no blend, no chart/ensemble/settlement/flip components in
 // the call. Windows recorded under it keep brain_version='extreme-v2'
@@ -56,6 +61,18 @@ import {
   pageHistoryRows, parseGdeltDate, positiveFinite, pruneWhaleTxs,
   readResponseTextCapped, selectCurrentMarket, whaleFactorAvailable,
 } from "./robustness";
+import {
+  BRAIN_ERA, BRAIN_ERA_LABEL, HEADLINE_BRIER_LABEL, LIFETIME_SCOPE_LABEL,
+  METHODOLOGY_A_BOUNDARY_ISO, PAIRED_BRIER_LABEL, QUIET_COUNTER_VERSION,
+  SETTLEMENT_SHADOW_VERSION, SIGN_SHADOW_VERSION,
+  brierOf, coinbaseTakerSide, directionFromExact, hmmPosterior,
+  lockedAvgFromPrints, nextQuietCounter, roundHalfUp1, rssToneCorrected,
+  settlementShadowProb, signedFlowImbalance, validateQuietCounterState,
+} from "./methodology-a";
+export {
+  BRAIN_ERA, METHODOLOGY_A_BOUNDARY_ISO, SETTLEMENT_SHADOW_VERSION,
+  SIGN_SHADOW_VERSION, QUIET_COUNTER_VERSION,
+};
 
 // ---------- factor registry (rank, tier, base weight) ----------
 const FACTORS = [
@@ -116,7 +133,8 @@ function phi(x: number): number {
   const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
   return x >= 0 ? 1 - p : p;
 }
-const r1 = (x: number) => Math.round(x * 10) / 10;
+// L1: display rounding is half-up everywhere a probability is shown.
+const r1 = roundHalfUp1;
 const fmt$ = (x: number) => "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 // Timed fetch legs (audit C1/H13): every leg records when it STARTED and
@@ -634,6 +652,8 @@ type NewsData = {
   /** GDELT source-point time (not fetch time); age is measured from here. */
   gdeltAt: number | null; gdeltFetchedAt: number | null; gdeltSourceKnown: boolean;
   rssTone: number | null; rssCount3h: number; rssCountPrior9h: number; rssFeeds: string; rssAt: number | null;
+  // M10 shadow inputs: word-boundary tone, future-dated items excluded.
+  rssToneCorrected: number | null; rssCount3hCorrected: number; rssCountPrior9hCorrected: number;
 };
 type SlowData = { liq: LiqData | null; whale: WhaleData | null; news: NewsData | null; fetchedAt: number };
 
@@ -659,7 +679,7 @@ function retainLeg<T>(
 }
 let liqLeg: SlowLeg<LiqData> | null = null;
 let stableLeg: SlowLeg<{ totalUsd: number; chg1dPct: number; chg7dPct: number }> | null = null;
-let rssLeg: SlowLeg<{ tone: number; count3h: number; countPrior9h: number; feeds: string }> | null = null;
+let rssLeg: SlowLeg<{ tone: number; count3h: number; countPrior9h: number; feeds: string; toneCorrected: number; count3hCorrected: number; countPrior9hCorrected: number }> | null = null;
 let lastGdeltAttempt = 0;
 let lastGoodGdelt: { tone: number; sourceAt: number; fetchedAt: number; sourceKnown: boolean } | null = null;
 // mempool.space /mempool/recent returns only the ~10 newest mempool txs, so
@@ -770,7 +790,7 @@ function parseRssItems(xml: string): { title: string; at: number }[] {
   return items;
 }
 
-async function fetchRssNews(now: number): Promise<{ tone: number; count3h: number; countPrior9h: number; feeds: string } | null> {
+async function fetchRssNews(now: number): Promise<{ tone: number; count3h: number; countPrior9h: number; feeds: string; toneCorrected: number; count3hCorrected: number; countPrior9hCorrected: number } | null> {
   const [cd, ct] = await Promise.all([
     getText("https://www.coindesk.com/arc/outboundfeeds/rss/"),
     getText("https://cointelegraph.com/rss"),
@@ -790,11 +810,19 @@ async function fetchRssNews(now: number): Promise<{ tone: number; count3h: numbe
     const bear = NEWS_BEAR.some((w) => t.includes(w)) ? 1 : 0;
     toneSum += bull - bear;
   }
+  // M10 corrected shadow read over the same relevant headlines: word
+  // boundaries (no "ban" in "bank") and no future-dated items at all
+  // (brain leg tolerates +5m clock skew; shadow does not).
+  const corrected = rssToneCorrected(
+    items.filter((i) => NEWS_RELEVANT.test(i.title)), now);
   return {
     tone: last3h.length ? toneSum / last3h.length : 0,
     count3h: last3h.length,
     countPrior9h: prior9h.length,
     feeds: feeds.join("+"),
+    toneCorrected: corrected.tone,
+    count3hCorrected: corrected.count3h,
+    countPrior9hCorrected: corrected.countPrior9h,
   };
 }
 
@@ -887,6 +915,9 @@ async function refreshSlow(): Promise<SlowData> {
         rssTone: rssLeg?.data?.tone ?? null,
         rssCount3h: rssLeg?.data?.count3h ?? 0,
         rssCountPrior9h: rssLeg?.data?.countPrior9h ?? 0,
+        rssToneCorrected: rssLeg?.data?.toneCorrected ?? null,
+        rssCount3hCorrected: rssLeg?.data?.count3hCorrected ?? 0,
+        rssCountPrior9hCorrected: rssLeg?.data?.countPrior9hCorrected ?? 0,
         rssFeeds: rssLeg?.data?.feeds ?? "",
         rssAt: rssLeg?.data ? rssLeg.dataAt : null,
       }
@@ -939,13 +970,26 @@ export type QuietZone = {
   distBps: number;
   distSigma: number;
   chopPct: number | null;
+  /** M8: HMM likelihood underflow — chop unknown, Quiet fail-closed WAIT. */
+  hmmUnderflow: boolean;
   sigma1mPct: number;
   askDir: number | null;
   edgeUncapped: number | null;
   edgeCapped: number | null;
 };
-export const BRAIN_VERSION = "kronos29";
-export const BRAIN_VERSION_LABEL = "29-factor brain";
+export const BRAIN_VERSION = BRAIN_ERA;
+export const BRAIN_VERSION_LABEL = BRAIN_ERA_LABEL;
+export type MethodologyShadows = {
+  settlement: {
+    version: string; weight: 0; probUp: number; direction: "UP" | "DOWN";
+    stratum: string; lockedSecs: number; lockedCoverage: number | null;
+    forecastAvg: number; detail: string;
+  } | null;
+  signs: {
+    version: string; weight: 0; probUp: number; direction: "UP" | "DOWN";
+    buyersPctCorrected: number | null; detail: string;
+  } | null;
+};
 type Brain = {
   factors: FactorOut[];
   inputProbes: FactorInputProbe[];
@@ -955,6 +999,8 @@ type Brain = {
   probUp: number; direction: "UP" | "DOWN"; probDir: number; flipRisk: number;
   uncappedProbUp: number; uncappedProbDir: number; uncappedFlipRisk: number;
   quiet: QuietZone;
+  /** M9/M10 weight-0 shadow reads at this instant (never move the call). */
+  shadows: MethodologyShadows;
   sigma1m: number;
   buyersPct: number | null; sellersPct: number | null;
   weightedScore: number; availableCount: number; staleWarning: string | null;
@@ -978,7 +1024,7 @@ export const QUIET_CAP = 58.0;
 function buildQuiet(args: {
   spot: number; target: number; dist: number; distBps: number; distSigma: number;
   nearTarget: boolean; chop: boolean | null; lowVol: boolean | null;
-  hmmChopPct: number | null; sigma1m: number;
+  hmmChopPct: number | null; hmmUnderflow?: boolean; sigma1m: number;
   direction: "UP" | "DOWN"; uncappedProbDir: number; askDir: number | null;
 }): QuietZone {
   const { spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol, hmmChopPct, sigma1m } = args;
@@ -992,7 +1038,11 @@ function buildQuiet(args: {
   // clears the near-target cap.
   const nearUnknown = nearTarget && !(chop === false && lowVol === false)
     && !(chop === true || lowVol === true);
+  // M8: HMM underflow is fail-closed WAIT regardless of distance — a jump
+  // return is exactly when "no chop" must not be assumed.
+  const hmmUnderflow = args.hmmUnderflow === true;
   const active =
+    hmmUnderflow ||
     (nearTarget && (chop === true || lowVol === true)) ||
     nearUnknown ||
     (chop === true && lowVol === true && lowEdge === true);
@@ -1002,6 +1052,7 @@ function buildQuiet(args: {
     if (chop) reasons.push(`Chop: regime HMM chop posterior ${(hmmChopPct ?? 0).toFixed(0)}% (≥45%)`);
     if (lowVol) reasons.push(`Low volatility: σ1m ${(sigma1m * 100).toFixed(3)}%/min (<0.035%) and 5m vol not expanding`);
     if (nearUnknown) reasons.push(`Chop/low-vol unknown near target (chop ${chop == null ? "unknown" : chop}, low-vol ${lowVol == null ? "unknown" : lowVol}) — fail-closed cap, NO TRADE`);
+    if (hmmUnderflow) reasons.push("HMM underflow: jump return made every regime likelihood underflow — chop unknown (null, not 0%), Quiet fail-closed WAIT, NO TRADE");
     if (lowEdge) reasons.push(`Low net edge: uncapped net edge ${((netEdgeUncapped ?? 0) * 100).toFixed(1)}pts after fees vs ${((qAsk ?? 0) * 100).toFixed(1)}¢ ask (<4.0pts required)`);
   }
   const probDir = active ? Math.min(args.uncappedProbDir, QUIET_CAP) : args.uncappedProbDir;
@@ -1012,6 +1063,7 @@ function buildQuiet(args: {
     distBps: Math.round(distBps * 10) / 10,
     distSigma: Math.round(distSigma * 100) / 100,
     chopPct: hmmChopPct == null ? null : r1(hmmChopPct),
+    hmmUnderflow,
     sigma1mPct: Math.round(sigma1m * 100 * 1000) / 1000,
     askDir: qAsk, edgeUncapped,
     edgeCapped: qAsk != null ? probDir / 100 - qAsk : null,
@@ -1196,8 +1248,10 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
       `Coinbase ±$150 depth bid ${bidDepth.toFixed(2)} / ask ${askDepth.toFixed(2)} BTC, imbalance ${(imbalance * 100).toFixed(1)}%${prevImbalance != null ? `, decay Δ ${(decay * 100).toFixed(1)}pts vs prior snapshot` : " (decay arms after next snapshot)"}`, bookInput);
   } else unavail(4, "Coinbase book unavailable", bookInput);
 
-  // 5 VPIN / toxicity: signed volume buckets (Coinbase trade side = taker side,
-  // cross-checked live against Kraken/OKX taker tape)
+  // 5 VPIN / toxicity: signed volume buckets. M10 verified 2026-12-28:
+  // Coinbase trade side is the MAKER side, so this brain leg reads flow
+  // inverted; the corrected read runs weight-0 shadow only (brain change
+  // needs prospective evidence + owner approval, not a silent sign flip).
   let takerBuyVol = 0, takerSellVol = 0;
   for (const t of s.trades) {
     if (t.side === "buy") takerBuyVol += t.size; else takerSellVol += t.size;
@@ -1287,34 +1341,32 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   });
 
   let hmmChopPct: number | null = null;
-  // 10 Regime-switch HMM (3-state Gaussian forward filter on 1m returns)
-  if (rets.length >= 60) {
-    const mu = Math.max(stdev(rets60) * 0.55, 0.0002);
-    const states = [
-      { mean: -mu, sd: sigma1m * 1.25 },
-      { mean: 0, sd: sigma1m * 0.7 },
-      { mean: mu, sd: sigma1m * 1.25 },
-    ];
-    let post = [1 / 3, 1 / 3, 1 / 3];
-    const trans = [[0.92, 0.06, 0.02], [0.05, 0.9, 0.05], [0.02, 0.06, 0.92]];
-    for (const r of rets.slice(-90)) {
-      const prior = [0, 1, 2].map((j) => post.reduce((a, p, i) => a + p * (trans[i]?.[j] ?? 0), 0));
-      const like = states.map((st) => Math.exp(-((r - st.mean) ** 2) / (2 * st.sd ** 2)) / st.sd);
-      const un = prior.map((p, j) => p * (like[j] ?? 0));
-      const sum = un.reduce((a, b) => a + b, 0) || 1;
-      post = un.map((v) => v / sum);
-    }
-    const [pDown = 0, pChop = 0, pUp = 0] = post;
-    hmmChopPct = pChop * 100;
-    set(10, clamp(pUp - pDown), "LIVE",
-      `HMM posterior — trend-up ${(pUp * 100).toFixed(0)}%, chop ${(pChop * 100).toFixed(0)}%, trend-down ${(pDown * 100).toFixed(0)}%`, {
+  let hmmUnderflow = false;
+  // 10 Regime-switch HMM (3-state Gaussian forward filter on 1m returns).
+  // M8: likelihood underflow => posterior UNKNOWN (chop null, factor
+  // UNAVAILABLE weight 0) and Quiet fail-closed WAIT — never chop 0%.
+  {
+    const hmm = hmmPosterior(rets, sigma1m);
+    if (hmm.ok) {
+      hmmChopPct = hmm.chopPct;
+      set(10, clamp(hmm.pUp - hmm.pDown), "LIVE",
+        `HMM posterior — trend-up ${(hmm.pUp * 100).toFixed(0)}%, chop ${(hmm.pChop * 100).toFixed(0)}%, trend-down ${(hmm.pDown * 100).toFixed(0)}%`, {
+        receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
+        data: { returns: rets.slice(-90) },
+      });
+    } else if (hmm.reason === "underflow" || hmm.reason === "non-finite") {
+      hmmUnderflow = hmm.reason === "underflow";
+      unavail(10, hmmUnderflow
+        ? "HMM underflow: jump return vs floored sigma made every regime likelihood underflow to 0 — posterior unknown (chop null, not 0%), weight 0, Quiet fail-closed WAIT."
+        : "HMM inputs non-finite — posterior unknown, weight 0.", {
+        receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
+        data: { returns: rets.slice(-90), hmmReason: hmm.reason },
+      });
+    } else unavail(10, "Not enough 1m returns for regime filter", {
       receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
-      data: { returns: rets.slice(-90) },
+      data: { returns: rets.slice(-60) },
     });
-  } else unavail(10, "Not enough 1m returns for regime filter", {
-    receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
-    data: { returns: rets.slice(-60) },
-  });
+  }
 
   // 11 Liquidation cascade — OKX public liquidation orders (keyless,
   // BTC-USDT swap only = partial coverage, labeled). Long liquidations are
@@ -1727,9 +1779,13 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   if (stale) probUp = 0.5 + (probUp - 0.5) * 0.7;
   if (!Number.isFinite(probUp) || !Number.isFinite(weighted)) return null;
   probUp = clamp(probUp * 100, 1.0, 99.0);
-  const uncappedProbUp = r1(probUp);
-  const direction = uncappedProbUp >= 50 ? "UP" : "DOWN";
-  const uncappedProbDir = r1(direction === "UP" ? uncappedProbUp : 100 - uncappedProbUp);
+  // L1: direction from the EXACT probability; display half-up. Exact
+  // 49.96% records DOWN displaying 50.0 — rounding never flips direction.
+  const exact = directionFromExact(probUp);
+  const uncappedProbUp = exact.probUpDisplay;
+  const direction = exact.direction;
+  const uncappedProbDir = exact.probDirDisplay;
+  const uncappedProbDirExact = exact.probDirExact;
 
   // ---- Quiet Zone (state layer over the 29 factors; no factor changes) ----
   // Near target: |spot-target| <= 5bp of target OR <= 0.35 sigma of the
@@ -1748,7 +1804,7 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   const qAsk = decisionAsk(m, direction, s.askLevels);
   const quiet = buildQuiet({
     spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol,
-    hmmChopPct, sigma1m, direction, uncappedProbDir, askDir: qAsk,
+    hmmChopPct, hmmUnderflow, sigma1m, direction, uncappedProbDir, askDir: qAsk,
   });
   // ---- Coverage/freshness gate (C5/H1): WAIT + cap, never a confident
   // call/trade on one spot print or a floored sigma. ----
@@ -1777,11 +1833,166 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     sigmaKnown,
     gateVersion: GATE_VERSION,
   };
-  const probDir = quiet.active || !coverage.ok
-    ? Math.min(uncappedProbDir, QUIET_CAP) : uncappedProbDir;
-  const cappedProbUp = direction === "UP" ? probDir : r1(100 - probDir);
+  // Cap applies to the exact confidence, then half-up display (L1).
+  const cappedProbDirExact = quiet.active || !coverage.ok
+    ? Math.min(uncappedProbDirExact, QUIET_CAP) : uncappedProbDirExact;
+  const probDir = r1(cappedProbDirExact);
+  const cappedProbUp = r1(direction === "UP" ? cappedProbDirExact : 100 - cappedProbDirExact);
 
   const buyersPct = ratios.length ? r1(mean(ratios.map((r) => r.buyPct)) * 100) : null;
+
+  // ---- Methodology A shadows (M9/M10, weight 0, never move the call) ----
+  const shadowProb = (baseP: number, adj: number) => {
+    const logit = Math.log(clamp(baseP, 0.01, 0.99) / (1 - clamp(baseP, 0.01, 0.99)));
+    let p = 1 / (1 + Math.exp(-(logit * 0.85 + adj * 1.6)));
+    if (stale) p = 0.5 + (p - 0.5) * 0.7;
+    return clamp(p * 100, 1.0, 99.0);
+  };
+  // M9 settlement-shaped: locked final-minute prints enter the average at
+  // their locked weight (Coinbase-print proxy, coverage-gated); before the
+  // final minute it is the exact final-60s-average variance shape.
+  const locked = lockedAvgFromPrints(s.trades, closeMs - 60_000, now);
+  const settleShadow = settlementShadowProb({
+    spot, target, sigma1m, minsLeft,
+    lockedAvgEst: locked.lockedAvgEst,
+    lockedSecs: locked.lockedSecs,
+    lockedCoverage: locked.lockedCoverage,
+  });
+  const settlementShadow: MethodologyShadows["settlement"] = settleShadow ? (() => {
+    const pExact = shadowProb(settleShadow.pUp, adjScore);
+    const d = directionFromExact(pExact);
+    return {
+      version: SETTLEMENT_SHADOW_VERSION, weight: 0 as const,
+      probUp: d.probUpDisplay, direction: d.direction,
+      stratum: settleShadow.stratum,
+      lockedSecs: Math.round(settleShadow.lockedSecs * 10) / 10,
+      lockedCoverage: settleShadow.lockedCoverage,
+      forecastAvg: Math.round(settleShadow.forecastAvg * 100) / 100,
+      detail: `Settlement-shaped shadow (weight 0): P(final-60s avg >= target) with locked prints at locked weight`
+        + (settleShadow.lockedSecs > 0
+          ? `; ~${settleShadow.lockedSecs.toFixed(0)}s locked, Coinbase-print proxy coverage ${((settleShadow.lockedCoverage ?? 0) * 100).toFixed(0)}% (not observed BRTI prints)`
+          : "; pre-final-minute exact average variance shape")
+        + `. Brain/call unchanged.`,
+    };
+  })() : null;
+  // M10 corrected-signs bundled shadow: Coinbase maker-side flip (5/13/15/17
+  // + buyers%), factor 16 excluded (market double-count), timestamp-aligned
+  // lead-lag (3) / taker window (17) / correlation pairs (20), RSS
+  // word-boundary + no-future tone (24). Bundled: attribution to a single
+  // correction is not claimed. Kraken/OKX side = taker (see METHODOLOGY-A.md).
+  const signsShadow: MethodologyShadows["signs"] = (() => {
+    const cbFlow = signedFlowImbalance(s.trades, coinbaseTakerSide);
+    const flowCorr = cbFlow.imbalance;
+    const modified = new Map<number, number | null>();
+    if (flowCorr != null && s.trades.length >= 50) {
+      modified.set(5, clamp(flowCorr * (0.6 + Math.abs(flowCorr))));
+      if (s.candles.length > 6) {
+        const pxMove = Math.log(spot / (s.candles[s.candles.length - 6]?.close ?? spot));
+        const absorption = Math.abs(flowCorr) > 0.25 && Math.abs(pxMove) < sigma1m * 0.7
+          ? -Math.sign(flowCorr) * 0.45 : 0;
+        modified.set(13, clamp(flowCorr * 1.1 + absorption + tanh(pxMove / (sigma1m * 2)) * 0.3));
+      }
+    }
+    if (minsLeft <= 1.0 && s.book && s.trades.length >= 30) {
+      const recent = signedFlowImbalance(s.trades.slice(0, 100), coinbaseTakerSide);
+      if (recent.imbalance != null) {
+        modified.set(15, clamp(recent.imbalance * 1.3 + (imbalance ?? 0) * 0.6));
+      }
+    }
+    // Aligned taker window: common last-5-minutes across venues.
+    const windowStart = now - 5 * 60_000;
+    const inWindow = <T extends { time: number | null }>(rows: T[]) =>
+      rows.filter((t) => t.time != null && t.time >= windowStart && t.time <= now);
+    const cbWin = signedFlowImbalance(inWindow(s.trades), coinbaseTakerSide);
+    const krWin = signedFlowImbalance(inWindow(s.krakenTrades),
+      (side) => side === "b" ? "buy" : side === "s" ? "sell" : null);
+    const okWin = signedFlowImbalance(inWindow(s.okxTrades),
+      (side) => side === "buy" || side === "sell" ? side : null);
+    const buyPcts = [cbWin.buyPct, krWin.buyPct, okWin.buyPct]
+      .filter((v): v is number => v != null);
+    let buyersPctCorrected: number | null = null;
+    if (buyPcts.length) {
+      buyersPctCorrected = r1(mean(buyPcts) * 100);
+      modified.set(17, clamp((mean(buyPcts) - 0.5) * 2.4));
+    }
+    // Timestamp-aligned lead-lag (consecutive minutes present on both).
+    {
+      const krByT = new Map(s.krakenCandles.map((c) => [c.t, c.close]));
+      const pairs: Array<{ cb: number; kr: number }> = [];
+      for (let i = 1; i < s.candles.length; i++) {
+        const c0 = s.candles[i - 1], c1 = s.candles[i];
+        if (!c0 || !c1 || c1.t - c0.t !== 60_000) continue;
+        const k0 = krByT.get(c0.t), k1 = krByT.get(c1.t);
+        if (k0 && k1) pairs.push({ cb: Math.log(c1.close / c0.close), kr: Math.log(k1 / k0) });
+      }
+      if (pairs.length > 20) {
+        const last = pairs[pairs.length - 1]!;
+        const lead = (last.cb - last.kr)
+          + (mean(pairs.slice(-5).map((x) => x.cb)) - mean(pairs.slice(-5).map((x) => x.kr))) * 2;
+        modified.set(3, tanh(lead / (sigma1m * 2.5)));
+      }
+    }
+    // Correlation on consecutive aligned pairs only (no gap-spanning pairs).
+    {
+      const ethByT2 = new Map(s.ethCandles.map((c) => [c.t, c.close]));
+      const a: number[] = [], b: number[] = [];
+      for (let i = 1; i < s.candles.length; i++) {
+        const c0 = s.candles[i - 1], c1 = s.candles[i];
+        if (!c0 || !c1 || c1.t - c0.t !== 60_000) continue;
+        const e0 = ethByT2.get(c0.t), e1 = ethByT2.get(c1.t);
+        if (e0 && e1) { a.push(Math.log(c1.close / c0.close)); b.push(Math.log(e1 / e0)); }
+      }
+      if (a.length >= 60) {
+        const aa = a.slice(-60), bb = b.slice(-60);
+        const ma = mean(aa), mb = mean(bb);
+        const cov = mean(aa.map((v, i) => (v - ma) * ((bb[i] ?? 0) - mb)));
+        const corr = cov / Math.max(stdev(aa) * stdev(bb), 1e-12);
+        modified.set(20, clamp(Math.sign(trend15) * (1 - Math.abs(corr)) * 0.8
+          + tanh(trend15 / (sigma1m * 4)) * Math.abs(corr) * 0.3));
+      }
+    }
+    // RSS corrected tone (24).
+    if (news && (news.gdeltTone != null || news.rssCount3hCorrected > 0)) {
+      const legs: number[] = [];
+      if (news.gdeltTone != null && Number.isFinite(news.gdeltTone)) legs.push(tanh(news.gdeltTone / 2.5));
+      if (news.rssToneCorrected != null && news.rssCount3hCorrected > 0) {
+        legs.push(tanh(news.rssToneCorrected * 2));
+      }
+      if (legs.length) {
+        const rateRatio = news.rssCountPrior9hCorrected > 0
+          ? (news.rssCount3hCorrected / 3) / (news.rssCountPrior9hCorrected / 9) : 1;
+        const velBoost = clamp(0.7 + 0.3 * tanh(Math.log(Math.max(rateRatio, 0.05))), 0.5, 1.3);
+        modified.set(24, clamp(mean(legs) * velBoost));
+      }
+    }
+    modified.set(16, null); // market-gap excluded: no double-count
+    let availShadow = 0;
+    for (const [rank, , , w] of FACTORS) {
+      const score = modified.has(rank) ? modified.get(rank) : raw.get(rank)?.score;
+      if (score != null) availShadow += w;
+    }
+    if (!(availShadow > 0)) return null;
+    let weightedShadow = 0;
+    let w1Shadow = 0;
+    for (const [rank, , , w] of FACTORS) {
+      const score = modified.has(rank) ? modified.get(rank) : raw.get(rank)?.score;
+      if (score == null) continue;
+      weightedShadow += (w / availShadow) * score;
+      if (rank === 1) w1Shadow = w / availShadow;
+    }
+    const f1Score = raw.get(1)?.score ?? 0;
+    const adjShadow = w1Shadow < 1
+      ? (weightedShadow - w1Shadow * f1Score) / (1 - w1Shadow) : 0;
+    const pExact = shadowProb(pSettle, adjShadow);
+    const d = directionFromExact(pExact);
+    return {
+      version: SIGN_SHADOW_VERSION, weight: 0 as const,
+      probUp: d.probUpDisplay, direction: d.direction,
+      buyersPctCorrected,
+      detail: "Corrected-signs shadow (weight 0, bundled): Coinbase maker-side flip, factor 16 excluded, aligned lead-lag/taker/correlation windows, RSS word-boundary/no-future tone. Brain/call unchanged; bundled corrections cannot be attributed individually.",
+    };
+  })();
+  const shadows: MethodologyShadows = { settlement: settlementShadow, signs: signsShadow };
   for (const [rank] of FACTORS) {
     if (!inputProbes.has(rank)) noteInput(rank, { receivedAt: null, sourceAt: null, data: { rank, missing: true } });
   }
@@ -1793,6 +2004,7 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     flipRisk: r1(100 - probDir),
     uncappedProbUp, uncappedProbDir, uncappedFlipRisk: r1(100 - uncappedProbDir),
     quiet,
+    shadows,
     sigma1m,
     buyersPct,
     sellersPct: buyersPct != null ? r1(100 - buyersPct) : null,
@@ -1832,8 +2044,14 @@ function paperDecision(
   if (askDir == null || askDir <= 0 || askDir >= 1) {
     return { ...base, reason: "No live ask — NO TRADE" };
   }
-  // H8: gate on NET edge after fees. $5 is the budget; stake = entry cost.
+  // H8/L2: gate on NET edge after fees; integer contracts; $5 budget,
+  // stake = entry cost. Zero whole contracts affordable = NO TRADE.
   const { contracts, fee, cost } = paperSize(askDir, 5);
+  if (contracts < 1) {
+    const gate = evaluatePaperGate(probDir, askDir, contracts);
+    return { ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
+      reason: "No whole contract fits the $5 budget at this ask after fees — NO TRADE" };
+  }
   const gate = evaluatePaperGate(probDir, askDir, contracts);
   if (!gate.ok) {
     return {
@@ -2013,10 +2231,10 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: numb
   // new paper trade: the call is still recorded, but trade stays 0 with no
   // paper terms. Old rows are untouched.
   const inputAfterLock = !pointInTime.ok;
-  // Paper fill check against the ask ladder. Missing book data keeps the
-  // quoted-ask fill and labels it UNKNOWN; a thin book is NO TRADE; a partial
-  // fill keeps only affordable contracts and stores the real entry cost as
-  // stake. Old rows are untouched (columns stay null).
+  // Paper fill check against the ask ladder (L2 integer contracts,
+  // per-level fees). Missing book = UNKNOWN / NO TRADE; a thin book is
+  // NO TRADE; a partial fill keeps only affordable whole contracts and
+  // stores the real entry cost as stake. Old rows are untouched.
   let trade = dec.trade && !inputAfterLock;
   let stake = inputAfterLock ? 0 : dec.stake;
   let contracts = inputAfterLock ? null : dec.contracts;
@@ -2409,6 +2627,159 @@ async function gradeTauLog(ctx: Ctx): Promise<number> {
   return graded;
 }
 
+// ---------- Methodology A shadow log (M9/M10, weight 0) ----------
+// M10 signs shadow: one minute-5 reading per window. M9 settlement shadow:
+// minute-5 baseline + final-minute strata (where locked prints matter),
+// mirroring the tau strata discipline. Paired comparators (brain displayed
+// probUp, brain uncapped, market mid) are stored at the same instant.
+// Nothing here moves the call, $5 book, or graded record; no backfill.
+async function ensureMethodologyShadowLog(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<void> {
+  const m = snap.market;
+  if (!m) return;
+  const window = marketWindowOf(m);
+  if (!window) return;
+  const nowMs = Date.now();
+  const elapsedMin = (nowMs - window.openMs) / 60_000;
+  const secsLeft = (window.closeMs - nowMs) / 1000;
+  if (elapsedMin < 5 || secsLeft < 4) return;
+  const db = ctx.db<typeof schema>();
+  const rows: Array<typeof schema.methodologyShadowLog.$inferInsert> = [];
+  const base = {
+    ticker: m.ticker,
+    openTime: new Date(window.openMs), closeTime: new Date(window.closeMs),
+    floorStrike: window.floorStrike,
+    loggedAt: new Date(nowMs),
+    loggedMinute: Math.round(elapsedMin * 10) / 10,
+    secsLeft: Math.round(secsLeft * 10) / 10,
+    brainProbUp: brain.probUp,
+    brainUncappedProbUp: brain.uncappedProbUp,
+    marketMidUp: marketMidUp(m),
+  };
+  if (brain.shadows.signs && elapsedMin <= 6.5) {
+    rows.push({
+      ...base, kind: "m10-signs", stratum: "minute-5 baseline",
+      cohort: SIGN_SHADOW_VERSION,
+      direction: brain.shadows.signs.direction,
+      shadowProbUp: brain.shadows.signs.probUp,
+      detailJson: JSON.stringify({
+        weight: 0, buyersPctCorrected: brain.shadows.signs.buyersPctCorrected,
+        boundary: METHODOLOGY_A_BOUNDARY_ISO,
+      }),
+    });
+  }
+  const settle = brain.shadows.settlement;
+  if (settle && settle.stratum !== "pre-final" && settle.stratum !== "<5s excluded") {
+    rows.push({
+      ...base, kind: "m9-settlement", stratum: settle.stratum,
+      cohort: SETTLEMENT_SHADOW_VERSION,
+      direction: settle.direction,
+      shadowProbUp: settle.probUp,
+      detailJson: JSON.stringify({
+        weight: 0, lockedSecs: settle.lockedSecs,
+        lockedCoverage: settle.lockedCoverage, forecastAvg: settle.forecastAvg,
+        boundary: METHODOLOGY_A_BOUNDARY_ISO,
+      }),
+    });
+  }
+  for (const row of rows) {
+    await db.insert(schema.methodologyShadowLog).values(row).onConflictDoNothing();
+  }
+}
+
+async function gradeMethodologyShadowLog(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.methodologyShadowLog)
+    .where(and(isNull(schema.methodologyShadowLog.result),
+      isNull(schema.methodologyShadowLog.voidedAt),
+      lt(schema.methodologyShadowLog.closeTime, new Date())))
+    .orderBy(asc(schema.methodologyShadowLog.closeTime)).limit(50);
+  let graded = 0;
+  await mapPool(rows, 5, async (w) => {
+    const data = await getJson(
+      `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
+    const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
+    if (parsed.kind === "pending") return;
+    if (parsed.kind === "void") {
+      await db.update(schema.methodologyShadowLog)
+        .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
+        .where(and(eq(schema.methodologyShadowLog.id, w.id),
+          isNull(schema.methodologyShadowLog.result),
+          isNull(schema.methodologyShadowLog.voidedAt)));
+      return;
+    }
+    const updated = await db.update(schema.methodologyShadowLog)
+      .set({ result: parsed.result, expirationValue: parsed.expirationValue, gradedAt: new Date() })
+      .where(and(eq(schema.methodologyShadowLog.id, w.id),
+        isNull(schema.methodologyShadowLog.result)))
+      .returning({ id: schema.methodologyShadowLog.id });
+    if (updated.length) graded++;
+  });
+  return graded;
+}
+
+// ---------- M18 server Quiet counters (canonical, validated) ----------
+// Observed by the server from the brain's own Quiet state on every state
+// build / scheduler tick inside the window. Client localStorage counters
+// are gone; the client only displays these. Invalid stored state restarts
+// that ticker from zero (validated, never trusted blindly).
+export type QuietCountersView = {
+  ticker: string | null;
+  calls: number;
+  observing: number;
+  lastState: "calling" | "observing" | null;
+  source: string;
+  cohort: string;
+  label: string;
+};
+
+async function observeQuietCounters(
+  ctx: Ctx, snap: Snapshot, brain: Brain | null,
+): Promise<QuietCountersView> {
+  const label = "Server-canonical Quiet counters (transitions observed by the server from the brain's Quiet state; not device-counted)";
+  const m = snap.market;
+  const window = m ? marketWindowOf(m) : null;
+  if (!m || !window || !brain) {
+    return { ticker: m?.ticker ?? null, calls: 0, observing: 0, lastState: null,
+      source: "server", cohort: QUIET_COUNTER_VERSION, label };
+  }
+  const nowMs = Date.now();
+  const db = ctx.db<typeof schema>();
+  const existing = (await db.select().from(schema.quietCounterState)
+    .where(eq(schema.quietCounterState.ticker, m.ticker)).limit(1)
+    .catch(() => [] as (typeof schema.quietCounterState.$inferSelect)[]))[0];
+  const prev = existing
+    ? validateQuietCounterState({
+        ticker: existing.ticker, calls: existing.calls,
+        observing: existing.observing, lastState: existing.lastState,
+      })
+    : null;
+  // Only count observations inside the window; a stale snapshot from a
+  // closed window must not move this window's counters.
+  const inside = nowMs >= window.openMs && nowMs < window.closeMs;
+  const next = inside
+    ? nextQuietCounter(prev, m.ticker, brain.quiet.active)
+    : (prev ?? { ticker: m.ticker, calls: 0, observing: 0, lastState: null });
+  if (inside) {
+    const now = new Date(nowMs);
+    await db.insert(schema.quietCounterState).values({
+      ticker: m.ticker, calls: next.calls, observing: next.observing,
+      lastState: next.lastState, cohort: QUIET_COUNTER_VERSION,
+      firstObservedAt: existing?.firstObservedAt ?? now, lastObservedAt: now,
+    }).onConflictDoUpdate({
+      target: schema.quietCounterState.ticker,
+      set: {
+        calls: next.calls, observing: next.observing, lastState: next.lastState,
+        cohort: QUIET_COUNTER_VERSION, lastObservedAt: now,
+      },
+    }).catch(() => undefined);
+  }
+  return {
+    ticker: m.ticker, calls: next.calls, observing: next.observing,
+    lastState: next.lastState, source: "server",
+    cohort: QUIET_COUNTER_VERSION, label,
+  };
+}
+
 function radarFor(snap: Snapshot, brain: Brain, graded: { direction: string | null; probDir: number | null; result: string | null; brainVersion: string | null }[]): Radar | null {
   const m = snap.market;
   if (!m) return null;
@@ -2626,7 +2997,7 @@ const quietSchema = z.object({
   nearTarget: z.boolean(), chop: z.boolean().nullable(),
   lowVol: z.boolean().nullable(), lowEdge: z.boolean().nullable(),
   distUsd: z.number(), distBps: z.number(), distSigma: z.number(),
-  chopPct: z.number().nullable(), sigma1mPct: z.number(),
+  chopPct: z.number().nullable(), hmmUnderflow: z.boolean(), sigma1mPct: z.number(),
   askDir: z.number().nullable(),
   edgeUncapped: z.number().nullable(), edgeCapped: z.number().nullable(),
 });
@@ -2750,6 +3121,19 @@ const stateResponse = z.object({
     uncappedProbUp: z.number(), uncappedProbDir: z.number(), uncappedFlipRisk: z.number(),
     version: z.string(), versionLabel: z.string(),
     quiet: quietSchema,
+    shadows: z.object({
+      settlement: z.object({
+        version: z.string(), weight: z.literal(0), probUp: z.number(),
+        direction: z.string(), stratum: z.string(), lockedSecs: z.number(),
+        lockedCoverage: z.number().nullable(), forecastAvg: z.number(),
+        detail: z.string(),
+      }).nullable(),
+      signs: z.object({
+        version: z.string(), weight: z.literal(0), probUp: z.number(),
+        direction: z.string(), buyersPctCorrected: z.number().nullable(),
+        detail: z.string(),
+      }).nullable(),
+    }),
     coverage: z.object({
       ok: z.boolean(), state: z.enum(["OK", "WAIT"]), reasons: z.array(z.string()),
       availableCount: z.number(), availableWeightPct: z.number(),
@@ -2787,7 +3171,8 @@ const stateResponse = z.object({
   record: z.object({
     right: z.number(), wrong: z.number(), pending: z.number(), void: z.number(),
     trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
-    pnl: z.number(), brier: z.number().nullable(),
+    pnl: z.number(), brier: z.number().nullable(), brierN: z.number(),
+    brierLabel: z.string(), aggregateScope: z.string(),
     scope: z.string(),
     onTime: recordStratumSchema,
     late: recordStratumSchema,
@@ -2833,7 +3218,24 @@ const stateResponse = z.object({
   // getHistory, paged with totals and the audit summary over all rows.
   ledger: z.array(windowSchema),
   ledgerTotal: z.number(),
+  quietCounters: z.object({
+    ticker: z.string().nullable(), calls: z.number(), observing: z.number(),
+    lastState: z.enum(["calling", "observing"]).nullable(),
+    source: z.string(), cohort: z.string(), label: z.string(),
+  }),
+  methodology: z.object({
+    era: z.string(), boundary: z.string(), aggregateScope: z.string(),
+    pairedBrierLabel: z.string(),
+    shadows: z.array(z.object({
+      kind: z.string(), cohort: z.string(), stratum: z.string(),
+      logged: z.number(), graded: z.number(),
+      brierShadow: z.number().nullable(), brierBrain: z.number().nullable(),
+      brierMarket: z.number().nullable(), brierN: z.number(),
+      note: z.string(),
+    })),
+  }),
   quietLog: z.object({
+    aggregateScope: z.string(),
     entered: z.number(), graded: z.number(), pending: z.number(),
     right: z.number(), wrong: z.number(),
     brierUncapped: z.number().nullable(), brierCapped: z.number().nullable(),
@@ -2851,6 +3253,7 @@ const stateResponse = z.object({
   }),
   radar: radarSchema.nullable(),
   radarLog: z.object({
+    aggregateScope: z.string(),
     logged: z.number(), graded: z.number(), pending: z.number(),
     brierFlip: z.number().nullable(), brierFlipN: z.number(),
     brierLens: z.number().nullable(), brierWeather: z.number().nullable(),
@@ -2973,7 +3376,7 @@ let evidenceCache: { fingerprint: string; value: ReturnType<typeof buildEvidence
 async function cachedEvidence(
   ctx: Ctx,
   rows: WindowRowLight[],
-  radarRows: Array<{ ticker: string; result: string | null; loggedMinute: number; brainUncappedProbUp: number | null; marketMidUp: number | null }>,
+  radarRows: Array<{ ticker: string; result: string | null; loggedMinute: number; brainUncappedProbUp: number | null; brainCappedProbUp?: number | null; marketMidUp: number | null }>,
 ): Promise<ReturnType<typeof buildEvidence>> {
   const graded = rows.filter((r) => r.status === "graded");
   const radarGraded = radarRows.filter((r) => r.result);
@@ -3044,19 +3447,44 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
   if (brain) await op("ensureQuietLog", () => ensureQuietLog(ctx, snap, brain), undefined);
   if (brain && radar) await op("ensureRadarLog", () => ensureRadarLog(ctx, snap, brain, radar), undefined);
   if (brain && radar) await op("ensureTauLog", () => ensureTauLog(ctx, snap, brain, radar), undefined);
+  if (brain) await op("ensureMethodologyShadowLog", () => ensureMethodologyShadowLog(ctx, snap, brain), undefined);
+  const quietCounters = await op("observeQuietCounters",
+    () => observeQuietCounters(ctx, snap, brain),
+    { ticker: snap.market?.ticker ?? null, calls: 0, observing: 0, lastState: null,
+      source: "server", cohort: QUIET_COUNTER_VERSION,
+      label: "Server-canonical Quiet counters (unavailable this poll — labeled, never invented)" } as QuietCountersView);
   if (brain) await op("dispatchWindowAlerts",
     () => dispatchWindowAlerts(ctx, snap, brain, radar, recordNote === "recorded-minute-5" || recordNote === "recorded-late"),
     undefined);
   await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
   await op("gradeTauLog", () => gradeTauLog(ctx), 0);
+  await op("gradeMethodologyShadowLog", () => gradeMethodologyShadowLog(ctx), 0);
   await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow), undefined);
   // Single light-column read after record/grade (H4): cumulative stats
   // must not roll off, but factors_json blobs never enter the poll scan.
   const rows = await db.select(windowLightColumns).from(schema.windows)
     .orderBy(desc(schema.windows.closeTime));
-  const quietRows = await db.select().from(schema.quietZoneLog)
-    .orderBy(desc(schema.quietZoneLog.closeTime)).limit(2000)
-    .catch(() => [] as (typeof schema.quietZoneLog.$inferSelect)[]);
+  // M5: lifetime aggregates, NO rolling cap (the old 2000/2000/4000 limits
+  // silently truncated counts/Brier/would-P&L after ~21 days). Light
+  // columns only; display slices are labeled "latest N" in the client.
+  const quietRows = await db.select({
+    id: schema.quietZoneLog.id, ticker: schema.quietZoneLog.ticker,
+    openTime: schema.quietZoneLog.openTime, closeTime: schema.quietZoneLog.closeTime,
+    enteredMinute: schema.quietZoneLog.enteredMinute,
+    direction: schema.quietZoneLog.direction, reasonsJson: schema.quietZoneLog.reasonsJson,
+    uncappedProbUp: schema.quietZoneLog.uncappedProbUp,
+    cappedProbUp: schema.quietZoneLog.cappedProbUp,
+    uncappedProbDir: schema.quietZoneLog.uncappedProbDir,
+    cappedProbDir: schema.quietZoneLog.cappedProbDir, cap: schema.quietZoneLog.cap,
+    askDir: schema.quietZoneLog.askDir, edgeUncapped: schema.quietZoneLog.edgeUncapped,
+    wouldTrade: schema.quietZoneLog.wouldTrade, marketMidUp: schema.quietZoneLog.marketMidUp,
+    result: schema.quietZoneLog.result, voidedAt: schema.quietZoneLog.voidedAt,
+    expirationValue: schema.quietZoneLog.expirationValue,
+    correct: schema.quietZoneLog.correct, wouldPnl: schema.quietZoneLog.wouldPnl,
+    floorStrike: schema.quietZoneLog.floorStrike,
+  }).from(schema.quietZoneLog)
+    .orderBy(desc(schema.quietZoneLog.closeTime))
+    .catch(() => [] as never[]);
   const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
   // C2: headline Quiet stats are on-time entries only; late entries are a
   // separate labeled stratum (preserved, excluded from headline Brier).
@@ -3069,15 +3497,30 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
     ? Math.round((rowsQ.reduce((a, q) => a + (pick(q) / 100 - (q.result === "UP" ? 1 : 0)) ** 2, 0) / rowsQ.length) * 1000) / 1000
     : null;
   const qBrier = (pick: (q: (typeof quietRows)[number]) => number) => qBrierOf(qPaired, pick);
-  const radarRows = await db.select().from(schema.radarShadowLog)
-    .orderBy(desc(schema.radarShadowLog.closeTime)).limit(2000)
-    .catch(() => [] as (typeof schema.radarShadowLog.$inferSelect)[]);
+  const radarRows = await db.select({
+    ticker: schema.radarShadowLog.ticker, closeTime: schema.radarShadowLog.closeTime,
+    loggedMinute: schema.radarShadowLog.loggedMinute,
+    direction: schema.radarShadowLog.direction,
+    flipSettlePct: schema.radarShadowLog.flipSettlePct,
+    lensUpPct: schema.radarShadowLog.lensUpPct,
+    weatherUpPct: schema.radarShadowLog.weatherUpPct,
+    brainUncappedProbUp: schema.radarShadowLog.brainUncappedProbUp,
+    brainCappedProbUp: schema.radarShadowLog.brainCappedProbUp,
+    marketMidUp: schema.radarShadowLog.marketMidUp,
+    scalpState: schema.radarShadowLog.scalpState,
+    scalpSide: schema.radarShadowLog.scalpSide,
+    result: schema.radarShadowLog.result, voidedAt: schema.radarShadowLog.voidedAt,
+  }).from(schema.radarShadowLog)
+    .orderBy(desc(schema.radarShadowLog.closeTime))
+    .catch(() => [] as never[]);
   const rGraded = radarRows.filter((r) => r.result);
   // Paired primary Brier: minute-5 readings only (loggedMinute <= 6.5, the
   // same late threshold as the call record) with same-instant brain +
   // market comparators, identical windows for every series. Late or
   // pre-comparator rows stay logged/graded, excluded from paired Brier.
-  const rPaired = rGraded.filter((r) => r.loggedMinute <= 6.5 && r.brainUncappedProbUp != null && r.marketMidUp != null);
+  // M5 one Brier: paired brain comparator is the displayed (capped) probUp,
+  // same definition as headline; uncapped stays a labeled shadow series.
+  const rPaired = rGraded.filter((r) => r.loggedMinute <= 6.5 && r.brainCappedProbUp != null && r.marketMidUp != null);
   // Radar rows have no epoch tag; match by ticker to windows. Extreme-era rows
   // used a blended call direction, so flip Brier cannot convert them safely.
   const extremeTickers = new Set(rows.filter((r) => r.brainVersion === "extreme-v2").map((r) => r.ticker));
@@ -3090,9 +3533,55 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
   // Tau_eff paired Brier by stratum: identical graded windows with
   // tau + live lens + brain + market all stored same-instant.
   // Strata from one window are correlated — n is windows per stratum.
-  const tauRows = await db.select().from(schema.tauLensLog)
-    .orderBy(desc(schema.tauLensLog.closeTime)).limit(4000)
-    .catch(() => [] as (typeof schema.tauLensLog.$inferSelect)[]);
+  const tauRows = await db.select({
+    stratum: schema.tauLensLog.stratum, result: schema.tauLensLog.result,
+    tauUpPct: schema.tauLensLog.tauUpPct, lensUpPct: schema.tauLensLog.lensUpPct,
+    brainProbUp: schema.tauLensLog.brainProbUp, marketMidUp: schema.tauLensLog.marketMidUp,
+  }).from(schema.tauLensLog)
+    .orderBy(desc(schema.tauLensLog.closeTime))
+    .catch(() => [] as never[]);
+  // M9/M10 shadow aggregates (lifetime, paired on identical windows).
+  const methodologyRows = await db.select({
+    kind: schema.methodologyShadowLog.kind, cohort: schema.methodologyShadowLog.cohort,
+    stratum: schema.methodologyShadowLog.stratum, result: schema.methodologyShadowLog.result,
+    shadowProbUp: schema.methodologyShadowLog.shadowProbUp,
+    brainProbUp: schema.methodologyShadowLog.brainProbUp,
+    marketMidUp: schema.methodologyShadowLog.marketMidUp,
+  }).from(schema.methodologyShadowLog)
+    .orderBy(desc(schema.methodologyShadowLog.closeTime))
+    .catch(() => [] as never[]);
+  const methodologyShadows = (() => {
+    const keys = new Map<string, typeof methodologyRows>();
+    for (const r of methodologyRows) {
+      const key = `${r.kind}|${r.stratum}`;
+      keys.set(key, [...(keys.get(key) ?? []), r]);
+    }
+    // Always surface both cohorts even before the first graded row.
+    for (const [kind, stratum] of [["m10-signs", "minute-5 baseline"], ["m9-settlement", "minute-5 baseline"]] as const) {
+      if (!keys.has(`${kind}|${stratum}`)) keys.set(`${kind}|${stratum}`, []);
+    }
+    return [...keys.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, rowsForKey]) => {
+      const [kind, stratum] = key.split("|") as [string, string];
+      const graded = rowsForKey.filter((r) => r.result === "UP" || r.result === "DOWN");
+      const paired = graded.filter((r) => r.brainProbUp != null && r.marketMidUp != null);
+      const shadow = brierOf(paired.map((r) => ({ probUp: r.shadowProbUp, result: r.result })));
+      const brainB = brierOf(paired.map((r) => ({ probUp: r.brainProbUp, result: r.result })));
+      const marketB = brierOf(paired.map((r) => ({ probUp: r.marketMidUp, result: r.result })));
+      return {
+        kind,
+        cohort: rowsForKey[0]?.cohort
+          ?? (kind === "m9-settlement" ? SETTLEMENT_SHADOW_VERSION : SIGN_SHADOW_VERSION),
+        stratum,
+        logged: rowsForKey.length,
+        graded: graded.length,
+        brierShadow: shadow.brier, brierBrain: brainB.brier,
+        brierMarket: marketB.brier, brierN: paired.length,
+        note: kind === "m9-settlement"
+          ? "M9 settlement-shaped shadow, weight 0. Paired Brier on identical windows vs displayed brain + market mid; checkpoints 100 interim / 200 primary per stratum, no verdict before."
+          : "M10 corrected-signs bundled shadow, weight 0. Paired Brier on identical windows vs displayed brain + market mid; checkpoints 100 interim / 200 primary, no verdict before. Bundled corrections are not individually attributable.",
+      };
+    });
+  })();
   const tauStrataOrder = ["minute-5 baseline", "120-60s pre-final", "60-45s", "45-30s", "30-15s", "15-5s"];
   const tauStrata = tauStrataOrder.map((stratum) => {
     const paired = tauRows.filter((r) => r.stratum === stratum && r.result
@@ -3202,7 +3691,7 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
       availableCount: brain.availableCount, staleWarning: brain.staleWarning,
       uncappedProbUp: brain.uncappedProbUp, uncappedProbDir: brain.uncappedProbDir,
       uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet, coverage: brain.coverage,
-      version: brain.version, versionLabel: brain.versionLabel,
+      version: brain.version, versionLabel: brain.versionLabel, shadows: brain.shadows,
       factors: brain.factors,
     } : null,
     decision: dec ? { trade: dec.trade, edge: dec.edge, netEdge: dec.netEdge, stake: dec.stake, reason: dec.reason, gateVersion: dec.gateVersion, askDir, contracts: dec.contracts, fee: dec.fee, cost: dec.cost } : null,
@@ -3243,7 +3732,9 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
       tradeWins: headline.onTime.tradeWins,
       tradeLosses: headline.onTime.tradeLosses,
       pnl: headline.onTime.pnl,
-      brier,
+      brier, brierN: headline.onTime.brierN,
+      brierLabel: HEADLINE_BRIER_LABEL,
+      aggregateScope: LIFETIME_SCOPE_LABEL,
       scope: headline.onTime.label,
       onTime: headline.onTime,
       late: headline.late,
@@ -3256,7 +3747,14 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
     evidence,
     ledger,
     ledgerTotal: rows.length,
+    quietCounters,
+    methodology: {
+      era: BRAIN_ERA, boundary: METHODOLOGY_A_BOUNDARY_ISO,
+      aggregateScope: LIFETIME_SCOPE_LABEL, pairedBrierLabel: PAIRED_BRIER_LABEL,
+      shadows: methodologyShadows,
+    },
     quietLog: {
+      aggregateScope: LIFETIME_SCOPE_LABEL,
       entered: qOnTime.length,
       graded: qGraded.length,
       pending: qOnTime.filter((q) => !q.result && !q.voidedAt).length,
@@ -3294,6 +3792,7 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
     },
     radar,
     radarLog: {
+      aggregateScope: LIFETIME_SCOPE_LABEL,
       logged: radarRows.length,
       graded: rGraded.length,
       pending: radarRows.length - rGraded.length,
@@ -3306,7 +3805,7 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
       brierFlipN: rPaired.filter((r) => r.flipSettlePct != null && !extremeTickers.has(r.ticker)).length,
       brierLens: rBrier((r) => r.lensUpPct),
       brierWeather: rBrier((r) => r.weatherUpPct),
-      brierBrain: rBrier((r) => r.brainUncappedProbUp),
+      brierBrain: rBrier((r) => r.brainCappedProbUp),
       brierMarket: rBrier((r) => r.marketMidUp),
       brierN: rPaired.length,
       lateLogged: radarRows.filter((r) => r.loggedMinute > 6.5).length,
@@ -3316,7 +3815,7 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
         logged: tauRows.length,
         graded: tauRows.filter((r) => r.result).length,
         strata: tauStrata,
-        note: "Tau_eff lens shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it. Paired Brier on identical windows per stratum vs live lens, brain, and market (brain comparator is the brain read stored at logging instant). Checkpoints 100 interim / 200 primary per stratum — no verdict before. 1-minute server pass captures baseline + 15-5s closed-app; other strata while polls run. 29-factor call and record untouched.",
+        note: "Tau_eff lens shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it. Paired Brier on identical windows per stratum vs live lens, brain, and market (tau brain comparator is the UNCAPPED brain read stored at logging instant — a labeled shadow comparator, not the headline displayed Brier). Lifetime aggregates, no rolloff. Checkpoints 100 interim / 200 primary per stratum — no verdict before. 1-minute server pass captures baseline + 15-5s closed-app; other strata while polls run. 29-factor call and record untouched.",
       },
     },
   };
@@ -3828,6 +4327,8 @@ async function recordMinute5Inner(
     if (brain) await op("ensureQuietLog", () => ensureQuietLog(ctx, snap, brain), undefined);
     if (brain && radar) await op("ensureRadarLog", () => ensureRadarLog(ctx, snap, brain, radar), undefined);
     if (brain && radar) await op("ensureTauLog", () => ensureTauLog(ctx, snap, brain, radar), undefined);
+    if (brain) await op("ensureMethodologyShadowLog", () => ensureMethodologyShadowLog(ctx, snap, brain), undefined);
+    await op("observeQuietCounters", () => observeQuietCounters(ctx, snap, brain), undefined);
     if (brain && args.dispatchAlerts !== false) {
       await op("dispatchWindowAlerts",
         () => dispatchWindowAlerts(ctx, snap, brain, radar, note === "recorded-minute-5" || note === "recorded-late"),
@@ -3841,6 +4342,7 @@ async function recordMinute5Inner(
     await op("gradeQuietLog", () => gradeQuietLog(ctx), 0);
     await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
     await op("gradeTauLog", () => gradeTauLog(ctx), 0);
+    await op("gradeMethodologyShadowLog", () => gradeMethodologyShadowLog(ctx), 0);
     await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow, args.dispatchAlerts !== false), undefined);
     await noteSchedulerTick(ctx, {
       ok: errors.length === 0, note, ticker: snap.market?.ticker ?? null, intervalMs,

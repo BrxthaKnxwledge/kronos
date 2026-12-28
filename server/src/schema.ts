@@ -318,3 +318,57 @@ export const schedulerState = sqliteTable("scheduler_state", {
   tickCount: integer("tick_count").notNull().default(0),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+// Methodology A shadow log (migration 0020, audit M9/M10): prospective
+// weight-0 candidate reads — settlement-shaped (M9) and corrected-signs
+// (M10) — one row per window+kind+stratum, Brier-graded against official
+// settlement on identical windows vs the brain/market comparators stored
+// at the same instant. Separate from `windows`; never moves the call,
+// $5 book, or graded record. Cohort/version labels the boundary; no
+// backfill of pre-boundary windows.
+export const methodologyShadowLog = sqliteTable("methodology_shadow_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticker: text("ticker").notNull(),
+  kind: text("kind", { enum: ["m9-settlement", "m10-signs"] }).notNull(),
+  stratum: text("stratum").notNull(),
+  cohort: text("cohort").notNull(),
+  openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
+  closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
+  floorStrike: real("floor_strike").notNull(),
+  loggedAt: integer("logged_at", { mode: "timestamp_ms" }).notNull(),
+  loggedMinute: real("logged_minute").notNull(),
+  secsLeft: real("secs_left"),
+  direction: text("direction", { enum: ["UP", "DOWN"] }).notNull(),
+  shadowProbUp: real("shadow_prob_up").notNull(),
+  brainProbUp: real("brain_prob_up"),
+  brainUncappedProbUp: real("brain_uncapped_prob_up"),
+  marketMidUp: real("market_mid_up"),
+  detailJson: text("detail_json"),
+  result: text("result", { enum: ["UP", "DOWN"] }),
+  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
+  expirationValue: real("expiration_value"),
+  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (t) => [
+  uniqueIndex("methodology_shadow_log_ticker_kind_stratum").on(t.ticker, t.kind, t.stratum),
+  index("methodology_shadow_log_result_close_time").on(t.result, t.closeTime),
+  index("methodology_shadow_log_close_time").on(t.closeTime),
+  check("methodology_shadow_log_result_check", sql`${t.result} IS NULL OR ${t.result} IN ('UP','DOWN')`),
+  check("methodology_shadow_log_prob_check", sql`${t.shadowProbUp} >= 0 AND ${t.shadowProbUp} <= 100`),
+]);
+
+// Server Quiet counters (migration 0020, audit M18): canonical transition
+// counts per window, observed by the server from the brain's own Quiet
+// state — never from client localStorage. Validated on read/write
+// (methodology-a.ts); invalid state restarts that ticker from zero.
+export const quietCounterState = sqliteTable("quiet_counter_state", {
+  ticker: text("ticker").primaryKey(),
+  calls: integer("calls").notNull().default(0),
+  observing: integer("observing").notNull().default(0),
+  lastState: text("last_state", { enum: ["calling", "observing"] }),
+  cohort: text("cohort").notNull(),
+  firstObservedAt: integer("first_observed_at", { mode: "timestamp_ms" }).notNull(),
+  lastObservedAt: integer("last_observed_at", { mode: "timestamp_ms" }).notNull(),
+}, (t) => [
+  check("quiet_counter_state_counts_check", sql`${t.calls} >= 0 AND ${t.observing} >= 0`),
+]);

@@ -24,6 +24,7 @@ function radarRow(overrides: Partial<RadarEvidenceRow> = {}): RadarEvidenceRow {
     result: "UP",
     loggedMinute: 5,
     brainUncappedProbUp: 60,
+    brainCappedProbUp: 60,
     marketMidUp: 50,
     ...overrides,
   };
@@ -102,7 +103,7 @@ describe("brain vs market head to head", () => {
       ...rows(100),
       radarRow({ ticker: "LATE-1", loggedMinute: 7 }),
       radarRow({ ticker: "NO-MARKET", marketMidUp: null }),
-      radarRow({ ticker: "NO-BRAIN", brainUncappedProbUp: null }),
+      radarRow({ ticker: "NO-BRAIN", brainUncappedProbUp: null, brainCappedProbUp: null }),
       radarRow({ ticker: "EXTREME-1" }),
     ], new Set(["EXTREME-1"]));
     expect(filtered.n).toBe(100);

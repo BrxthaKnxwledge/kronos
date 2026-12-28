@@ -57,6 +57,7 @@ describe("SQLite migrations", () => {
       for (const name of [
         "windows", "snapshots", "quiet_zone_log", "radar_shadow_log", "tau_lens_log",
         "push_config", "push_subscriptions", "push_alert_log", "scheduler_state", "feed_health",
+        "methodology_shadow_log", "quiet_counter_state",
       ]) {
         expect(tables).toContain(name);
       }
@@ -90,7 +91,7 @@ describe("SQLite migrations", () => {
       ]));
 
       const migrationsResult = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsResult.rows[0]?.n)).toBe(19);
+      expect(Number(migrationsResult.rows[0]?.n)).toBe(20);
 
       await opened.db.insert(schema.windows).values({
         ticker: "KXBTC15M-PERSIST-00",
@@ -105,7 +106,7 @@ describe("SQLite migrations", () => {
       const rows = await opened.db.select().from(schema.windows);
       expect(rows.map((r) => r.ticker)).toEqual(["KXBTC15M-PERSIST-00"]);
       const migrationsAgain = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsAgain.rows[0]?.n)).toBe(19);
+      expect(Number(migrationsAgain.rows[0]?.n)).toBe(20);
     } finally {
       try { opened.client.close(); } catch { /* already closed */ }
       await rm(tempDir, { recursive: true, force: true });
@@ -387,7 +388,7 @@ describe("database-backed actions", () => {
       expect(row.status).toBe("pending");
       expect(row.direction).toBe(result.direction);
       expect(row.probDir).toBe(result.probDir);
-      expect(row.brainVersion).toBe("kronos29");
+      expect(row.brainVersion).toBe("kronos29-mA-2026-12-28");
       expect(row.recordMinute).toBeGreaterThanOrEqual(5);
       expect(row.recordMinute).toBeLessThanOrEqual(6.5);
       expect(row.late).toBe(0);

@@ -114,6 +114,8 @@ export type RadarEvidenceRow = {
   result: string | null;
   loggedMinute: number;
   brainUncappedProbUp: number | null;
+  /** Displayed (Quiet-capped) probUp — the ONE brain Brier definition (M5). */
+  brainCappedProbUp?: number | null;
   marketMidUp: number | null;
 };
 
@@ -181,11 +183,16 @@ const brier = (items: Array<{ p: number; up: boolean }>) => {
 };
 
 export function buildHeadToHead(radarRows: RadarEvidenceRow[], extremeTickers: ReadonlySet<string> = new Set()): HeadToHead {
+  // M5: one brain Brier definition everywhere — the displayed
+  // (Quiet-capped) probUp, same as the headline record Brier. The paired
+  // subset (same-instant market mid present) is labeled by n; rows without
+  // a stored capped comparator are excluded from pairing, never backfilled
+  // from the uncapped read.
   const paired = radarRows.filter((r) => (r.result === "UP" || r.result === "DOWN")
-    && r.loggedMinute <= 6.5 && r.brainUncappedProbUp != null && r.marketMidUp != null
+    && r.loggedMinute <= 6.5 && r.brainCappedProbUp != null && r.marketMidUp != null
     && !extremeTickers.has(r.ticker));
   const n = paired.length;
-  const brain = brier(paired.map((r) => ({ p: (r.brainUncappedProbUp ?? 50) / 100, up: r.result === "UP" })));
+  const brain = brier(paired.map((r) => ({ p: (r.brainCappedProbUp ?? 50) / 100, up: r.result === "UP" })));
   const market = brier(paired.map((r) => ({ p: (r.marketMidUp ?? 50) / 100, up: r.result === "UP" })));
   return {
     n,
@@ -423,7 +430,7 @@ export function buildEvidence(rows: EvidenceRow[], radarRows: RadarEvidenceRow[]
       `A band needs at least ${CALIBRATION_MIN_SAMPLE} graded calls before it is shown as enough data.`,
       `Factor scoreboard uses stored factors_json from graded 29-factor rows; high weight means weight ≥ ${HIGH_WEIGHT_PCT.toFixed(1)}% at minute-5 lock.`,
       "Factor Brier maps factor score to a 50% ± 50% probability; it is a single-factor diagnostic, not the 29-factor brain Brier. Caveat: that score-to-probability mapping is arbitrary and miscalibrated by construction — a factor score was never a calibrated probability — so factor Brier ranks factors only roughly and is not comparable to brain or market Brier. High-weight rows are also a selected subset (weight ≥ threshold at lock), not a random sample.",
-      `Retired Extreme v2 rows are kept separate (${excludedRetired} excluded). Head-to-head brain vs market needs ${HEAD_TO_HEAD_INTERIM} paired windows for interim and ${HEAD_TO_HEAD_PRIMARY} for primary. Caveats: the market comparator is the market midpoint (mid) — no bid/ask spread, no fees, no slippage — so it is not a price anyone could have traded at; and factor 16 reads the Kalshi market price into the brain, so brain-vs-market is not an independent comparison. Paired windows are a selected subset (both reads present, on-time), and checkpoint reads are post-hoc looks at accumulating data, not pre-registered tests.`,
+      `Retired Extreme v2 rows are kept separate (${excludedRetired} excluded). Head-to-head brain Brier uses the same displayed (Quiet-capped) probUp definition as the headline record Brier (one brain Brier; the paired subset and its n are labeled, uncapped shadow comparators are separate and never pooled). Head-to-head brain vs market needs ${HEAD_TO_HEAD_INTERIM} paired windows for interim and ${HEAD_TO_HEAD_PRIMARY} for primary. Caveats: the market comparator is the market midpoint (mid) — no bid/ask spread, no fees, no slippage — so it is not a price anyone could have traded at; and factor 16 reads the Kalshi market price into the brain, so brain-vs-market is not an independent comparison. Paired windows are a selected subset (both reads present, on-time), and checkpoint reads are post-hoc looks at accumulating data, not pre-registered tests.`,
     ].join(" "),
   };
 }

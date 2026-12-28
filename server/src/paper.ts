@@ -3,12 +3,16 @@
 // keeps exact-cent results (e.g. 100 contracts at 50c = 175c) from rounding up
 // because of binary floating-point noise.
 //
-// Prospective gate cohort (audit K2, 2026-12-28): rows recorded under
-// GATE_VERSION are decided by net-of-fee edge, a VWAP re-run of the full
-// gate on the actual fill, missing-book = NO TRADE, and stake = entry cost
-// (win = contracts - cost, loss = -cost). Pre-cohort rows keep their
-// legacy stake convention in grading/audit; history is never rewritten.
-export const GATE_VERSION = "k2-net-edge-vwap-coverage-2026-12-28";
+// Prospective gate cohorts: K2 (2026-12-28) decided rows by net-of-fee
+// edge, a VWAP re-run of the full gate on the actual fill, missing-book =
+// NO TRADE, and stake = entry cost (win = contracts - cost, loss = -cost).
+// L2 / Methodology A (2026-12-28, boundary in methodology-a.ts) adds:
+// INTEGER contracts only (Kalshi contracts are whole), and the taker fee
+// rounded UP to whole cents PER BOOK LEVEL walked, not once on the VWAP.
+// Rows recorded under earlier cohorts keep their fractional contracts /
+// single-VWAP fee exactly as recorded; history is never rewritten.
+export const GATE_VERSION = "mA-L2-integer-per-level-fees-2026-12-28";
+export const LEGACY_GATE_VERSION_K2 = "k2-net-edge-vwap-coverage-2026-12-28";
 export const PAPER_BUDGET = 5;
 export const MIN_NET_EDGE = 0.04;
 export const MIN_PROB_DIR = 55;
@@ -24,20 +28,23 @@ export function paperCost(contracts: number, askDir: number, fee: number): numbe
   return contracts * askDir + fee;
 }
 
-// Largest fractional contract count whose price + cent-rounded fee fits the
-// $5 budget. Binary search avoids fixed-point oscillation at fee steps.
-// `cost` is the total entry cost in dollars, including the fee.
+// Largest INTEGER contract count whose price + cent-rounded fee fits the
+// budget (L2). Zero when even one contract + fee exceeds the budget.
 export function paperSize(askDir: number, stake = 5): { contracts: number; fee: number; cost: number } {
-  const stakeCents = stake * 100;
-  const priceCents = askDir * 100;
-  let lo = 0, hi = stakeCents / priceCents;
-  for (let i = 0; i < 80; i++) {
-    const mid = (lo + hi) / 2;
-    const spendCents = mid * priceCents + kalshiFeeCents(mid, askDir);
-    if (spendCents <= stakeCents - 1e-7) lo = mid; else hi = mid;
+  if (!Number.isFinite(askDir) || askDir <= 0 || askDir >= 1 || !(stake > 0)) {
+    return { contracts: 0, fee: 0, cost: 0 };
   }
-  const fee = kalshiFeeCents(lo, askDir) / 100;
-  return { contracts: lo, fee, cost: paperCost(lo, askDir, fee) };
+  const budgetCents = Math.round(stake * 100);
+  let contracts = Math.floor(budgetCents / (askDir * 100));
+  while (contracts > 0
+    && contracts * askDir * 100 + kalshiFeeCents(contracts, askDir) > budgetCents + 1e-9) {
+    contracts--;
+  }
+  while ((contracts + 1) * askDir * 100 + kalshiFeeCents(contracts + 1, askDir) <= budgetCents + 1e-9) {
+    contracts++;
+  }
+  const fee = kalshiFeeCents(contracts, askDir) / 100;
+  return { contracts, fee, cost: Math.round(paperCost(contracts, askDir, fee) * 100) / 100 };
 }
 
 /** Fee per contract in dollars at the planned size (cent-rounded total). */
@@ -48,11 +55,13 @@ export function feePerContract(askDir: number, contracts?: number): number {
 }
 
 /** Gross edge (prob - ask) and net edge after the Kalshi taker fee (H8). */
-export function netEdge(probDir: number, askDir: number, contracts?: number): {
-  grossEdge: number; feePerContract: number; netEdge: number;
-} {
+export function netEdge(
+  probDir: number, askDir: number, contracts?: number, feePerContractOverride?: number,
+): { grossEdge: number; feePerContract: number; netEdge: number } {
   const grossEdge = probDir / 100 - askDir;
-  const fee = feePerContract(askDir, contracts);
+  const fee = feePerContractOverride != null && Number.isFinite(feePerContractOverride)
+    ? feePerContractOverride
+    : feePerContract(askDir, contracts);
   return { grossEdge, feePerContract: fee, netEdge: grossEdge - fee };
 }
 
@@ -72,12 +81,13 @@ export type PaperGate = {
  */
 export function evaluatePaperGate(
   probDir: number | null | undefined, askDir: number | null | undefined, contracts?: number,
+  feePerContractOverride?: number,
 ): PaperGate {
   if (probDir == null || !Number.isFinite(probDir) || askDir == null
     || !Number.isFinite(askDir) || askDir <= 0 || askDir >= 1) {
     return { ok: false, grossEdge: null, netEdge: null, feePerContract: null, reasons: ["no live ask/probability"] };
   }
-  const e = netEdge(probDir, askDir, contracts);
+  const e = netEdge(probDir, askDir, contracts, feePerContractOverride);
   const reasons: string[] = [];
   if (probDir < MIN_PROB_DIR) reasons.push(`lean ${probDir.toFixed(1)} < ${MIN_PROB_DIR}`);
   if (askDir < MIN_ASK || askDir > MAX_ASK) {
@@ -116,14 +126,15 @@ function cleanLevels(levels: AskLevel[] | null | undefined): AskLevel[] {
 }
 
 /**
- * Realistic paper fill against the ask ladder (C3/C4/H9). A $5-budget
- * market order walks the book; the FULL gate (net edge >= 4pts after
- * fees, prob >= 55, VWAP <= 92c) is re-run on the fill VWAP. If the
- * planned size fails at its VWAP, the fill is reduced to the largest
- * gate-passing prefix and labeled PARTIAL; if no meaningful prefix
- * passes, it aborts as GATE_FAIL / NO TRADE. A missing order book is
- * UNKNOWN and NO TRADE — never a full quoted-ask fill. Depth at ask
- * counts only levels at the ask, not ask+0.5c. Stake = entry cost.
+ * Realistic paper fill against the ask ladder (C3/C4/H9 + L2). Integer
+ * contracts only; each book level walked is a separate fill whose taker
+ * fee rounds UP to whole cents at that level's price (per-level fees sum
+ * to more than one fee on the VWAP — that is the point). The FULL gate
+ * (net edge >= 4pts after the actual per-level fees, prob >= 55, VWAP
+ * <= 92c) is re-run on the fill; the largest gate-passing integer prefix
+ * within budget fills, labeled PARTIAL when below planned size. Missing
+ * book = UNKNOWN / NO TRADE. Depth at ask counts whole contracts at the
+ * ask. Stake = entry cost.
  */
 export function planPaperFill(
   askDir: number,
@@ -138,71 +149,67 @@ export function planPaperFill(
     stake: 0, trade: false, gate, gateVersion: GATE_VERSION,
   });
   if (levels == null) {
-    // C4: missing book fails closed.
     return noTrade("UNKNOWN", null, evaluatePaperGate(probDir, askDir, planned.contracts));
   }
-  const book = cleanLevels(levels);
+  const book = cleanLevels(levels)
+    .map((l) => ({ price: l.price, size: Math.floor(l.size) }))
+    .filter((l) => l.size >= 1);
   const depthAtAsk = book.filter((l) => l.price <= askDir + 1e-9).reduce((a, l) => a + l.size, 0);
   const totalDepth = book.reduce((a, l) => a + l.size, 0);
-  if (totalDepth <= 1e-9) {
+  if (totalDepth < 1 || planned.contracts < 1) {
     return noTrade("THIN", depthAtAsk, evaluatePaperGate(probDir, askDir, planned.contracts));
   }
-  const quote = (n: number) => {
-    if (n <= 0) return { sum: 0, vwap: 0, feeCents: 0, totalCents: 0 };
+  const budgetCents = Math.round(stake * 100);
+  type Quote = {
+    contracts: number; sumCents: number; feeCents: number; totalCents: number;
+    vwap: number; levelsUsed: Array<{ price: number; take: number; feeCents: number }>;
+  };
+  const quote = (n: number): Quote | null => {
+    if (!Number.isInteger(n) || n < 1) return null;
     let need = n;
-    let sum = 0;
+    let sumCents = 0;
+    let feeCents = 0;
+    const levelsUsed: Quote["levelsUsed"] = [];
     for (const level of book) {
-      if (need <= 1e-12) break;
+      if (need <= 0) break;
       const take = Math.min(need, level.size);
-      sum += take * level.price;
+      const levelFeeCents = kalshiFeeCents(take, level.price); // L2: ceil per level
+      sumCents += take * level.price * 100;
+      feeCents += levelFeeCents;
+      levelsUsed.push({ price: level.price, take, feeCents: levelFeeCents });
       need -= take;
     }
-    if (need > 1e-8) return null;
-    const vwap = sum / n;
-    const feeCents = kalshiFeeCents(n, vwap);
-    return { sum, vwap, feeCents, totalCents: sum * 100 + feeCents };
+    if (need > 0) return null;
+    return {
+      contracts: n, sumCents, feeCents, totalCents: sumCents + feeCents,
+      vwap: sumCents / 100 / n, levelsUsed,
+    };
   };
-  // Largest size within budget whose VWAP still passes the full gate.
-  // VWAP is non-decreasing in size, so gate passage is monotone enough
-  // for binary search (fee rounding can wiggle by <0.1pt; the final
-  // candidate is re-checked exactly below).
-  const budgetCents = stake * 100;
-  const passes = (n: number): boolean => {
-    if (n <= 1e-9) return false;
-    const q = quote(n);
-    if (!q || q.totalCents > budgetCents - 1e-7) return false;
-    return evaluatePaperGate(probDir, q.vwap, n).ok;
-  };
+  const gateFor = (q: Quote) => evaluatePaperGate(
+    probDir, Math.round(q.vwap * 1e6) / 1e6, q.contracts,
+    q.feeCents / 100 / q.contracts,
+  );
   const maxN = Math.min(planned.contracts, totalDepth);
-  let lo = 0, hi = maxN;
-  if (passes(maxN)) {
-    lo = maxN;
-  } else {
-    for (let i = 0; i < 80; i++) {
-      const mid = (lo + hi) / 2;
-      if (passes(mid)) lo = mid; else hi = mid;
-    }
+  let chosen: Quote | null = null;
+  for (let n = maxN; n >= 1; n--) {
+    const q = quote(n);
+    if (!q || q.totalCents > budgetCents + 1e-9) continue;
+    if (gateFor(q).ok) { chosen = q; break; }
   }
-  const filled = lo;
-  const q = quote(filled);
-  // A fraction-of-a-contract stub that only passes because the fee rounds
-  // to a cent is not a trade; require at least half a contract.
-  if (filled < 0.5 || !q) {
-    const atPlanned = quote(Math.min(maxN, planned.contracts));
+  if (!chosen) {
+    const atMax = quote(maxN);
     return noTrade("GATE_FAIL", depthAtAsk,
-      evaluatePaperGate(probDir, atPlanned?.vwap ?? askDir, Math.min(maxN, planned.contracts)));
+      atMax ? gateFor(atMax) : evaluatePaperGate(probDir, askDir, planned.contracts));
   }
-  const avgAsk = Math.round(q.vwap * 1e6) / 1e6;
-  const gate = evaluatePaperGate(probDir, avgAsk, filled);
-  if (!gate.ok) return noTrade("GATE_FAIL", depthAtAsk, gate);
-  const fee = q.feeCents / 100;
-  const cost = Math.round((filled * avgAsk + fee) * 100) / 100;
-  const full = filled >= planned.contracts - 1e-6;
+  const avgAsk = Math.round(chosen.vwap * 1e6) / 1e6;
+  const gate = gateFor(chosen);
+  const fee = chosen.feeCents / 100;
+  const cost = Math.round(chosen.totalCents) / 100;
   return {
-    status: full ? "FILLED" : "PARTIAL",
+    status: chosen.contracts >= planned.contracts ? "FILLED" : "PARTIAL",
     plannedContracts: planned.contracts,
     depthAtAsk,
-    contracts: filled,
+    contracts: chosen.contracts,
     ask: avgAsk,
     fee,
     cost,

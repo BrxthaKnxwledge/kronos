@@ -325,7 +325,7 @@ describe("point-in-time recording and audit", () => {
       expect(parsePointInTimeReceipt(normal.factorInputsJson)!.ok).toBe(true);
       expect(normal.trade).toBe(1);
       expect(normal.stake).toBe(normal.entryCost!);
-      expect(normal.gateVersion).toContain("k2-");
+      expect(normal.gateVersion).toContain("mA-L2-integer-per-level-fees"); // L2 prospective cohort
       expect(normal.fillStatus).toBe("FILLED");
 
       const blocked = await run("KXBTC15M-PIT-BLOCK-00", new Date(now + 2 * 60_000).toISOString());

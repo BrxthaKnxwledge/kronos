@@ -43,10 +43,15 @@ function CardRowCheck({ row }: { row: LedgerRow | null }) {
   );
 }
 
+/* L2: new paper fills are whole contracts; legacy fractional rows keep 2dp. */
+const fmtContracts = (contracts: number) =>
+  Number.isInteger(contracts) ? String(contracts) : contracts.toFixed(2);
 const tradeSizeText = (contracts: number | null, fee: number | null, cost: number | null) =>
-  `${contracts != null ? contracts.toFixed(2) : "—"} contracts · fee ${fee != null ? `$${fee.toFixed(2)}` : "—"} · entry cost ${cost != null ? `$${cost.toFixed(2)}` : "—"}`;
+  `${contracts != null ? fmtContracts(contracts) : "—"} contracts · fee ${fee != null ? `$${fee.toFixed(2)}` : "—"} · entry cost ${cost != null ? `$${cost.toFixed(2)}` : "—"}`;
 const brainVersionLabel = (v: string | null | undefined) =>
-  v === "extreme-v2" ? "EXTREME v2 · retired" : v === "kronos29" ? "29F" : "—";
+  v === "extreme-v2" ? "EXTREME v2 · retired"
+  : v === "kronos29-mA-2026-12-28" ? "29F · Methodology A"
+  : v === "kronos29" ? "29F" : "—";
 /* H17: the stored/live "flipRisk" is 100 - confidence (server sets it that
    way too) — a complement, not a modeled flip probability. Label it so.
    Modeled flip risk lives in Flip Radar (shadow). */
@@ -60,7 +65,7 @@ const isStaleData = (fetchedAt: string | null | undefined, now: number, pollErro
   return ageSec > 45 || ageSec < -30;
 };
 const fmtLockReceipt = (receipt: NonNullable<LedgerRow["lockReceipt"]>) => {
-  const base = `Locked ${etDateTime(receipt.lockedAt)} ET · entry ask ${cents(receipt.entryAsk)} · ${receipt.contracts.toFixed(2)} contracts · fee $${receipt.fee.toFixed(2)} · entry cost $${receipt.cost.toFixed(2)} · ${brainVersionLabel(receipt.brainVersion)}`;
+  const base = `Locked ${etDateTime(receipt.lockedAt)} ET · entry ask ${cents(receipt.entryAsk)} · ${fmtContracts(receipt.contracts)} contracts · fee $${receipt.fee.toFixed(2)} · entry cost $${receipt.cost.toFixed(2)} · ${brainVersionLabel(receipt.brainVersion)}`;
   const pit = receipt.pointInTime;
   if (!pit) return base;
   const check = pit.ok
@@ -278,7 +283,7 @@ const LedgerRowView = memo(function LedgerRowView({ r }: { r: LedgerRow }) {
           <span>market void or cancelled — excluded from record and audit checks</span>
         ) : r.trade ? (
           <>
-            {r.fillStatus === "PARTIAL" ? `✓ partial $${r.stake.toFixed(2)} paper` : "✓ $5 paper"}{r.contracts != null && <> · {r.contracts.toFixed(2)} contracts</>}{r.fee != null && <> · fee ${r.fee.toFixed(2)}</>}{r.cost != null && <> · entry cost ${r.cost.toFixed(2)}</>}
+            {r.fillStatus === "PARTIAL" ? `✓ partial $${r.stake.toFixed(2)} paper` : "✓ $5 paper"}{r.contracts != null && <> · {fmtContracts(r.contracts)} contracts</>}{r.fee != null && <> · fee ${r.fee.toFixed(2)}</>}{r.cost != null && <> · entry cost ${r.cost.toFixed(2)}</>}
             {r.fillStatus && <> · fill {r.fillStatus}{r.fillAskDepth != null && <> (depth {r.fillAskDepth.toFixed(2)})</>}</>}{" · "}{fmtPnl(r.pnl)}
           </>
         ) : r.fillStatus === "THIN" ? "✕ NO TRADE · thin book" : "✕ NO TRADE"}
@@ -317,7 +322,9 @@ function BigRead({ label, value, color, sub }: { label: string; value: string; c
    a LOCKED call always shows, even inside the zone. */
 type QuietPref = { on: boolean; usd: number };
 const QUIET_PREF_KEY = "kronos-quiet-zone-pref";
-const QUIET_COUNTER_KEY = "kronos-quiet-zone-counters";
+/* M18: Quiet counters are server-canonical; the old device-local
+   localStorage counter is retired (never read/written). Only the
+   display preference above stays on this device. */
 function loadQuietPref(): QuietPref {
   try {
     const raw = localStorage.getItem(QUIET_PREF_KEY);
@@ -339,11 +346,16 @@ function effectiveQuiet(d: State, pref: QuietPref): EffectiveQuiet | null {
   if (!brain) return null;
   const q = brain.quiet;
   const nearUserZone = Math.abs(q.distUsd) <= pref.usd;
-  const active = pref.on && (
+  /* M8: HMM underflow = chop unknown -> Quiet fail-closed WAIT; the
+     device toggle cannot switch this canonical rule off. */
+  const active = q.hmmUnderflow || (pref.on && (
     (nearUserZone && (q.chop === true || q.lowVol === true)) ||
     (q.chop === true && q.lowVol === true && q.lowEdge === true)
-  );
+  ));
   const reasons: string[] = [];
+  if (active && q.hmmUnderflow) {
+    reasons.push("HMM underflow — chop unknown (null, not 0%); Quiet fail-closed WAIT, confidence capped, NO TRADE");
+  }
   if (active) {
     if (nearUserZone) reasons.push(`Inside your $${pref.usd} quiet zone: BTC is $${Math.abs(q.distUsd).toFixed(2)} ${q.distUsd >= 0 ? "above" : "below"} target`);
     if (q.chop) reasons.push(`Chop: regime HMM chop posterior ${(q.chopPct ?? 0).toFixed(0)}% (≥45%)`);
@@ -381,13 +393,13 @@ function effectiveQuiet(d: State, pref: QuietPref): EffectiveQuiet | null {
 
 function QuietZoneCard({ d, pref, setPref, eff, counters }: {
   d: State; pref: QuietPref; setPref: (p: QuietPref) => void;
-  eff: EffectiveQuiet | null; counters: { calls: number; observing: number };
+  eff: EffectiveQuiet | null; counters: State["quietCounters"];
 }) {
   const [showInfo, setShowInfo] = useState(false);
   const brain = d.brain;
   const q = brain?.quiet;
   const distUsd = q?.distUsd ?? null;
-  const status = !brain ? "UNAVAILABLE" : !pref.on ? "OFF — CALLING NORMALLY" : eff?.active ? "OBSERVING" : "CALLING NORMALLY";
+  const status = !brain ? "UNAVAILABLE" : q?.hmmUnderflow ? "OBSERVING — HMM UNDERFLOW (FAIL-CLOSED)" : !pref.on ? "OFF — CALLING NORMALLY" : eff?.active ? "OBSERVING" : "CALLING NORMALLY";
   const liveLine = brain && distUsd != null
     ? `BTC is $${Math.abs(distUsd).toFixed(2)} ${distUsd >= 0 ? "above" : "below"} target, ${eff?.nearUserZone ? "inside" : "outside"} your $${pref.usd} quiet zone — ${eff?.active ? "observing" : "calling normally"}${pref.on ? "" : " (Quiet Zone off)"}.`
     : "Live BTC-vs-target reading unavailable — labeled, never invented.";
@@ -451,12 +463,12 @@ function QuietZoneCard({ d, pref, setPref, eff, counters }: {
       )}
       <div className="grid grid-cols-2 gap-2 mt-3">
         <div className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-2.5 text-center">
-          <div className="text-[10px] tracking-[0.18em] text-[var(--dim)]">CALLS THIS WINDOW</div>
+          <div className="text-[10px] tracking-[0.18em] text-[var(--dim)]">CALLS THIS WINDOW (SERVER)</div>
           <div className="text-2xl font-bold mt-0.5">{brain ? counters.calls : "—"}</div>
           {!brain && <div className="text-[10px] text-[var(--dim)]">UNAVAILABLE</div>}
         </div>
         <div className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-2.5 text-center">
-          <div className="text-[10px] tracking-[0.18em] text-[var(--dim)]">OBSERVING</div>
+          <div className="text-[10px] tracking-[0.18em] text-[var(--dim)]">OBSERVING (SERVER)</div>
           <div className="text-2xl font-bold mt-0.5" style={{ color: eff?.active ? "var(--down)" : undefined }}>{brain ? counters.observing : "—"}</div>
           <div className="text-[10px] tracking-wider" style={{ color: eff?.active ? "var(--down)" : "var(--dim)" }}>{status}</div>
         </div>
@@ -465,7 +477,7 @@ function QuietZoneCard({ d, pref, setPref, eff, counters }: {
         Early mode waits while BTC is within ${pref.usd} of the target (with chop and/or low volatility, or chop + low vol + low edge),
         then calls again once price breaks away. Inside the zone confidence is capped at {q ? q.cap.toFixed(1) : "the server cap"} and NO TRADE is forced.
         A LOCKED minute-5 call always shows, even inside the zone. Paper only — exact probabilities, and the graded record is unchanged.
-        Counters are counted on this device from live window state; unavailable is labeled, never invented.
+        Counters are server-canonical transitions of the brain's own Quiet state this window (validated, not device-counted; your slider does not rewrite them); unavailable is labeled, never invented.
       </p>
       {showInfo && (
         <p className="text-xs text-[var(--dim)] leading-snug mt-2 border-t border-[var(--border)] pt-2">
@@ -473,6 +485,7 @@ function QuietZoneCard({ d, pref, setPref, eff, counters }: {
           and low-edge (&lt;4.0pts) logic is unchanged, and unavailable inputs never count toward entry. Toggling Off restores the uncapped live read
           and normal $5 discipline. Your preference is saved on this device. The canonical minute-5 recording, Quiet Zone shadow log, and record
           keep running on the brain's own rules and are never rewritten by the slider or toggle.
+          HMM underflow (chop unknown, null not 0%) forces Quiet WAIT fail-closed and cannot be toggled off.
         </p>
       )}
     </section>
@@ -1410,7 +1423,7 @@ const QuietPanel = memo(function QuietPanel({ d }: { d: State }) {
               </p>
             </div>
           ) : (
-            <Note>Not quiet right now. Entry needs near-target (≤5bp or ≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min, 5m not expanding), or chop + low vol + low edge (&lt;4.0pts) together. Unavailable inputs never count toward entry.</Note>
+            <Note>Not quiet right now. Entry needs near-target (≤5bp or ≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min, 5m not expanding), or chop + low vol + low edge (&lt;4.0pts) together, or HMM underflow (chop unknown → fail-closed WAIT). Other unavailable inputs never count toward entry.</Note>
           )}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3">
             <Tile label="DIST TO TARGET" value={`${q.distBps.toFixed(1)}bp · ${q.distSigma.toFixed(2)}σ`} color={q.nearTarget ? "var(--down)" : undefined} />
@@ -1422,11 +1435,11 @@ const QuietPanel = memo(function QuietPanel({ d }: { d: State }) {
       ) : <Note>Quiet Zone reading unavailable — live brain offline.</Note>}
       <div className="mt-4 border-t border-[var(--border)] pt-3">
         <p className="text-sm">
-          Shadow log: <strong>{log.entered}</strong> entered · {log.graded} graded · {log.pending} pending
-          {log.graded > 0 && <> · direction {log.right}R–{log.wrong}W · paired Brier (n={log.brierN}) uncapped {log.brierUncapped?.toFixed(3) ?? "—"} vs capped {log.brierCapped?.toFixed(3) ?? "—"} vs market {log.brierMarket?.toFixed(3) ?? "—"} · would-have-traded {log.wouldTrades} ({log.wouldPnl >= 0 ? "+" : "−"}${Math.abs(log.wouldPnl).toFixed(2)} hypothetical)</>}
+          Shadow log ({log.aggregateScope}): <strong>{log.entered}</strong> entered · {log.graded} graded · {log.pending} pending
+          {log.graded > 0 && <> · direction {log.right}R–{log.wrong}W · paired Brier (n={log.brierN}) uncapped (shadow comparator) {log.brierUncapped?.toFixed(3) ?? "—"} vs capped (displayed, headline definition) {log.brierCapped?.toFixed(3) ?? "—"} vs market {log.brierMarket?.toFixed(3) ?? "—"} · would-have-traded {log.wouldTrades} ({log.wouldPnl >= 0 ? "+" : "−"}${Math.abs(log.wouldPnl).toFixed(2)} hypothetical)</>}
         </p>
         <Note>Evidence checkpoints: 100 graded interim / 200 graded primary — no verdict before. Brier is paired on identical windows at the same entry instant; rows logged before the market comparator existed count in entered/graded but not paired Brier. One shadow row per window on first QUIET entry at/after minute 5, graded on official settlement. The graded record, direction, and history rules are unchanged; would-have P&amp;L is hypothetical shadow evidence only.</Note>
-        {log.rows.length > 0 && <p className="text-[10px] tracking-[0.18em] text-[var(--dim)] mt-3">LATEST {Math.min(6, log.rows.length)} OF {log.rows.length} SHOWN</p>}
+        {log.rows.length > 0 && <p className="text-[10px] tracking-[0.18em] text-[var(--dim)] mt-3">LATEST {Math.min(6, log.rows.length)} OF {log.entered + log.late.entered} LIFETIME ENTRIES SHOWN</p>}
         {log.rows.slice(0, 6).map((r: QuietLogRow) => (
           <div key={r.id} className="py-2 border-b border-[var(--border)]">
             <p className="text-sm">
@@ -1703,7 +1716,7 @@ const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollEr
             </div>
           ) : paperTrade && card.contracts != null && card.fee != null && card.cost != null && (
             <div className="text-[11px] font-semibold mt-1" style={{ color: "var(--up)" }}>
-              {card.contracts.toFixed(2)} contracts · fee ${card.fee.toFixed(2)} · entry cost ${card.cost.toFixed(2)}
+              {fmtContracts(card.contracts)} contracts · fee ${card.fee.toFixed(2)} · entry cost ${card.cost.toFixed(2)}
             </div>
           )}
           <div className="text-[11px] tracking-[0.14em] text-[var(--dim)] mt-1.5 whitespace-nowrap">
@@ -2103,7 +2116,6 @@ export function App() {
   };
   const [pull, setPull] = useState(0);
   const pullStart = useRef<number | null>(null);
-  const [quietCounters, setQuietCounters] = useState({ calls: 0, observing: 0 });
   const setQuietPref = useCallback((p: QuietPref) => {
     setQuietPrefState(p);
     try { localStorage.setItem(QUIET_PREF_KEY, JSON.stringify(p)); } catch { /* preference stays for this session */ }
@@ -2172,37 +2184,6 @@ export function App() {
   const stale = d ? isStaleData(d.fetchedAt, Date.now(), state.isError) : state.isError;
   const lockedTrade = recordedRow?.trade ? recordedRow : null;
   const visibleLedger = ledger.slice(0, 12);
-  // Real per-window counters, counted on this device from live state
-  // transitions (calling <-> observing); a LOCKED call counts as a call.
-  const counterTicker = win?.ticker ?? null;
-  const counterCategory = !brain || !win ? null : eff?.active ? "observing" : "calling";
-  const hasRecorded = !!d?.recorded;
-  useEffect(() => {
-    if (!counterTicker || !counterCategory) return;
-    let stored: { ticker: string; calls: number; observing: number; last: string | null } =
-      { ticker: counterTicker, calls: 0, observing: 0, last: null };
-    try {
-      const raw = localStorage.getItem(QUIET_COUNTER_KEY);
-      if (raw) {
-        const v = JSON.parse(raw) as typeof stored;
-        if (v.ticker === counterTicker) stored = v;
-      }
-    } catch { /* counters restart for this window, labeled device-counted */ }
-    let changed = false;
-    if (hasRecorded && stored.calls < 1) { stored = { ...stored, calls: 1 }; changed = true; }
-    if (stored.last !== counterCategory) {
-      stored = counterCategory === "observing"
-        ? { ...stored, observing: stored.observing + 1, last: counterCategory }
-        : { ...stored, calls: stored.calls + (hasRecorded && stored.calls >= 1 && stored.last === null ? 0 : 1), last: counterCategory };
-      changed = true;
-    }
-    if (changed) {
-      try { localStorage.setItem(QUIET_COUNTER_KEY, JSON.stringify(stored)); } catch { /* session-only counters */ }
-    }
-    setQuietCounters((prev) =>
-      prev.calls === stored.calls && prev.observing === stored.observing
-        ? prev : { calls: stored.calls, observing: stored.observing });
-  }, [counterTicker, counterCategory, hasRecorded]);
   const [announce, setAnnounce] = useState("");
   const announceProb = card?.probDir ?? eff?.probDir ?? brain?.probDir ?? null;
   const announceKey = brain && win
@@ -2472,7 +2453,7 @@ export function App() {
                       </span>
                       {effDecision.trade && effDecision.contracts != null && effDecision.fee != null && effDecision.cost != null && (
                         <p className="text-sm font-bold mt-1" style={{ color: "var(--up)" }}>
-                          {effDecision.contracts.toFixed(2)} contracts · fee ${effDecision.fee.toFixed(2)} · entry cost ${effDecision.cost.toFixed(2)}
+                          {fmtContracts(effDecision.contracts)} contracts · fee ${effDecision.fee.toFixed(2)} · entry cost ${effDecision.cost.toFixed(2)}
                         </p>
                       )}
                       <p className="text-xs text-[var(--dim)] mt-1">{effDecision.reason}. Direction is called either way — price discipline only gates the paper money.</p>
@@ -2558,7 +2539,7 @@ export function App() {
             <ChartPanel d={d} quietUsd={quietPref.usd} />
 
             {/* DEEP THINK QUIET ZONE CARD + DETAIL + RADAR (all radar shadow weight 0) */}
-            <QuietZoneCard d={d} pref={quietPref} setPref={setQuietPref} eff={eff} counters={quietCounters} />
+            <QuietZoneCard d={d} pref={quietPref} setPref={setQuietPref} eff={eff} counters={d.quietCounters} />
             <AlertsCard ticker={win?.ticker ?? null} refreshSignal={`${win?.ticker ?? ""}|${ledgerTotal}|${d.record.right + d.record.wrong}`} />
             <DiscordAlertsCard win={win ?? null} recorded={d.recorded} />
             <QuietPanel d={d} />
@@ -2575,8 +2556,8 @@ export function App() {
                 </div>
                 <div id="kronos-radar-shadow12" className="mt-3" style={{ scrollMarginTop: 16 }}><Shadow12Panel radar={d.radar} /></div>
                 <p className="text-xs text-[var(--dim)] mt-2 text-center">
-                  Radar evidence: {d.radarLog.logged} minute-5 readings logged · {d.radarLog.graded} graded · {d.radarLog.pending} pending
-                  {d.radarLog.graded > 0 && <> · paired Brier (n={d.radarLog.brierN}) flip {d.radarLog.brierFlip?.toFixed(3) ?? "—"}{d.radarLog.brierFlipN !== d.radarLog.brierN ? ` (n=${d.radarLog.brierFlipN})` : ""} / lens {d.radarLog.brierLens?.toFixed(3) ?? "—"} / weather {d.radarLog.brierWeather?.toFixed(3) ?? "—"} vs brain {d.radarLog.brierBrain?.toFixed(3) ?? "—"} vs market {d.radarLog.brierMarket?.toFixed(3) ?? "—"} · scalp OPEN {d.radarLog.scalpOpen} ({d.radarLog.scalpOpenRight} settled on pick side)</>}
+                  Radar evidence ({d.radarLog.aggregateScope}): {d.radarLog.logged} minute-5 readings logged · {d.radarLog.graded} graded · {d.radarLog.pending} pending
+                  {d.radarLog.graded > 0 && <> · paired Brier (n={d.radarLog.brierN}) flip {d.radarLog.brierFlip?.toFixed(3) ?? "—"}{d.radarLog.brierFlipN !== d.radarLog.brierN ? ` (n=${d.radarLog.brierFlipN})` : ""} / lens {d.radarLog.brierLens?.toFixed(3) ?? "—"} / weather {d.radarLog.brierWeather?.toFixed(3) ?? "—"} vs brain (displayed capped probUp — same definition as headline Brier) {d.radarLog.brierBrain?.toFixed(3) ?? "—"} vs market {d.radarLog.brierMarket?.toFixed(3) ?? "—"} · scalp OPEN {d.radarLog.scalpOpen} ({d.radarLog.scalpOpenRight} settled on pick side)</>}
                   {" "}· checkpoints 100 interim / 200 primary · late (&gt;min 6.5) readings {d.radarLog.lateLogged} excluded from paired Brier · flip converts with the 29-factor brain leader (Extreme-era rows excluded from flip Brier only) · flip/lens/weather/scalp/Shadow12 all shadow weight 0 — none moves the call
                 </p>
                 {d.radarLog.tau && (
@@ -2601,6 +2582,27 @@ export function App() {
                     <Note>{d.radarLog.tau.note}</Note>
                   </div>
                 )}
+                <div className="panel p-4 mt-3" aria-label="Methodology A shadow cohorts">
+                  <h3 className="panel-title">METHODOLOGY A SHADOWS <ShadowBadge /></h3>
+                  <p className="text-xs text-[var(--dim)] mt-1">
+                    Era {d.methodology.era} from {d.methodology.boundary} · {d.methodology.aggregateScope}.
+                    M9 settlement-shaped and M10 corrected-signs shadows run at weight 0 — neither moves the call, $5 book, or record.
+                    {brain?.shadows.settlement && <> Live M9 read: {brain.shadows.settlement.probUp.toFixed(1)}% UP ({brain.shadows.settlement.direction}, {brain.shadows.settlement.stratum}).</>}
+                    {brain?.shadows.signs && <> Live M10 read: {brain.shadows.signs.probUp.toFixed(1)}% UP ({brain.shadows.signs.direction}{brain.shadows.signs.buyersPctCorrected != null ? `, corrected buyers ${brain.shadows.signs.buyersPctCorrected.toFixed(1)}%` : ""}).</>}
+                  </p>
+                  <div className="mt-2">
+                    {d.methodology.shadows.map((row) => (
+                      <p key={`${row.kind}-${row.stratum}`} className="text-sm py-1.5 border-b border-[var(--border)] flex flex-wrap gap-x-2 justify-between">
+                        <span>{row.kind === "m9-settlement" ? "M9 settlement" : "M10 signs"} · {row.stratum} <span className="text-[var(--dim)]">logged {row.logged} · graded {row.graded} · n={row.brierN}</span></span>
+                        <span className="text-[var(--dim)]">
+                          shadow <strong className="text-[var(--text)]">{row.brierShadow?.toFixed(3) ?? "—"}</strong>
+                          {" "}· brain {row.brierBrain?.toFixed(3) ?? "—"} · market {row.brierMarket?.toFixed(3) ?? "—"}
+                        </span>
+                      </p>
+                    ))}
+                  </div>
+                  <Note>{d.methodology.pairedBrierLabel}. Promotion needs paired evidence at the stated checkpoints plus owner approval — never automatic.</Note>
+                </div>
               </>
             ) : (
               <div id="kronos-radar" style={{ scrollMarginTop: 16 }} className="panel p-4 mt-3 text-center text-[var(--dim)] text-sm">⚠ Radar shadow unavailable — the live feeds did not answer this refresh. The 29-factor call is unaffected. Labeled, never invented.</div>
@@ -2617,7 +2619,7 @@ export function App() {
                   <span>$5 book: <strong style={{ color: d.record.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{d.record.pnl >= 0 ? "+" : "−"}${Math.abs(d.record.pnl).toFixed(2)}</strong>
                     <span className="text-[var(--dim)] text-sm"> ({d.record.tradeWins}–{d.record.tradeLosses} on {d.record.trades} trades)</span>
                   </span>
-                  {d.record.brier != null && <span className="text-sm text-[var(--dim)]">Brier {d.record.brier.toFixed(3)}</span>}
+                  {d.record.brier != null && <span className="text-sm text-[var(--dim)]" title={d.record.brierLabel}>Brier {d.record.brier.toFixed(3)} <span className="text-xs">(lifetime, on-time, displayed capped probUp, n={d.record.brierN})</span></span>}
                   {d.record.pending > 0 && <span className="text-sm text-[var(--dim)]">{d.record.pending} pending</span>}
                   {d.record.void > 0 && <span className="text-sm text-[var(--dim)]">{d.record.void} void</span>}
                 </div>
@@ -2689,6 +2691,7 @@ export function App() {
               <p>⧗ Paper only — no orders, no keys, public feeds only (Kalshi, Coinbase, Kraken, Bitstamp, Gemini, OKX incl. liquidation orders, Deribit, mempool.space, DeFiLlama, GDELT, CoinDesk/Cointelegraph RSS). Factor 16 (Prediction-market gap) reads the Kalshi market price — Kronos is not market-blind, and brain-vs-market Brier is not an independent comparison. Factors 8/11/22/24 are labeled proxies — snapshot-diff book depth (not a true cancel feed), OKX-only liquidations, sampled whale txs + stablecoin supply, news tone/velocity (ETF flows not included, no keyless source). Spot is the constituent median, an approximation of BRTI; grading uses Kalshi's official settlement only.</p>
               <p className="mt-1">Quiet Zone: your $ threshold (default $40, Kronos pick) replaces the near-target distance in the live read; canonical brain near target (≤5bp/≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min), or chop+low vol+low edge (&lt;4.0pts) → QUIET/WAIT, confidence capped at the server Quiet cap{brain ? ` (currently ${brain.quiet.cap.toFixed(1)})` : ""}, NO TRADE forced, exact reasons labeled, uncapped vs capped shadow-logged and graded on official settlement. Record rules unchanged.</p>
               <p className="mt-1">Brain: the original 29 factors alone (including factor 16's Kalshi market-price input) — available factors weighted, unavailable weight 0, labeled, never invented, renormalized transparently. Flip Radar, Settlement Lens, Weather Ensemble (10,000 paths), Scalp Radar, Shadow12, and the τ<sub>eff</sub> lens are shadow/display weight 0 and never move the call, $5 book, or record; minute-5 radar readings are logged and Brier-graded. Earlier windows keep their recorded brain tag and graded history exactly as recorded — nothing rewritten or regraded.</p>
+              <p className="mt-1">Methodology A era (from 2026-12-28): HMM underflow = chop unknown (null, not 0%) → Quiet fail-closed WAIT; direction decided on the exact probability (display half-up, so 49.96% shows 50.0 but records DOWN); paper fills are whole contracts with fees rounded up per book level; aggregates are lifetime with no rolloff and one headline Brier definition (displayed capped probUp); Quiet counters are server-canonical. M9 settlement-shaped and M10 corrected-signs (incl. Coinbase maker-side flip) shadows run weight 0. History before the boundary keeps its recorded tags and values — nothing rewritten.</p>
               <p className="mt-1">A ~50% lean is a coin flip. NO TRADE never means no call — it means the price wasn't worth $5.</p>
               {typeof window !== "undefined" && window.__KRONOS_BUILD__ && (
                 <p className="mt-1">Build {window.__KRONOS_BUILD__.version} · {window.__KRONOS_BUILD__.builtAt.slice(0, 10)}</p>

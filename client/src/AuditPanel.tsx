@@ -9,6 +9,9 @@ import { cents, etDateTime, etFull, etTime, fmtPnl, money, pct1 as pct, pts } fr
 
 type Row = HistoryRow;
 
+/* L2: whole contracts for new rows; legacy fractional rows keep 2dp. */
+const fmtContracts = (c: number | null | undefined) =>
+  c == null ? "—" : Number.isInteger(c) ? String(c) : c.toFixed(2);
 const fmtTiming = (ms: number | null | undefined) => ms == null ? "—" : `${(ms / 1000).toFixed(2)}s`;
 const dirText = (d: string | null) => (d === "UP" ? "▲ UP" : d === "DOWN" ? "▼ DOWN" : "—");
 const marketApiUrl = (ticker: string) =>
@@ -121,7 +124,7 @@ function SettlementProof({ r }: { r: Row }) {
         <span className="text-[var(--dim)]">RESULT / P&amp;L: </span>
         {r.result ?? "—"} · call {r.direction ?? "—"} · {r.correct ? "RIGHT" : "WRONG"}
         {r.trade
-          ? ` · ${r.contracts?.toFixed(2) ?? "—"} contracts, stake ${money(r.stake)} → ${fmtPnl(r.pnl)}`
+          ? ` · ${fmtContracts(r.contracts)} contracts, stake ${money(r.stake)} → ${fmtPnl(r.pnl)}`
           : " · no $5 trade → no P&L"}
       </p>
     </div>
@@ -233,7 +236,7 @@ const AuditRowCard = memo(function AuditRowCard({ r, expanded, onToggle }: { r: 
             <>
               call {dirText(r.direction)} {pct(r.probDir)} · complement (100−confidence) {pct(r.flipRisk)} · ask {cents(r.askDir)} · edge {pts(r.edge)}
               {" · "}{r.trade
-                ? `${r.fillStatus === "PARTIAL" ? `✓ partial $${r.stake.toFixed(2)} paper` : "✓ $5 paper"} · ${r.contracts?.toFixed(2) ?? "—"} contracts · fee ${money(r.fee)} · entry cost ${money(r.cost)}${r.fillStatus ? ` · fill ${r.fillStatus}` : ""} · ${fmtPnl(r.pnl)}`
+                ? `${r.fillStatus === "PARTIAL" ? `✓ partial $${r.stake.toFixed(2)} paper` : "✓ $5 paper"} · ${fmtContracts(r.contracts)} contracts · fee ${money(r.fee)} · entry cost ${money(r.cost)}${r.fillStatus ? ` · fill ${r.fillStatus}` : ""} · ${fmtPnl(r.pnl)}`
                 : r.fillStatus === "THIN" ? "✕ NO TRADE · thin book" : "✕ NO TRADE"}
             </>
           )}
