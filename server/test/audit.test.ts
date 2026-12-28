@@ -1,0 +1,213 @@
+import { describe, expect, test } from "bun:test";
+import {
+  auditRow, isProofCaptured, proofSourceLabel, recordedCardOf, summarizeAudit,
+  type AuditRowInput,
+} from "../src/audit";
+
+function baseRow(overrides: Partial<AuditRowInput> = {}): AuditRowInput {
+  return {
+    ticker: "KXBTC15M-TEST-00",
+    status: "graded",
+    direction: "UP",
+    probUp: 60,
+    probDir: 60,
+    flipRisk: 40,
+    askDir: 0.55,
+    edge: 0.05,
+    trade: true,
+    stake: 5,
+    contracts: 8,
+    fee: 0.13,
+    cost: 4.53,
+    entryCost: 4.53,
+    lockedAt: "2026-12-28T00:05:00Z",
+    spot: 50000,
+    floorStrike: 49900,
+    brainVersion: "extreme-v2",
+    result: "UP",
+    expirationValue: 50010,
+    correct: true,
+    pnl: 3,
+    gradedAt: "2026-12-28T00:15:05Z",
+    settlementResultRaw: "yes",
+    settlementValue: 1,
+    settlementStatus: "settled",
+    settlementTs: "2026-12-28T00:15:00Z",
+    ...overrides,
+  };
+}
+
+function emptyRow(overrides: Partial<AuditRowInput> = {}): AuditRowInput {
+  return baseRow({
+    status: "missed",
+    direction: null,
+    probUp: null,
+    probDir: null,
+    flipRisk: null,
+    askDir: null,
+    edge: null,
+    trade: false,
+    stake: 0,
+    contracts: null,
+    fee: null,
+    cost: null,
+    entryCost: null,
+    lockedAt: null,
+    result: null,
+    expirationValue: null,
+    correct: null,
+    pnl: null,
+    gradedAt: null,
+    settlementResultRaw: null,
+    settlementValue: null,
+    settlementStatus: null,
+    settlementTs: null,
+    ...overrides,
+  });
+}
+
+describe("audit rows", () => {
+  test("accepts a complete graded paper trade", () => {
+    const row = baseRow();
+    const audit = auditRow(row);
+    expect(audit.ok).toBe(true);
+    expect(audit.mismatches).toBe(0);
+    expect(audit.cardMatchesRow).toBe(true);
+    expect(audit.lockOk).toBe(true);
+    expect(audit.settlementOk).toBe(true);
+    expect(audit.proofCaptured).toBe(true);
+    expect(audit.failures).toEqual([]);
+  });
+
+  test("flags card failures such as a wrong edge and pending P&L", () => {
+    const wrongEdge = auditRow(baseRow({ edge: 0.06 }));
+    expect(wrongEdge.ok).toBe(false);
+    expect(wrongEdge.cardMatchesRow).toBe(false);
+    expect(wrongEdge.cardFailures).toContain("Edge does not equal confidence − ask");
+
+    const pendingWithPnl = auditRow(emptyRow({
+      status: "pending",
+      direction: "UP",
+      probUp: 60,
+      probDir: 60,
+      flipRisk: 40,
+      askDir: 0.55,
+      edge: 0.05,
+      spot: 50000,
+      brainVersion: "extreme-v2",
+      pnl: 1,
+    }));
+    expect(pendingWithPnl.cardFailures).toContain("Pending window already has P&L");
+    expect(pendingWithPnl.ok).toBe(false);
+  });
+
+  test("flags lock receipt mismatches", () => {
+    const badCost = auditRow(baseRow({ entryCost: 4.54 }));
+    expect(badCost.lockOk).toBe(false);
+    expect(badCost.lockFailures).toContain("Entry cost does not equal contracts × ask + fee");
+    expect(badCost.lockFailures).toContain("Ledger cost does not equal stored entry cost");
+
+    const incomplete = auditRow(baseRow({ lockedAt: null }));
+    expect(incomplete.lockFailures).toContain("Lock receipt is incomplete");
+  });
+
+  test("flags settlement proof, result, and P&L mismatches", () => {
+    const wrongPnl = auditRow(baseRow({ pnl: 2 }));
+    expect(wrongPnl.settlementOk).toBe(false);
+    expect(wrongPnl.settlementFailures).toContain("P&L does not match the $5 win/loss formula");
+
+    const wrongRaw = auditRow(baseRow({ settlementResultRaw: "no" }));
+    expect(wrongRaw.settlementFailures).toContain("Raw Kalshi result does not match the recorded result");
+
+    const wrongPayout = auditRow(baseRow({ settlementValue: 0 }));
+    expect(wrongPayout.settlementFailures).toContain("Kalshi payout value does not match the result");
+
+    const wrongTarget = auditRow(baseRow({ expirationValue: 49899 }));
+    expect(wrongTarget.settlementFailures)
+      .toContain("Expiration value and target do not give the recorded result");
+  });
+
+  test("detects captured and legacy settlement proof", () => {
+    expect(isProofCaptured(baseRow())).toBe(true);
+    expect(isProofCaptured(baseRow({
+      settlementResultRaw: null,
+      settlementValue: null,
+      settlementStatus: null,
+      settlementTs: null,
+    }))).toBe(false);
+    expect(isProofCaptured(baseRow({
+      settlementResultRaw: null,
+      settlementValue: null,
+      settlementStatus: "settled",
+      settlementTs: null,
+    }))).toBe(true);
+    expect(isProofCaptured(baseRow({ status: "pending" }))).toBe(false);
+    expect(proofSourceLabel(baseRow())).toContain("raw result");
+    expect(proofSourceLabel(baseRow({ settlementResultRaw: null }))).toContain("raw result absent");
+    expect(proofSourceLabel(baseRow({ status: "pending" }))).toBe("");
+  });
+
+  test("recordedCardOf fills the UP side from direction and confidence", () => {
+    const down = recordedCardOf(baseRow({ direction: "DOWN", probDir: 70, probUp: undefined }));
+    expect(down.locked).toBe(true);
+    expect(down.probUp).toBe(30);
+    expect(down.cost).toBe(4.53);
+  });
+});
+
+describe("audit summary", () => {
+  test("counts matched, mismatched, pending, graded, and missed rows", () => {
+    const validPending = emptyRow({
+      status: "pending",
+      direction: "UP",
+      probUp: 60,
+      probDir: 60,
+      flipRisk: 40,
+      askDir: 0.55,
+      edge: 0.05,
+      spot: 50000,
+      brainVersion: "extreme-v2",
+    });
+    const missed = emptyRow({ ticker: "KXBTC15M-MISSED-00" });
+    const bad = baseRow({ ticker: "KXBTC15M-BAD-00", pnl: 2 });
+    const summary = summarizeAudit([baseRow(), bad, validPending, missed]);
+
+    expect(summary.total).toBe(4);
+    expect(summary.checked).toBe(3);
+    expect(summary.matched).toBe(2);
+    expect(summary.mismatches).toBe(1);
+    expect(summary.allMatch).toBe(false);
+    expect(summary.cardMismatches).toBe(0);
+    expect(summary.lockMismatches).toBe(0);
+    expect(summary.settlementMismatches).toBe(1);
+    expect(summary.proofCaptured).toBe(2);
+    expect(summary.proofLegacy).toBe(0);
+    expect(summary.pending).toBe(1);
+    expect(summary.graded).toBe(2);
+    expect(summary.missed).toBe(1);
+    expect(summary.failed).toEqual([{
+      ticker: "KXBTC15M-BAD-00",
+      group: "settlement",
+      message: "P&L does not match the $5 win/loss formula",
+    }]);
+  });
+
+  test("marks missed rows and legacy graded rows correctly", () => {
+    const missed = auditRow(emptyRow());
+    expect(missed.cardApplicable).toBe(false);
+    expect(missed.cardMatchesRow).toBeNull();
+    expect(missed.lockOk).toBeNull();
+    expect(missed.settlementOk).toBeNull();
+    expect(missed.ok).toBe(true);
+
+    const summary = summarizeAudit([baseRow({
+      settlementResultRaw: null,
+      settlementValue: null,
+      settlementStatus: null,
+      settlementTs: null,
+    })]);
+    expect(summary.proofCaptured).toBe(0);
+    expect(summary.proofLegacy).toBe(1);
+    expect(summary.allMatch).toBe(true);
+  });
+});
