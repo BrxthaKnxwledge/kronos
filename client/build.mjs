@@ -8,7 +8,7 @@
 import { buildClient } from "@hatch/space-sdk/build";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -62,6 +62,10 @@ const MARKER = "<!-- kronos-pwa -->";
 
 const shortHash = (bytes) => createHash("sha256").update(bytes).digest("hex").slice(0, 10);
 
+// L5: clean the PWA output explicitly (not only via the dist/assets wipe
+// above, which the SDK build could one day stop needing) so hashed
+// manifest/icon/sw files from earlier builds never accumulate or ship.
+await rm(outDir, { recursive: true, force: true });
 await mkdir(outDir, { recursive: true });
 
 const emitHashed = async (sourceName, stem) => {
@@ -93,6 +97,19 @@ if (manifestParsed.scope !== APP_ROOT_FROM_PWA || manifestParsed.start_url !== A
   throw new Error("manifest scope/start_url injection failed");
 }
 if (manifestText.includes("__")) throw new Error("manifest has unreplaced placeholders");
+// L5: verify icon substitution actually landed — every manifest icon must
+// name an emitted hashed file, and each emitted icon must be referenced.
+const emittedPwa = new Set(await readdir(outDir));
+const manifestIcons = (manifestParsed.icons ?? []).map((icon) => icon.src);
+for (const src of manifestIcons) {
+  if (!emittedPwa.has(src)) throw new Error(`manifest icon ${src} was not emitted to assets/pwa`);
+}
+for (const expected of [icon192, icon512, iconMaskable]) {
+  if (!manifestIcons.includes(expected)) throw new Error(`emitted icon ${expected} is not referenced by the manifest`);
+}
+if (!emittedPwa.has(icon180) || !emittedPwa.has(swFile)) {
+  throw new Error("apple-touch icon or service worker was not emitted to assets/pwa");
+}
 const manifestBytes = Buffer.from(manifestText, "utf8");
 const manifestFile = `manifest.${shortHash(manifestBytes)}.json`;
 await writeFile(join(outDir, manifestFile), manifestBytes);
@@ -145,7 +162,14 @@ const tags = [
   `<link rel="manifest" href="./assets/pwa/${manifestFile}" crossorigin="use-credentials" />`,
   `<script>window.__KRONOS_PWA__=${pwaConfig};window.__KRONOS_BUILD__=${JSON.stringify({ version: buildVersion, builtAt })};</script>`,
 ].join("\n    ");
-await writeFile(distIndex, html.replace(MARKER, tags));
+const finalHtml = html.replace(MARKER, tags);
+for (const ref of [icon180, icon192, manifestFile, swFile]) {
+  if (!finalHtml.includes(ref)) throw new Error(`built index.html does not reference ${ref}`);
+}
+if (finalHtml.includes(MARKER) || finalHtml.includes("__ICON") || finalHtml.includes("__APP_ROOT__")) {
+  throw new Error("built index.html has unreplaced PWA placeholders");
+}
+await writeFile(distIndex, finalHtml);
 // Machine-readable stamp beside index.html for deploy verification.
 await writeFile(
   join(here, "dist", "build-stamp.json"),

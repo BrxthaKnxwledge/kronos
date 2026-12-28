@@ -1,4 +1,15 @@
 # syntax=docker/dockerfile:1
+#
+# Base image is version-tag pinned (oven/bun:1.3.10-slim), not digest
+# pinned: no digest could be verified from the build environment where
+# this was last edited, and an unverified digest would be worse than the
+# tag. To pin by digest, resolve it on a machine with Docker/registry
+# access (`docker buildx imagetools inspect oven/bun:1.3.10-slim`, or
+# `docker pull oven/bun:1.3.10-slim` then read RepoDigests from
+# `docker image inspect`), then change both FROM lines to
+# `oven/bun:1.3.10-slim@sha256:<digest>` and rebuild + smoke-test.
+# The apt ca-certificates package is likewise unpinned (Debian slim
+# archive); the runtime needs only CA roots for outbound HTTPS.
 
 # ---- Build stage: install packages and build the client + standalone server ----
 FROM oven/bun:1.3.10-slim AS build
@@ -9,7 +20,13 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package.json bun.lock bunfig.toml ./
-RUN bun install --frozen-lockfile
+# Playwright is a devDependency for the CI browser smoke test only; the
+# image build never runs it. Skip any browser download and prune the
+# packages in the same layer so they do not ship in the build stage.
+# (Tailwind/TypeScript devDeps stay: the client build needs Tailwind.)
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+RUN bun install --frozen-lockfile \
+  && rm -rf node_modules/playwright node_modules/playwright-core
 
 COPY . .
 RUN bun run build

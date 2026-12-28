@@ -5,6 +5,8 @@
 
 export type AuditGroup = "card" | "lock" | "inputs" | "settlement";
 
+export type ProofState = "captured" | "partial" | "legacy" | "none";
+
 export type AuditRowSummary = {
   cardApplicable: boolean;
   cardMatchesRow: boolean | null;
@@ -12,7 +14,14 @@ export type AuditRowSummary = {
   inputOk: boolean | null;
   settlementOk: boolean | null;
   proofCaptured: boolean;
+  proofState: ProofState;
+  /** No known failures. Unknowns (below) are NOT a pass — see status. */
   ok: boolean;
+  /** pass = every applicable check verified; unknown = no failure found but
+   *  at least one check could not be verified (e.g. legacy row with no
+   *  point-in-time receipt); fail = a check failed; excluded = missed/void. */
+  status: "pass" | "fail" | "unknown" | "excluded";
+  unknowns: string[];
   cardFailures: string[];
   lockFailures: string[];
   inputFailures: string[];
@@ -26,14 +35,20 @@ export type AuditFailure = { ticker: string; group: AuditGroup; message: string 
 export type AuditSummary = {
   total: number;
   checked: number;
+  /** Rows with every applicable check verified and passing. Rows with an
+   *  unknown check (no receipt, missing expiration value) never count here. */
   matched: number;
+  /** Checked rows with no failure but at least one unverifiable check. */
+  unknown: number;
   mismatches: number;
+  /** True only when every checked row fully matched (unknowns break it). */
   allMatch: boolean;
   cardMismatches: number;
   lockMismatches: number;
   inputMismatches: number;
   settlementMismatches: number;
   proofCaptured: number;
+  proofPartial: number;
   proofLegacy: number;
   pending: number;
   graded: number;
@@ -106,6 +121,8 @@ export type AuditRowInput = {
   settlementStatus: string | null;
   settlementTs: string | null;
   pointInTime?: AuditPointInTime | null;
+  /** Stored receipt exists but failed strict parsing — a failure, not legacy. */
+  pointInTimeMalformed?: boolean;
   factorInputs?: AuditFactorInput[] | null;
 };
 
@@ -203,15 +220,44 @@ export function recordedCardOf(r: AuditRowInput & { quiet?: boolean; uncappedPro
   };
 }
 
-export function isProofCaptured(r: Pick<AuditRowInput, "status" | "settlementResultRaw" | "settlementValue" | "settlementStatus" | "settlementTs">): boolean {
-  return r.status === "graded"
-    && (r.settlementResultRaw != null || r.settlementValue != null || r.settlementStatus != null || r.settlementTs != null);
+type ProofFields = Pick<AuditRowInput, "status" | "settlementResultRaw" | "settlementValue" | "settlementStatus" | "settlementTs">;
+
+const proofFieldPresent = {
+  rawResult: (r: ProofFields) => r.settlementResultRaw === "yes" || r.settlementResultRaw === "no",
+  payoutValue: (r: ProofFields) => r.settlementValue != null && Number.isFinite(r.settlementValue),
+  status: (r: ProofFields) => typeof r.settlementStatus === "string" && r.settlementStatus.trim() !== "",
+  settlementTime: (r: ProofFields) => r.settlementTs != null && Number.isFinite(Date.parse(r.settlementTs)),
+} as const;
+
+/**
+ * M11: "proof captured" means a complete raw Kalshi snapshot — raw result,
+ * payout value, settlement status, AND settlement time. Any one field alone
+ * (the old rule) is partial proof, labeled as such, never a full snapshot.
+ */
+export function proofStateOf(r: ProofFields): ProofState {
+  if (r.status !== "graded") return "none";
+  const present = Object.values(proofFieldPresent).filter((check) => check(r)).length;
+  if (present === 4) return "captured";
+  if (present > 0) return "partial";
+  return "legacy";
 }
 
-export function proofSourceLabel(r: Pick<AuditRowInput, "status" | "settlementResultRaw">): string {
+export function isProofCaptured(r: ProofFields): boolean {
+  return proofStateOf(r) === "captured";
+}
+
+export function proofSourceLabel(r: ProofFields): string {
   if (r.status !== "graded") return "";
-  if (r.settlementResultRaw != null) return "Kalshi market API — raw result and settlement details captured when graded";
-  return "Kalshi market API — settlement details captured when graded (raw result absent)";
+  const state = proofStateOf(r);
+  if (state === "captured") {
+    return "Kalshi market API — complete raw snapshot captured when graded (raw result, payout value, status, settlement time)";
+  }
+  if (state === "partial") {
+    const missing = (Object.entries(proofFieldPresent) as Array<[string, (r: ProofFields) => boolean]>)
+      .filter(([, check]) => !check(r)).map(([name]) => name).join(", ");
+    return `Partial settlement proof captured when graded — missing ${missing}; not a complete raw snapshot`;
+  }
+  return "No settlement proof captured — legacy row, proof rebuilt from stored fields";
 }
 
 function cardFailuresOf(r: AuditRowInput): string[] {
@@ -262,11 +308,59 @@ function lockFailuresOf(r: AuditRowInput): string[] {
   return f;
 }
 
-function inputFailuresOf(r: AuditRowInput): string[] {
-  if (r.status === "missed" || r.status === "void") return [];
+type GroupCheck = { failures: string[]; unknowns: string[] };
+
+function inputCheckOf(r: AuditRowInput): GroupCheck {
+  if (r.status === "missed" || r.status === "void") return { failures: [], unknowns: [] };
+  if (r.pointInTimeMalformed) {
+    return { failures: ["Point-in-time input receipt is malformed and cannot be verified"], unknowns: [] };
+  }
   const receipt = r.pointInTime ?? null;
-  if (!receipt) return [];
+  if (!receipt) {
+    // M11: no receipt = unknown, never a silent pass. Legacy rows keep
+    // their history; the audit just stops counting them as matched.
+    return { failures: [], unknowns: ["Point-in-time inputs unknown — legacy row with no input receipt"] };
+  }
   const f: string[] = [];
+  // Receipt self-consistency (M11): checked must equal the factor list when
+  // the list is present, ranks unique/in range, timestamps parseable.
+  const inputs = r.factorInputs ?? null;
+  if (inputs != null && inputs.length > 0 && receipt.checked !== inputs.length) {
+    f.push(`Input receipt checked count (${receipt.checked}) does not equal its factor list (${inputs.length})`);
+  }
+  if (!Number.isInteger(receipt.checked) || receipt.checked < 0) {
+    f.push("Input receipt checked count is not a non-negative integer");
+  }
+  const seenRanks = new Set<number>();
+  for (const input of inputs ?? []) {
+    if (!Number.isInteger(input.rank) || input.rank < 1 || input.rank > 29) {
+      f.push(`Input receipt has an out-of-range factor rank (${input.rank})`);
+    } else if (seenRanks.has(input.rank)) {
+      f.push(`Input receipt repeats factor rank ${input.rank}`);
+    }
+    seenRanks.add(input.rank);
+    for (const ts of [input.timestamp, input.receivedAt, input.sourceAt]) {
+      if (ts != null && !Number.isFinite(Date.parse(ts))) {
+        f.push(`Input receipt rank ${input.rank} has an unparseable timestamp`);
+        break;
+      }
+    }
+    if (!input.fingerprint) f.push(`Input receipt rank ${input.rank} has no fingerprint`);
+  }
+  for (const ts of [receipt.latestTimestamp, receipt.latestReceivedAt, receipt.latestSourceAt, receipt.lockedAt]) {
+    if (ts != null && !Number.isFinite(Date.parse(ts))) {
+      f.push("Input receipt has an unparseable summary timestamp");
+      break;
+    }
+  }
+  const afterLockRanks = receipt.afterLock ?? [];
+  if (new Set(afterLockRanks).size !== afterLockRanks.length
+    || afterLockRanks.some((rank) => !Number.isInteger(rank) || rank < 1 || rank > 29)) {
+    f.push("Input receipt after-lock rank list is malformed");
+  }
+  if (receipt.ok && afterLockRanks.length > 0) {
+    f.push("Input receipt claims ok but lists after-lock factors");
+  }
   // Check against the scheduled minute-5 lock time plus the grace stored on
   // this row at lock time, not the later actual record time or a later grace
   // constant. Legacy rows without a stored value keep the original 20s grace.
@@ -278,8 +372,8 @@ function inputFailuresOf(r: AuditRowInput): string[] {
     const ms = Date.parse(timestamp);
     return Number.isFinite(ms) && Number.isFinite(lockMs) && ms > lockMs;
   };
-  const afterRanks = new Set<number>(receipt.afterLock ?? []);
-  for (const input of r.factorInputs ?? []) {
+  const afterRanks = new Set<number>(afterLockRanks);
+  for (const input of inputs ?? []) {
     // C1: both the fetch-leg completion (receivedAt) and the source/data
     // timestamp (sourceAt) must be at or before the cutoff.
     if (isAfter(input.timestamp) || isAfter(input.receivedAt) || isAfter(input.sourceAt)) {
@@ -298,16 +392,23 @@ function inputFailuresOf(r: AuditRowInput): string[] {
   if (receipt.lockedAt != null && r.lockedAt != null && receipt.lockedAt !== r.lockedAt) {
     f.push("Input receipt lock time does not match row lockedAt");
   }
-  return f;
+  return { failures: f, unknowns: [] };
 }
 
-function settlementFailuresOf(r: AuditRowInput): string[] {
-  if (r.status !== "graded") return [];
+function settlementCheckOf(r: AuditRowInput): GroupCheck {
+  if (r.status !== "graded") return { failures: [], unknowns: [] };
   const f: string[] = [];
+  const unknowns: string[] = [];
   const resultOk = r.result === "UP" || r.result === "DOWN";
   if (!resultOk) f.push("Official result is missing");
-  if (r.expirationValue == null) {
-    f.push("Expiration value is missing");
+  if (r.expirationValue == null || !Number.isFinite(r.expirationValue)) {
+    // M11: a graded row whose expiration value was never captured cannot
+    // run the strike check. That is unknown — labeled, not a permanent
+    // settlement failure — especially when the raw Kalshi result is
+    // present and checked below. History is not rewritten to fill it.
+    unknowns.push(r.settlementResultRaw != null
+      ? "Expiration value not captured — strike check unknown (raw Kalshi result present and checked separately)"
+      : "Expiration value not captured — strike check unknown (legacy row)");
   } else if (resultOk) {
     const derived = r.expirationValue >= r.floorStrike ? "UP" : "DOWN";
     if (derived !== r.result) f.push("Expiration value and target do not give the recorded result");
@@ -335,33 +436,52 @@ function settlementFailuresOf(r: AuditRowInput): string[] {
     const expectedPayout = r.result === "UP" ? 1 : 0;
     if (Math.abs(r.settlementValue - expectedPayout) >= 0.005) f.push("Kalshi payout value does not match the result");
   }
-  return f;
+  return { failures: f, unknowns };
 }
 
 export function auditRow(r: AuditRowInput): AuditRowSummary {
   const cardApplicable = r.status !== "missed" && r.status !== "void";
   const cardFailures = cardFailuresOf(r);
   const lockFailures = lockFailuresOf(r);
-  const inputFailures = inputFailuresOf(r);
-  const settlementFailures = settlementFailuresOf(r);
+  const inputCheck = inputCheckOf(r);
+  const settlementCheck = settlementCheckOf(r);
+  const inputFailures = inputCheck.failures;
+  const settlementFailures = settlementCheck.failures;
+  const unknowns = [
+    ...inputCheck.unknowns.map((m) => `Inputs: ${m}`),
+    ...settlementCheck.unknowns.map((m) => `Settlement: ${m}`),
+  ];
   const cardMatchesRow = cardApplicable ? cardFailures.length === 0 : null;
   const lockOk = r.trade ? lockFailures.length === 0 : lockFailures.length ? false : null;
-  const inputOk = cardApplicable && r.pointInTime ? inputFailures.length === 0 : null;
-  const settlementOk = r.status === "graded" ? settlementFailures.length === 0 : null;
+  const inputOk = !cardApplicable ? null
+    : inputFailures.length > 0 ? false
+    : inputCheck.unknowns.length > 0 ? null
+    : true;
+  const settlementOk = r.status !== "graded" ? null
+    : settlementFailures.length > 0 ? false
+    : settlementCheck.unknowns.length > 0 ? null
+    : true;
   const failures = [
     ...cardFailures.map((m) => `Card: ${m}`),
     ...lockFailures.map((m) => `Lock: ${m}`),
     ...inputFailures.map((m) => `Inputs: ${m}`),
     ...settlementFailures.map((m) => `Settlement: ${m}`),
   ];
+  const proofState = proofStateOf(r);
   return {
     cardApplicable,
     cardMatchesRow,
     lockOk,
     inputOk,
     settlementOk,
-    proofCaptured: isProofCaptured(r),
+    proofCaptured: proofState === "captured",
+    proofState,
     ok: failures.length === 0,
+    status: !cardApplicable ? "excluded"
+      : failures.length > 0 ? "fail"
+      : unknowns.length > 0 ? "unknown"
+      : "pass",
+    unknowns,
     cardFailures,
     lockFailures,
     inputFailures,
@@ -424,8 +544,10 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
   let inputMismatches = 0;
   let settlementMismatches = 0;
   let matched = 0;
+  let unknown = 0;
   let checked = 0;
   let proofCaptured = 0;
+  let proofPartial = 0;
   let proofLegacy = 0;
   let pending = 0;
   let graded = 0;
@@ -439,11 +561,16 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
     if (r.status === "graded") graded++;
     if (r.status === "missed") missed++;
     if (r.status === "void") voided++;
-    if (a.proofCaptured) proofCaptured++;
-    if (r.status === "graded" && !a.proofCaptured) proofLegacy++;
+    if (a.proofState === "captured") proofCaptured++;
+    if (a.proofState === "partial") proofPartial++;
+    if (a.proofState === "legacy") proofLegacy++;
     if (r.status === "missed" || r.status === "void") continue;
     checked++;
-    if (a.ok) matched++;
+    // M11: only a fully verified row counts as matched. A row with an
+    // unknown check (no receipt / no expiration value) is counted
+    // separately — it is not a failure, and it is not a match either.
+    if (a.status === "pass") matched++;
+    if (a.status === "unknown") unknown++;
     cardMismatches += a.cardFailures.length;
     lockMismatches += a.lockFailures.length;
     inputMismatches += a.inputFailures.length;
@@ -458,12 +585,14 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
     checked,
     matched,
     mismatches: failed.length,
-    allMatch: failed.length === 0,
+    unknown,
+    allMatch: failed.length === 0 && unknown === 0,
     cardMismatches,
     lockMismatches,
     inputMismatches,
     settlementMismatches,
     proofCaptured,
+    proofPartial,
     proofLegacy,
     pending,
     graded,

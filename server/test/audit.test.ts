@@ -78,6 +78,10 @@ describe("audit rows", () => {
     expect(audit.settlementOk).toBe(true);
     expect(audit.proofCaptured).toBe(true);
     expect(audit.failures).toEqual([]);
+    // No point-in-time receipt on this row: no failure, but unknown — the
+    // row must never count as matched (M11).
+    expect(audit.status).toBe("unknown");
+    expect(audit.inputOk).toBeNull();
   });
 
   test("flags card failures such as a wrong edge and pending P&L", () => {
@@ -134,13 +138,13 @@ describe("audit rows", () => {
 
     const grace = auditRow(baseRow({
       lockedAt: "2026-12-28T00:05:10.000Z",
-      pointInTime: { ...validReceipt, lockedAt: "2026-12-28T00:05:10.000Z" },
+      pointInTime: { ...validReceipt, checked: 1, lockedAt: "2026-12-28T00:05:10.000Z" },
       factorInputs: [{ rank: 2, timestamp: "2026-12-28T00:05:10.000Z", fingerprint: "abc" }],
     }));
     expect(grace.inputOk).toBe(true);
 
     const lateFactor = auditRow(baseRow({
-      lockedAt, pointInTime: validReceipt,
+      lockedAt, pointInTime: { ...validReceipt, checked: 1 },
       factorInputs: [{ rank: 2, timestamp: "2026-12-28T00:05:21.000Z", fingerprint: "abc" }],
     }));
     expect(lateFactor.inputOk).toBe(false);
@@ -174,7 +178,7 @@ describe("audit rows", () => {
   test("uses each row's stored grace so later grace changes do not re-audit old rows", () => {
     const lockedAt = "2026-12-28T00:05:20.000Z";
     const receipt = {
-      version: 1, lockedAt, ok: true, checked: 29, afterLock: [],
+      version: 1, lockedAt, ok: true, checked: 1, afterLock: [],
       latestTimestamp: "2026-12-28T00:05:10.000Z",
     };
     const factorAt = (timestamp: string) => [{ rank: 2, timestamp, fingerprint: "abc" }];
@@ -228,15 +232,17 @@ describe("audit rows", () => {
       settlementStatus: null,
       settlementTs: null,
     }))).toBe(false);
+    // One field alone is partial proof, never a complete raw snapshot (M11).
     expect(isProofCaptured(baseRow({
       settlementResultRaw: null,
       settlementValue: null,
       settlementStatus: "settled",
       settlementTs: null,
-    }))).toBe(true);
+    }))).toBe(false);
     expect(isProofCaptured(baseRow({ status: "pending" }))).toBe(false);
-    expect(proofSourceLabel(baseRow())).toContain("raw result");
-    expect(proofSourceLabel(baseRow({ settlementResultRaw: null }))).toContain("raw result absent");
+    expect(proofSourceLabel(baseRow())).toContain("complete raw snapshot");
+    expect(proofSourceLabel(baseRow({ settlementResultRaw: null }))).toContain("Partial settlement proof");
+    expect(proofSourceLabel(baseRow({ settlementResultRaw: null }))).toContain("missing rawResult");
     expect(proofSourceLabel(baseRow({ status: "pending" }))).toBe("");
   });
 
@@ -267,7 +273,9 @@ describe("audit summary", () => {
 
     expect(summary.total).toBe(4);
     expect(summary.checked).toBe(3);
-    expect(summary.matched).toBe(2);
+    // No receipts on these rows: unknown, never matched (M11).
+    expect(summary.matched).toBe(0);
+    expect(summary.unknown).toBe(2);
     expect(summary.mismatches).toBe(1);
     expect(summary.allMatch).toBe(false);
     expect(summary.cardMismatches).toBe(0);
@@ -322,8 +330,10 @@ describe("audit summary", () => {
     const summary = summarizeAudit([voidRow, baseRow()]);
     expect(summary.void).toBe(1);
     expect(summary.checked).toBe(1);
-    expect(summary.matched).toBe(1);
-    expect(summary.allMatch).toBe(true);
+    // baseRow has no input receipt: unknown, not matched (M11).
+    expect(summary.matched).toBe(0);
+    expect(summary.unknown).toBe(1);
+    expect(summary.allMatch).toBe(false);
   });
 
   test("marks missed rows and legacy graded rows correctly", () => {
@@ -341,8 +351,11 @@ describe("audit summary", () => {
       settlementTs: null,
     })]);
     expect(summary.proofCaptured).toBe(0);
+    expect(summary.proofPartial).toBe(0);
     expect(summary.proofLegacy).toBe(1);
-    expect(summary.allMatch).toBe(true);
+    // Legacy row without a receipt is unknown — allMatch must not claim it.
+    expect(summary.unknown).toBe(1);
+    expect(summary.allMatch).toBe(false);
   });
 });
 

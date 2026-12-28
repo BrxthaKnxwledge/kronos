@@ -1,5 +1,15 @@
 # Data Plan
 
+> **Current-state note (2026-12-28):** the dated entries below are a
+> historical build log. Several say "Space only, no GitHub" — that was
+> true when they were written and is no longer the current state. Kronos
+> is now also published as the public GitHub repository
+> `BrxthaKnxwledge/kronos` (see `GITHUB-BUILD.md`); the Space remains the
+> canonical live app, and the GitHub Pages static preview is separate and
+> is not merged into or reconciled with the Space. Paper-only, no orders,
+> no keys — that part never changed. Read "Space only, no GitHub" below
+> as history, not as current policy.
+
 ## Context provenance
 - `Build new Kronos bot based only on these and allow all factors in the brain to determine the call` (prior user statement; the 29 ranked factors are the entire brain — no other bot's features or references)
 - `available factors weighted, unavailable weight0 labeled never invented, renormalize transparently` (verbatim request; every factor row shows base weight, renormalized weight, score or UNAVAILABLE)

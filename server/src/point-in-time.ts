@@ -49,7 +49,15 @@ export type PointInTimeReceipt = PointInTimeSummary & {
 
 function canonicalValue(value: unknown): string {
   if (value === null || value === undefined) return "null";
-  if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
+  if (typeof value === "number") {
+    // M11: NaN / ±Infinity / -0 get distinct encodings. Encoding them as
+    // null (or 0) made different inputs collide to one fingerprint.
+    if (Number.isNaN(value)) return '{"$number":"NaN"}';
+    if (value === Infinity) return '{"$number":"Infinity"}';
+    if (value === -Infinity) return '{"$number":"-Infinity"}';
+    if (Object.is(value, -0)) return '{"$number":"-0"}';
+    return JSON.stringify(value);
+  }
   if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalValue).join(",")}]`;
   if (typeof value === "object") {
@@ -120,15 +128,45 @@ export function buildFactorInputReceipt(
   };
 }
 
+const isValidTimestamp = (v: unknown): v is string =>
+  typeof v === "string" && v.trim() !== "" && Number.isFinite(Date.parse(v));
+
+/**
+ * Strict receipt parsing (M11). A stored receipt that does not validate —
+ * checked !== factors.length, duplicate/out-of-range ranks, unparseable
+ * timestamps, ok/afterLock disagreement — parses to null, and callers flag
+ * the row malformed (pointInTimeMalformed) instead of treating it as a
+ * legacy row with no receipt. Nothing is coerced into looking valid.
+ */
 export function parsePointInTimeReceipt(raw: string | null | undefined): PointInTimeReceipt | null {
   if (!raw) return null;
   try {
     const v = JSON.parse(raw) as Partial<PointInTimeReceipt>;
-    if (!v || typeof v !== "object" || typeof v.version !== "number"
-      || typeof v.ok !== "boolean" || typeof v.checked !== "number"
-      || !Array.isArray(v.afterLock) || !Array.isArray(v.factors)) return null;
-    if (!v.factors.every((f) => f && typeof f.rank === "number"
-      && typeof f.timestamp === "string" && typeof f.fingerprint === "string")) return null;
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    if (v.version !== 1 && v.version !== 2) return null;
+    if (typeof v.ok !== "boolean" || !Array.isArray(v.afterLock) || !Array.isArray(v.factors)) return null;
+    if (!Number.isInteger(v.checked) || (v.checked as number) < 0) return null;
+    if (v.checked !== v.factors.length) return null;
+    if (v.lockedAt != null && !isValidTimestamp(v.lockedAt)) return null;
+    for (const key of ["latestTimestamp", "latestReceivedAt", "latestSourceAt"] as const) {
+      const val = (v as PointInTimeReceipt)[key];
+      if (val != null && !isValidTimestamp(val)) return null;
+    }
+    const ranks = new Set<number>();
+    for (const f of v.factors as FactorInputReceipt[]) {
+      if (!f || typeof f !== "object") return null;
+      if (!Number.isInteger(f.rank) || f.rank < 1 || f.rank > 29) return null;
+      if (ranks.has(f.rank)) return null;
+      ranks.add(f.rank);
+      if (!isValidTimestamp(f.timestamp)) return null;
+      if (f.receivedAt != null && !isValidTimestamp(f.receivedAt)) return null;
+      if (f.sourceAt != null && !isValidTimestamp(f.sourceAt)) return null;
+      if (typeof f.fingerprint !== "string" || f.fingerprint.trim() === "") return null;
+    }
+    const afterLock = v.afterLock as unknown[];
+    if (afterLock.some((n) => !Number.isInteger(n) || (n as number) < 1 || (n as number) > 29)) return null;
+    if (new Set(afterLock).size !== afterLock.length) return null;
+    if (v.ok && afterLock.length > 0) return null;
     const factors = (v.factors as FactorInputReceipt[]).map((f) => ({
       rank: f.rank,
       timestamp: f.timestamp,
@@ -149,7 +187,7 @@ export function parsePointInTimeReceipt(raw: string | null | undefined): PointIn
       lockedAt: typeof v.lockedAt === "string" ? v.lockedAt : null,
       ok: v.ok,
       checked: v.checked,
-      afterLock: v.afterLock.filter((n): n is number => typeof n === "number"),
+      afterLock: afterLock as number[],
       latestTimestamp: typeof v.latestTimestamp === "string" ? v.latestTimestamp : latestOf((f) => f.timestamp),
       latestReceivedAt: typeof (v as PointInTimeReceipt).latestReceivedAt === "string"
         ? (v as PointInTimeReceipt).latestReceivedAt : latestOf((f) => f.receivedAt),
@@ -160,6 +198,11 @@ export function parsePointInTimeReceipt(raw: string | null | undefined): PointIn
   } catch {
     return null;
   }
+}
+
+/** True when a receipt was stored but fails strict parsing (M11). */
+export function isMalformedPointInTimeReceipt(raw: string | null | undefined): boolean {
+  return raw != null && raw.trim() !== "" && parsePointInTimeReceipt(raw) == null;
 }
 
 export function pointInTimeSummaryOf(raw: string | null | undefined): PointInTimeSummary | null {

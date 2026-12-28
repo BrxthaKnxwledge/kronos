@@ -1,27 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import { auditRow, isProofCaptured, proofSourceLabel, rowGraceMs, rowOverGraceMs, type AuditRowSummary } from "../../server/src/audit";
+import { auditRow, proofSourceLabel, proofStateOf, rowGraceMs, rowOverGraceMs, type AuditRowSummary } from "../../server/src/audit";
 import {
   DEFAULT_HISTORY_FILTERS, HISTORY_PAGE_SIZE, downloadHistoryRows, fetchAllHistoryRows, historyMetaOf,
   type HistoryFilters, type HistoryMeta, type HistoryRow,
 } from "./history";
+import { cents, etDateTime, etFull, etTime, fmtPnl, money, pct1 as pct, pts } from "./format";
 
 type Row = HistoryRow;
 
-const money = (n: number | null | undefined) =>
-  n == null ? "—" : "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const cents = (n: number | null | undefined) => (n == null ? "—" : (n * 100).toFixed(1) + "¢");
-const pct = (n: number | null | undefined) => (n == null ? "—" : n.toFixed(1) + "%");
-const pts = (n: number | null | undefined) => (n == null ? "—" : (n * 100).toFixed(1) + "pts");
-const fmtPnl = (pnl: number | null | undefined) =>
-  pnl == null ? "P&L pending" : `P&L ${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(2)}`;
 const fmtTiming = (ms: number | null | undefined) => ms == null ? "—" : `${(ms / 1000).toFixed(2)}s`;
-const etTime = (iso: string) =>
-  new Date(iso).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
-const etDateTime = (iso: string) =>
-  new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-const etFull = (iso: string) =>
-  new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 const dirText = (d: string | null) => (d === "UP" ? "▲ UP" : d === "DOWN" ? "▼ DOWN" : "—");
 const marketApiUrl = (ticker: string) =>
   `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(ticker)}`;
@@ -66,7 +54,8 @@ function SettlementProof({ r }: { r: Row }) {
       </p>
     );
   }
-  const captured = isProofCaptured(r);
+  const proofState = proofStateOf(r);
+  const captured = proofState === "captured";
   const rawMapped = r.settlementResultRaw === "yes" ? "UP" : r.settlementResultRaw === "no" ? "DOWN" : null;
   const derivedResult = r.expirationValue != null ? (r.expirationValue >= r.floorStrike ? "UP" : "DOWN") : null;
   const ruleOk = derivedResult != null && derivedResult === r.result;
@@ -78,13 +67,13 @@ function SettlementProof({ r }: { r: Row }) {
           style={captured
             ? { borderColor: "var(--accent)", color: "var(--up)" }
             : { borderColor: "var(--border)", color: "var(--dim)" }}>
-          {captured ? "RAW KALSHI SNAPSHOT" : "LEGACY ROW · STORED FIELDS"}
+          {captured ? "RAW KALSHI SNAPSHOT" : proofState === "partial" ? "PARTIAL PROOF · NOT A FULL SNAPSHOT" : "LEGACY ROW · STORED FIELDS"}
         </span>
       </div>
       <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
-        {captured
-          ? proofSourceLabel(r)
-          : "This window was graded before raw Kalshi proof capture; proof is rebuilt from the stored result and expiration value."}
+        {proofState === "legacy"
+          ? "This window was graded before raw Kalshi proof capture; proof is rebuilt from the stored result and expiration value."
+          : proofSourceLabel(r)}
       </p>
       <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 mt-2 text-xs">
         <div>
@@ -113,7 +102,7 @@ function SettlementProof({ r }: { r: Row }) {
           <dd className="font-semibold" style={{ color: ruleOk ? "var(--up)" : "var(--down)" }}>
             {ruleOk ? "✓" : "✕"} {derivedResult != null && r.expirationValue != null
               ? `${money(r.expirationValue)} ${r.expirationValue >= r.floorStrike ? "≥" : "<"} ${money(r.floorStrike)} → ${derivedResult}${ruleOk ? " (tie = UP)" : `, but recorded ${r.result ?? "—"}`}`
-              : "expiration value missing"}
+              : r.settlementResultRaw != null ? "expiration value not captured — strike check unknown, raw result checked separately" : "expiration value not captured — strike check unknown (legacy row)"}
           </dd>
         </div>
         <div>
@@ -153,11 +142,15 @@ function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
     r.trade
       ? { label: "Lock receipt = contracts × ask + fee, cost ≤ $5", state: a.lockOk ? "pass" : "fail" }
       : { label: "Lock receipt", state: a.lockOk === false ? "fail" : "none", note: a.lockOk === false ? undefined : r.status === "missed" ? "No lock" : "No $5 trade" },
-    r.pointInTime
-      ? { label: "Point-in-time inputs = timestamps not after lock", state: a.inputOk ? "pass" : "fail" }
-      : { label: "Point-in-time inputs", state: "none", note: r.status === "missed" ? "No lock" : "Legacy row · no input receipt" },
+    r.pointInTimeMalformed
+      ? { label: "Point-in-time inputs", state: "fail", note: "Stored input receipt is malformed and cannot be verified" }
+      : r.pointInTime
+        ? { label: "Point-in-time inputs = timestamps not after lock", state: a.inputOk ? "pass" : "fail" }
+        : { label: "Point-in-time inputs", state: "none", note: r.status === "missed" ? "No lock" : "Unknown — legacy row, no input receipt (not a pass)" },
     r.status === "graded"
-      ? { label: "Settlement math = official result and P&L formula", state: a.settlementOk ? "pass" : "fail" }
+      ? a.settlementOk == null
+        ? { label: "Settlement math", state: "none", note: "Unknown in part — expiration value not captured, strike check cannot run (not a failure, not a pass)" }
+        : { label: "Settlement math = official result and P&L formula", state: a.settlementOk ? "pass" : "fail" }
       : { label: "Settlement math", state: "none", note: r.status === "pending" ? "Runs when Kalshi finalizes" : "No lock, no settlement" },
   ];
   const color = (state: "pass" | "fail" | "none") =>
@@ -177,6 +170,13 @@ function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
           </li>
         ))}
       </ul>
+      {a.unknowns.length > 0 && (
+        <ul className="mt-2 space-y-1" aria-label="Checks that could not be verified">
+          {a.unknowns.map((message) => (
+            <li key={message} className="text-xs leading-snug text-[var(--dim)]">? {message}</li>
+          ))}
+        </ul>
+      )}
       {a.failures.length > 0 && (
         <ul className="mt-2 space-y-1" aria-label="Checks that failed">
           {a.failures.map((message) => (
@@ -195,13 +195,17 @@ const AuditRowCard = memo(function AuditRowCard({ r, expanded, onToggle }: { r: 
     ? "void — excluded from checks"
     : !a.cardApplicable
       ? "no call card — missed window"
-      : a.ok
+      : a.status === "pass"
         ? a.cardMatchesRow ? "✓ CARD = ROW · CHECKS PASS" : "✓ CHECKS PASS"
-        : `⚠ ${a.mismatches} CHECK${a.mismatches === 1 ? "" : "S"} FAIL`;
-  const checkColor = !a.cardApplicable ? "var(--dim)" : a.ok ? "var(--up)" : "var(--down)";
+        : a.status === "unknown"
+          ? "? CHECKS UNKNOWN — legacy row, not counted as matched"
+          : `⚠ ${a.mismatches} CHECK${a.mismatches === 1 ? "" : "S"} FAIL`;
+  const checkColor = !a.cardApplicable || a.status === "unknown" ? "var(--dim)" : a.status === "pass" ? "var(--up)" : "var(--down)";
   const proofText = r.status === "void" ? "Proof: none (market void)"
     : r.status !== "graded" ? "Proof: pending settlement"
-      : a.proofCaptured ? "Proof: raw Kalshi snapshot" : "Proof: legacy row from stored fields";
+      : a.proofState === "captured" ? "Proof: raw Kalshi snapshot"
+        : a.proofState === "partial" ? "Proof: partial — not a complete raw snapshot"
+          : "Proof: legacy row from stored fields";
   const graceMs = rowGraceMs(r);
   const overGraceMs = rowOverGraceMs(r);
 
@@ -407,6 +411,7 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
   const t = meta?.timing ?? null;
   const f = meta?.filtered ?? null;
   const allMatch = a ? a.allMatch : true;
+  const hasUnknown = !!a && a.unknown > 0 && a.mismatches === 0;
   // Server-reported hasMore inside the snapshot, not inferred from counts.
   const hasMore = !loading && !!meta && meta.hasMore;
 
@@ -429,22 +434,24 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
       <div role="status" aria-label="Card to recorded row audit check"
         className="rounded border px-3 py-2.5 mt-2"
         style={{
-          borderColor: allMatch ? "var(--accent)" : "var(--crimson)",
+          borderColor: allMatch ? "var(--accent)" : hasUnknown ? "var(--border)" : "var(--crimson)",
           background: "var(--surface)",
-          boxShadow: allMatch ? undefined : "0 0 16px rgba(193,39,45,.35)",
+          boxShadow: allMatch || hasUnknown ? undefined : "0 0 16px rgba(193,39,45,.35)",
         }}>
         <div className="flex items-baseline justify-between gap-2 flex-wrap">
-          <span className="text-[11px] font-bold tracking-[0.16em]" style={{ color: allMatch ? "var(--up)" : "var(--down)" }}>
-            ✓ CARD ↔ ROW CHECK
+          <span className="text-[11px] font-bold tracking-[0.16em]" style={{ color: allMatch ? "var(--up)" : hasUnknown ? "var(--dim)" : "var(--down)" }}>
+            {hasUnknown ? "? CARD ↔ ROW CHECK" : "✓ CARD ↔ ROW CHECK"}
           </span>
-          <strong className="text-sm" style={{ color: allMatch ? "var(--up)" : "var(--down)" }}>
+          <strong className="text-sm" style={{ color: allMatch ? "var(--up)" : hasUnknown ? "var(--dim)" : "var(--down)" }}>
             {!a
               ? (error ? "HISTORY UNAVAILABLE" : "LOADING HISTORY…")
               : a.checked === 0
                 ? "NO RECORDED ROWS YET"
                 : a.allMatch
                   ? `ALL MATCH · ${a.matched}/${a.checked} RECORDED ROWS`
-                  : `⚠ ${a.mismatches} MISMATCH${a.mismatches === 1 ? "" : "ES"}`}
+                  : a.mismatches === 0
+                    ? `? ${a.matched}/${a.checked} FULLY MATCHED · ${a.unknown} UNKNOWN (legacy, not counted as matched)`
+                    : `⚠ ${a.mismatches} MISMATCH${a.mismatches === 1 ? "" : "ES"}${a.unknown ? ` · ${a.unknown} UNKNOWN` : ""}`}
           </strong>
         </div>
         {a ? (
@@ -458,7 +465,10 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
             </p>
             <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
               History: {a.total} windows · {a.graded} graded · {a.pending} pending · {a.missed} missed · {a.void} void.
-              Proof: <strong style={{ color: "var(--accent)" }}>{a.proofCaptured}</strong> raw Kalshi snapshots ·
+              Unknown (no failure, but a check could not be verified — legacy rows without an input receipt or expiration value):
+              {" "}<strong style={{ color: "var(--dim)" }}>{a.unknown}</strong> — never counted as matched.
+              Proof: <strong style={{ color: "var(--accent)" }}>{a.proofCaptured}</strong> complete raw Kalshi snapshots ·
+              {" "}<strong style={{ color: a.proofPartial ? "var(--accent)" : "var(--dim)" }}>{a.proofPartial}</strong> partial proof ·
               {" "}<strong style={{ color: a.proofLegacy ? "var(--accent)" : "var(--dim)" }}>{a.proofLegacy}</strong> legacy rows from stored fields.
             </p>
             {t && (

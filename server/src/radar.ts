@@ -380,8 +380,12 @@ export function computeRadar(inp: RadarInput): Radar | null {
   const flipSign = leaderSide === "UP" ? -1 : 1;
   const toFlip = (upScore: number) => (leaderSide === "UP" ? -upScore : upScore);
   const factors: RadarFactor[] = [];
+  // L5: weights live only in the add() calls below; coverage sums this list
+  // instead of a second hand-copied weight array that could drift.
+  const flipWeights: number[] = [];
   const add = (name: string, available: boolean, detail: string, score: number, weight: number) => {
     const s = available ? clamp(score, -1, 1) : 0;
+    flipWeights.push(weight);
     factors.push({ name, available, detail, score: Math.round(s * 100) / 100, contribution: Math.round(s * weight * 1000) / 1000 });
   };
   const distMult = Math.abs(Math.log(spot / target)) / Math.max(sigma1m * Math.sqrt(Math.max(minsLeft, 0.25)), 1e-9);
@@ -397,14 +401,13 @@ export function computeRadar(inp: RadarInput): Radar | null {
     const zAcc = (flipSign * accel) / Math.max(sigma1m, 1e-9);
     add("Acceleration (1m vs prior)", true, `${(accel * 100).toFixed(3)}%/min change (${zAcc >= 0 ? "speeding toward" : "slowing / away from"} flip)`, Math.tanh(zAcc * 0.55), 0.14);
   } else add("Acceleration (1m vs prior)", false, "unavailable — candle history too short", 0, 0.14);
-  const f13 = factor(13), f17 = factor(17);
+  const f13 = factor(13);
   if (inp.buyersPct != null || f13?.score != null) {
     const flowUp = clamp(((inp.buyersPct ?? 50) - 50) / 50 + (f13?.score ?? 0) * 0.5, -1, 1);
     add("Buyers/sellers + CVD proxy", true,
-      `buyers ${inp.buyersPct?.toFixed(1) ?? "—"}% / sellers ${inp.buyersPct != null ? (100 - inp.buyersPct).toFixed(1) : "—"}% · CVD factor ${f13?.score != null ? f13.score.toFixed(2) : "unavailable"} (read of factor 13/17 inputs)`,
+      `buyers ${inp.buyersPct?.toFixed(1) ?? "—"}% / sellers ${inp.buyersPct != null ? (100 - inp.buyersPct).toFixed(1) : "—"}% · CVD factor ${f13?.score != null ? f13.score.toFixed(2) : "unavailable"} (read of factor 13 input)`,
       toFlip(flowUp), 0.24);
   } else add("Buyers/sellers + CVD proxy", false, "unavailable — taker tape missing", 0, 0.24);
-  void f17;
   if (inp.kalshiNear && inp.kalshiNear.imbalance != null) {
     const k = inp.kalshiNear;
     const nearImb = k.yesNear + k.noNear > 0 ? (k.yesNear - k.noNear) / (k.yesNear + k.noNear) : k.imbalance ?? 0;
@@ -460,8 +463,8 @@ export function computeRadar(inp: RadarInput): Radar | null {
   else add("Liquidations (OKX)", false, "unavailable — factor 11 unavailable this refresh", 0, 0.08);
   add("Cross-exchange price-lead timing", false, "unavailable — no synchronized venue price-lead clock, never invented", 0, 0.06);
 
-  const totalW = 0.34 + 0.22 + 0.14 + 0.24 + 0.18 + 0.18 + 0.12 + 0.12 + 0.16 + 0.08 + 0.16 + 0.08 + 0.08 + 0.06;
-  const availW = factors.reduce((s, f, i) => s + (f.available ? [0.34, 0.22, 0.14, 0.24, 0.18, 0.18, 0.12, 0.12, 0.16, 0.08, 0.16, 0.08, 0.08, 0.06][i] ?? 0 : 0), 0);
+  const totalW = flipWeights.reduce((s, w) => s + w, 0);
+  const availW = factors.reduce((s, f, i) => s + (f.available ? flipWeights[i] ?? 0 : 0), 0);
   const adj = clamp(factors.reduce((s, f) => s + f.contribution, 0) * 0.62, -0.9, 0.95);
   const baseFlip = clamp((100 - inp.uncappedProbDir) / 100, 0.01, 0.99);
   const flipSettle = clamp(sigmoid(logit(baseFlip) + adj), 0.005, 0.96);

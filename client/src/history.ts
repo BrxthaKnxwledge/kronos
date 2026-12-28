@@ -1,5 +1,6 @@
 import { api, type ApiResponse } from "./api";
 import { buildCsv } from "../../server/src/robustness";
+import { historyExportFilename } from "../../server/src/display-helpers";
 
 export type HistoryPage = ApiResponse<typeof api, "getHistory">;
 export type HistoryRow = HistoryPage["rows"][number];
@@ -96,7 +97,12 @@ export function downloadHistoryRows(kind: "json" | "csv", rows: HistoryRow[]) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `kronos-ledger.${kind}`;
+  a.download = historyExportFilename(kind, rows);
+  // Safari needs the anchor in the document for the download to start.
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  // L9: revoking synchronously can cancel the download in Safari before it
+  // reads the blob. Delay revocation well past the click.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

@@ -313,7 +313,7 @@ export function buildEdgeConfidence(rows: EvidenceRow[], radarRows: RadarEvidenc
       coinFlip(),
       pairedBaseline("momentum", "Momentum", "Picks the first 5 minutes: lock spot vs floor strike.", (p) => p.momentum),
     ],
-    note: "Same paired graded 29-factor windows for every row: minute-5 market quote, lock spot, and floor strike; retired extreme-v2, 50–50 market quotes, flat momentum, and rows with missing data are skipped. Kronos hit = recorded direction equals the official result. Gap = Kronos hit rate minus baseline hit rate. The 95% range is a paired normal interval for win/loss baselines and the Wilson interval of Kronos accuracy minus 50% for coin flip. A verdict needs at least 20 paired windows and a range that excludes 0. Required N is the total paired windows for 80% power at the edge seen now (minimum 20); no N shows when the edge is zero or negative.",
+    note: "Same paired graded 29-factor windows for every row: minute-5 market quote, lock spot, and floor strike; retired extreme-v2, 50–50 market quotes, flat momentum, and rows with missing data are skipped — that pairing is a selection effect: the paired subset is not every graded window, and skipped windows could read differently. Kronos hit = recorded direction equals the official result. Gap = Kronos hit rate minus baseline hit rate. The 95% range is a paired normal interval for win/loss baselines and the Wilson interval of Kronos accuracy minus 50% for coin flip. A verdict needs at least 20 paired windows and a range that excludes 0. Required N is the total paired windows for 80% power at the edge seen now (minimum 20); no N shows when the edge is zero or negative. Caveats: N and the edge are read post-hoc from the same windows being judged, so required N is optimistic (it assumes the observed edge is the true edge), and repeated looks at growing N are multiple comparisons — a range that excludes 0 on one look is not a pre-registered proof. The market comparator is the quote midpoint: no spread, no fees, not a tradable price.",
   };
 }
 
@@ -419,11 +419,11 @@ export function buildEvidence(rows: EvidenceRow[], radarRows: RadarEvidenceRow[]
     highWeightPct: HIGH_WEIGHT_PCT,
     note: [
       `Headline calibration/factor evidence is on-time minute-5 calls only (record minute ≤ 6.5); ${lateExcluded} late graded call(s) are a separate stratum, excluded here and preserved in history.`,
-      "Calibration compares the average stated confidence in each band with the real right/wrong rate; the range is a 95% Wilson interval.",
+      "Calibration compares the average stated confidence in each band with the real right/wrong rate; the range is a 95% Wilson interval. Caveat: stated confidence is the displayed (Quiet-capped) probability, so Quiet Zone calls pile into the 50–60% band at the cap — that band mixes capped and uncapped calls and its predicted average is not the brain's uncapped belief.",
       `A band needs at least ${CALIBRATION_MIN_SAMPLE} graded calls before it is shown as enough data.`,
       `Factor scoreboard uses stored factors_json from graded 29-factor rows; high weight means weight ≥ ${HIGH_WEIGHT_PCT.toFixed(1)}% at minute-5 lock.`,
-      "Factor Brier maps factor score to a 50% ± 50% probability; it is a single-factor diagnostic, not the 29-factor brain Brier.",
-      `Retired Extreme v2 rows are kept separate (${excludedRetired} excluded). Head-to-head brain vs market needs ${HEAD_TO_HEAD_INTERIM} paired windows for interim and ${HEAD_TO_HEAD_PRIMARY} for primary.`,
+      "Factor Brier maps factor score to a 50% ± 50% probability; it is a single-factor diagnostic, not the 29-factor brain Brier. Caveat: that score-to-probability mapping is arbitrary and miscalibrated by construction — a factor score was never a calibrated probability — so factor Brier ranks factors only roughly and is not comparable to brain or market Brier. High-weight rows are also a selected subset (weight ≥ threshold at lock), not a random sample.",
+      `Retired Extreme v2 rows are kept separate (${excludedRetired} excluded). Head-to-head brain vs market needs ${HEAD_TO_HEAD_INTERIM} paired windows for interim and ${HEAD_TO_HEAD_PRIMARY} for primary. Caveats: the market comparator is the market midpoint (mid) — no bid/ask spread, no fees, no slippage — so it is not a price anyone could have traded at; and factor 16 reads the Kalshi market price into the brain, so brain-vs-market is not an independent comparison. Paired windows are a selected subset (both reads present, on-time), and checkpoint reads are post-hoc looks at accumulating data, not pre-registered tests.`,
     ].join(" "),
   };
 }

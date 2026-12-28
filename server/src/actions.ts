@@ -45,7 +45,7 @@ import {
 } from "./audit";
 import { buildEvidence } from "./evidence";
 import {
-  buildFactorInputReceipt, factorInputsOf, pointInTimeSummaryOf,
+  buildFactorInputReceipt, factorInputsOf, isMalformedPointInTimeReceipt, pointInTimeSummaryOf,
   type FactorInputProbe,
 } from "./point-in-time";
 import { parseSettlement } from "./settlement";
@@ -2535,6 +2535,7 @@ const windowSchema = z.object({
   gateVersion: z.string().nullable(), lockReceiptSource: z.string().nullable(),
   fillStatus: z.string().nullable(), fillAskDepth: z.number().nullable(), fillPlannedContracts: z.number().nullable(),
   pointInTime: pointInTimeSummarySchema.nullable(),
+  pointInTimeMalformed: z.boolean(),
 });
 const historyRowSchema = windowSchema.extend({
   factorInputs: z.array(factorInputSchema),
@@ -2616,6 +2617,7 @@ function ledgerRowOf(
     fillAskDepth: r.fillAskDepth ?? null,
     fillPlannedContracts: r.fillPlannedContracts ?? null,
     pointInTime: pointInTimeSummaryOf(r.factorInputsJson),
+    pointInTimeMalformed: isMalformedPointInTimeReceipt(r.factorInputsJson),
   };
 }
 const quietSchema = z.object({
@@ -2896,9 +2898,9 @@ const historyResponse = z.object({
   total: z.number(), filteredTotal: z.number(), hasMore: z.boolean(),
   nextCursor: z.string().nullable(), snapshotMaxId: z.number(),
   summary: z.object({
-    total: z.number(), checked: z.number(), matched: z.number(), mismatches: z.number(), allMatch: z.boolean(),
+    total: z.number(), checked: z.number(), matched: z.number(), unknown: z.number(), mismatches: z.number(), allMatch: z.boolean(),
     cardMismatches: z.number(), lockMismatches: z.number(), inputMismatches: z.number(), settlementMismatches: z.number(),
-    proofCaptured: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(), void: z.number(),
+    proofCaptured: z.number(), proofPartial: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(), void: z.number(),
     failed: z.array(auditFailureSchema),
   }),
   timing: timingSummarySchema,

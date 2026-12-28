@@ -18,3 +18,13 @@ the poll/grading queries need, the tau `(ticker, stratum)` unique index
 in schema parity with 0008, and value-guard triggers (SQLite cannot add
 CHECKs to an existing table without a destructive rebuild; `schema.ts`
 declares the same checks for fresh databases).
+
+Known dead/duplicated schema kept deliberately (audit L5, held): the tau
+log's `kronos29_prob_up` duplicates `brain_prob_up` at write time, the
+scaffold `entries` migrations remain in history, and `push_config`'s
+singleton shape is enforced by application code rather than a database
+constraint. Dropping columns/tables or rebuilding tables to remove them
+would touch recorded history for cosmetic gain, so they stay until a
+separately approved schema migration. Likewise the client imports pure
+helpers from `server/src/audit.ts`; that coupling is documented and
+intentionally not refactored in passing.

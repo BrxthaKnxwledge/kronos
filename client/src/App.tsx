@@ -6,6 +6,8 @@ import { auditRow, recordedCardOf } from "../../server/src/audit";
 /* M21/H15: audit history is below the fold — lazy-load its chunk. */
 const AuditPanel = lazy(() => import("./AuditPanel").then((m) => ({ default: m.AuditPanel })));
 import { downloadHistoryRows, fetchAllHistoryRows } from "./history";
+import { cents, etDateTime, etTime, fmtPnl, money, pct1 } from "./format";
+import { chartDomain } from "../../server/src/display-helpers";
 
 type State = ApiResponse<typeof api, "getState">;
 type Factor = NonNullable<State["brain"]>["factors"][number];
@@ -41,10 +43,6 @@ function CardRowCheck({ row }: { row: LedgerRow | null }) {
   );
 }
 
-const money = (x: number | null | undefined) =>
-  x == null ? "—" : "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const cents = (x: number | null | undefined) => (x == null ? "—" : (x * 100).toFixed(1) + "¢");
-const fmtPnl = (pnl: number | null) => pnl == null ? "P&L pending" : `P&L ${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(2)}`;
 const tradeSizeText = (contracts: number | null, fee: number | null, cost: number | null) =>
   `${contracts != null ? contracts.toFixed(2) : "—"} contracts · fee ${fee != null ? `$${fee.toFixed(2)}` : "—"} · entry cost ${cost != null ? `$${cost.toFixed(2)}` : "—"}`;
 const brainVersionLabel = (v: string | null | undefined) =>
@@ -52,7 +50,6 @@ const brainVersionLabel = (v: string | null | undefined) =>
 /* H17: the stored/live "flipRisk" is 100 - confidence (server sets it that
    way too) — a complement, not a modeled flip probability. Label it so.
    Modeled flip risk lives in Flip Radar (shadow). */
-const pct1 = (x: number | null | undefined) => (x == null ? "—" : `${x.toFixed(1)}%`);
 const complementLabel = "complement (100−confidence), not modeled flip risk";
 /* H21: data is stale when the poll errored, the snapshot is >45s old, or
    the client clock is far behind the server stamp (age would clamp to 0). */
@@ -62,10 +59,6 @@ const isStaleData = (fetchedAt: string | null | undefined, now: number, pollErro
   const ageSec = (now - new Date(fetchedAt).getTime()) / 1000;
   return ageSec > 45 || ageSec < -30;
 };
-const etTime = (iso: string) =>
-  new Date(iso).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
-const etDateTime = (iso: string) =>
-  new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const fmtLockReceipt = (receipt: NonNullable<LedgerRow["lockReceipt"]>) => {
   const base = `Locked ${etDateTime(receipt.lockedAt)} ET · entry ask ${cents(receipt.entryAsk)} · ${receipt.contracts.toFixed(2)} contracts · fee $${receipt.fee.toFixed(2)} · entry cost $${receipt.cost.toFixed(2)} · ${brainVersionLabel(receipt.brainVersion)}`;
   const pit = receipt.pointInTime;
@@ -1240,6 +1233,7 @@ const EvidencePanel = memo(function EvidencePanel({ d }: { d: State }) {
         <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">CALIBRATION · UNCERTAINTY SCORECARD</h3>
         <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
           {ev.totalGraded} graded windows · minimum {ev.calibrationMinSample} per band · Wilson 95% interval · retired extreme-v2 rows excluded ({ev.excludedRetired}). Bands need enough data before a verdict.
+          Caveat: bands use displayed (Quiet-capped) confidence, so Quiet calls pile into the 50–60% band at the cap — that band mixes capped and uncapped calls.
         </p>
         <div className="mt-2 overflow-x-auto">
           <table className="w-full text-xs" aria-label="Calibration by confidence band">
@@ -1264,6 +1258,8 @@ const EvidencePanel = memo(function EvidencePanel({ d }: { d: State }) {
         <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
           Not an independent comparison: factor 16 (Prediction-market gap) reads the Kalshi market price into the brain,
           so the brain contains market input. Kronos is not market-blind.
+          Market Brier uses the market midpoint — no spread, no fees, not a tradable price.
+          Paired windows are a selected subset; checkpoint reads are post-hoc looks, not pre-registered tests.
         </p>
         <p className="text-sm mt-1 leading-snug">
           n={ev.headToHead.n} · brain Brier <strong>{brier(ev.headToHead.brainBrier)}</strong> · market Brier <strong>{brier(ev.headToHead.marketBrier)}</strong>
@@ -1277,6 +1273,7 @@ const EvidencePanel = memo(function EvidencePanel({ d }: { d: State }) {
         <p className="text-sm mt-1 leading-snug">
           n={ec.n} paired graded windows · Kronos hit rate <strong>{pct(ec.kronosAccuracyPct)}</strong>
           {" · "}{ec.minSample}+ paired windows before a verdict · required N = total paired windows for {ec.powerPct}% power at the edge seen now.
+          Caveat: pairing selects windows with complete data (skipped windows could read differently), and required N is post-hoc at the observed edge — optimistic, not proof.
         </p>
         <div className="mt-2 overflow-x-auto">
           <table className="w-full text-xs" aria-label="Edge confidence against market favorite, always UP, coin flip, and momentum">
@@ -1311,6 +1308,7 @@ const EvidencePanel = memo(function EvidencePanel({ d }: { d: State }) {
         <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">FACTOR SCOREBOARD</h3>
         <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
           Parsed from stored factor snapshots on graded windows. High weight = weight ≥ {ev.highWeightPct}%. No single-window factor is a verdict.
+          Factor Brier is a diagnostic only: the score-to-probability map is arbitrary and miscalibrated by construction, so it is not comparable to brain/market Brier. High-weight rows are a selected subset.
         </p>
         <div className="mt-2">
           {ev.factors.map((f) => (
@@ -1761,29 +1759,37 @@ const ChartPanel = memo(function ChartPanel({ d, quietUsd }: { d: State; quietUs
     </button>
   );
   let body: React.ReactNode;
-  if (!win || pts.length < 2) {
-    body = <Note>Chart unavailable — fewer than 2 one-minute closes this refresh. Labeled, never invented.</Note>;
+  let plottedCount = 0;
+  let excludedCount = 0;
+  const lensAvg = d.radar?.lens.forecastAvg ?? null;
+  const cone = d.radar?.weather.cone ?? null;
+  const domain = win ? chartDomain({
+    points: pts, openTime: win.openTime, closeTime: win.closeTime,
+    target: win.floorStrike, quietUsd, show, lensAvg, cone, spot: d.spot,
+  }) : null;
+  if (!win || !domain) {
+    body = <Note>Chart unavailable — no one-minute closes or overlays to plot this refresh. Labeled, never invented.</Note>;
   } else {
     const W = 640, H = 250, padL = 8, padR = 86, padT = 14, padB = 22;
-    const t0 = new Date(pts[0]?.t ?? win.openTime).getTime();
-    const closeMs = new Date(win.closeTime).getTime();
-    const openMs = new Date(win.openTime).getTime();
-    const t1 = Math.max(new Date(pts[pts.length - 1]?.t ?? win.closeTime).getTime(), closeMs);
+    // L8: x domain is the window itself (open → close); y includes an
+    // overlay only when that overlay is on. See display-helpers.ts.
+    const { t0, t1, lo, hi, plotted } = domain;
+    plottedCount = plotted.length;
+    excludedCount = domain.excluded;
+    const closeMs = t1;
+    const openMs = t0;
     const target = win.floorStrike;
-    const lensAvg = d.radar?.lens.forecastAvg ?? null;
-    const cone = d.radar?.weather.cone ?? null;
-    const ys = pts.map((p) => p.close);
-    if (show.target || show.quiet) ys.push(target - quietUsd, target + quietUsd);
-    if (show.lens && lensAvg != null) ys.push(lensAvg);
-    if (show.cone && cone) ys.push(cone.p10, cone.p90);
-    if (d.spot != null) ys.push(d.spot);
-    let lo = Math.min(...ys), hi = Math.max(...ys);
-    const pad = Math.max((hi - lo) * 0.12, 5);
-    lo -= pad; hi += pad;
     const X = (t: number) => padL + ((t - t0) / Math.max(1, t1 - t0)) * (W - padL - padR);
     const Y = (v: number) => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
-    const line = pts.map((p) => `${X(new Date(p.t).getTime()).toFixed(1)},${Y(p.close).toFixed(1)}`).join(" ");
-    const last = pts[pts.length - 1];
+    const line = plotted.map((p) => `${X(new Date(p.t).getTime()).toFixed(1)},${Y(p.close).toFixed(1)}`).join(" ");
+    const first = plotted[0];
+    const last = plotted[plotted.length - 1];
+    const overlaysOn = [
+      show.target ? `target ${money(target)}` : null,
+      show.quiet ? `Quiet band ±$${quietUsd}` : null,
+      show.lens && lensAvg != null ? `lens average ${money(lensAvg)}` : null,
+      show.cone && cone ? `weather cone ${money(cone.p10)} to ${money(cone.p90)}` : null,
+    ].filter(Boolean).join(", ");
     const vline = (t: number, label: string, color: string) => t >= t0 && t <= t1 ? (
       <g key={label}>
         <line x1={X(t)} x2={X(t)} y1={padT} y2={H - padB} stroke={color} strokeWidth="1" strokeDasharray="3 4" opacity="0.8" />
@@ -1793,9 +1799,9 @@ const ChartPanel = memo(function ChartPanel({ d, quietUsd }: { d: State; quietUs
     const hlabel = (v: number, label: string, color: string) => (
       <text x={W - padR + 6} y={Y(v) + 3} fill={color} fontSize="10.5" fontWeight="700">{label}</text>
     );
-    body = (
+    body = (<>
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img"
-        aria-label={`BTC one-minute closes, target ${money(target)}, spot ${money(d.spot)}`}>
+        aria-label={`BTC one-minute closes inside this window, ${etTime(win.openTime)} to ${etTime(win.closeTime)} ET, ${plotted.length} points${first ? `, first close ${money(first.close)}` : ""}${last ? `, latest close ${money(last.close)}` : ", no closes inside the window yet"}, spot ${money(d.spot)}${overlaysOn ? `, overlays on: ${overlaysOn}` : ", no overlays on"}. A data table follows the chart.`}>
         {show.quiet && (
           <rect x={padL} width={W - padL - padR} y={Y(target + quietUsd)} height={Math.max(1, Y(target - quietUsd) - Y(target + quietUsd))}
             fill="var(--crimson)" opacity="0.16" />
@@ -1829,16 +1835,46 @@ const ChartPanel = memo(function ChartPanel({ d, quietUsd }: { d: State; quietUs
         <text x={padL} y={12} fill="var(--dim)" fontSize="10">{"$" + Math.round(hi).toLocaleString("en-US")}</text>
         <text x={padL} y={H - padB - 3} fill="var(--dim)" fontSize="10">{"$" + Math.round(lo).toLocaleString("en-US")}</text>
       </svg>
-    );
+      <details className="mt-1">
+        <summary className="text-xs font-semibold min-h-12 flex items-center cursor-pointer" style={{ color: "var(--accent)" }}>
+          Chart data table ({plotted.length} one-minute closes in this window)
+        </summary>
+        {plotted.length === 0 ? (
+          <Note>No one-minute closes inside this window yet — nothing invented.</Note>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs" aria-label="Chart data: one-minute closes inside this window">
+              <caption className="text-left text-[var(--dim)] py-1">
+                Coinbase 1m closes from window open ({etTime(win.openTime)} ET) to close ({etTime(win.closeTime)} ET), vs target {money(target)}.
+              </caption>
+              <thead>
+                <tr className="text-[var(--dim)] text-left">
+                  <th scope="col">Time (ET)</th><th scope="col">Close</th><th scope="col">Vs target</th>
+                </tr>
+              </thead>
+              <tbody>
+                {plotted.map((p) => (
+                  <tr key={p.t} className="border-t border-[var(--border)]">
+                    <td className="py-1">{etTime(p.t)}</td>
+                    <td>{money(p.close)}</td>
+                    <td>{p.close >= target ? "+" : "−"}${Math.abs(p.close - target).toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </details>
+    </>);
   }
   return (
     <Panel id="kronos-chart" title="⧗ CHART · OVERLAYS" className="mt-3"
-      right={<span className="text-xs text-[var(--dim)]">1m closes · {pts.length} pts</span>}>
+      right={<span className="text-xs text-[var(--dim)]">1m closes in window · {plottedCount} pts</span>}>
       <div className="flex gap-1.5 flex-wrap mt-1">
         {chip("target", "Target")}{chip("quiet", `Quiet ±$${quietUsd}`)}{chip("lens", "Lens avg")}{chip("cone", "Weather cone")}
       </div>
       <div className="mt-2">{body}</div>
-      <Note>Coinbase 1m closes (the series the 29 factors read) vs exact floor strike. Quiet band follows your $ slider; Lens final-average and Weather p10–p90 cone are shadow overlays, weight 0.</Note>
+      <Note>Coinbase 1m closes (the series the 29 factors read) vs exact floor strike. The x-axis is this window only (open → close){excludedCount > 0 ? `; ${excludedCount} pre-window close${excludedCount === 1 ? "" : "s"} not plotted` : ""}. The y-axis includes an overlay only while it is on. Quiet band follows your $ slider; Lens final-average and Weather p10–p90 cone are shadow overlays, weight 0.</Note>
     </Panel>
   );
 });

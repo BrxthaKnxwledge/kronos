@@ -245,10 +245,11 @@ describe("database-backed actions", () => {
       expect(first.rows[1].fetchMs).toBe(4_000);
       expect(first.rows[1].lockDelayMs).toBe(25_000);
       expect(first.rows[1].graceMs).toBe(20_000);
+      // Rows carry no point-in-time receipt: unknown, never matched (M11).
       expect(first.summary).toEqual({
-        total: 4, checked: 3, matched: 3, mismatches: 0, allMatch: true,
+        total: 4, checked: 3, matched: 0, unknown: 3, mismatches: 0, allMatch: false,
         cardMismatches: 0, lockMismatches: 0, inputMismatches: 0, settlementMismatches: 0,
-        proofCaptured: 2, proofLegacy: 0, pending: 1, graded: 2, missed: 1, void: 0, failed: [],
+        proofCaptured: 2, proofPartial: 0, proofLegacy: 0, pending: 1, graded: 2, missed: 1, void: 0, failed: [],
       });
       expect(first.timing).toEqual({
         timed: 2, withinGrace: 1, overGrace: 1,
