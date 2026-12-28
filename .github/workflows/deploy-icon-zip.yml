@@ -1,0 +1,51 @@
+name: Deploy icon zip to gh-pages root
+on:
+  push:
+    branches: [gh-pages]
+    paths: [kronos-icon-preview-2026-12-27.zip]
+permissions:
+  contents: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+      - name: Unzip flatten to root
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="kronos-icon-preview-2026-12-27.zip"
+          test -f "$ZIP"
+          unzip -l "$ZIP"
+          rm -rf /tmp/extract && mkdir -p /tmp/extract
+          unzip -o "$ZIP" -d /tmp/extract
+          rm -rf /tmp/extract/__MACOSX
+          find /tmp/extract -name .DS_Store -delete
+          mapfile -t entries < <(find /tmp/extract -mindepth 1 -maxdepth 1)
+          SRC=/tmp/extract
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then SRC="${entries[0]}"; fi
+          echo "Flattening from: $SRC"
+          find "$SRC" -type f | sort
+          cp -a "$SRC"/. ./
+          if [ ! -f icon-180-v2.png ]; then
+            FOUND=$(find /tmp/extract -name icon-180-v2.png -print -quit)
+            if [ -n "$FOUND" ]; then cp -a "$(dirname "$FOUND")"/. ./; fi
+          fi
+          rm -f "$ZIP"
+          rm -f .github/workflows/deploy-icon-zip.yml
+          rm -rf __MACOSX
+          find . -name .DS_Store -not -path './.git/*' -delete
+          ls -la
+      - name: Commit and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git commit -m "Deploy kronos icon preview v2 to gh-pages root (flattened)"
+          git push origin HEAD:gh-pages
