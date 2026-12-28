@@ -278,17 +278,27 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
   const [asOf, setAsOf] = useState<string | null>(null);
   const requestSeq = useRef(0);
 
-  const loadPage = async (offset: number, append: boolean) => {
+  // M15: page by cursor inside the first page's snapshot — new windows
+  // recorded while paging can never duplicate/skip rows (offset is gone).
+  const loadPage = async (append: boolean) => {
     const seq = ++requestSeq.current;
     if (append) setLoadingMore(true);
     else { setLoading(true); setRows([]); setMeta(null); }
     setError(null);
     try {
-      const res = await api.getHistory({ ...filters, limit: HISTORY_PAGE_SIZE, offset });
+      const res = await api.getHistory({
+        ...filters, limit: HISTORY_PAGE_SIZE, offset: 0,
+        cursor: append ? meta?.nextCursor ?? null : null,
+        snapshotMaxId: append ? meta?.snapshotMaxId ?? null : null,
+      });
       if (seq !== requestSeq.current) return;
       setMeta(historyMetaOf(res));
       setAsOf(new Date().toISOString());
-      setRows((prev) => (append ? [...prev, ...res.rows] : res.rows));
+      setRows((prev) => {
+        if (!append) return res.rows;
+        const seen = new Set(prev.map((r) => r.id));
+        return [...prev, ...res.rows.filter((r) => !seen.has(r.id))];
+      });
     } catch (e) {
       if (seq === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -299,14 +309,14 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
   useEffect(() => {
     setExpanded(null);
     setRenderCap(RENDER_CAP_STEP);
-    void loadPage(0, false);
+    void loadPage(false);
     // Filters are the request inputs; reload the first page when any changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filters.status, filters.result, filters.trade, filters.flag, filters.range, filters.search]);
 
   const loadMore = () => {
     if (loading || loadingMore) return;
-    void loadPage(rows.length, true);
+    void loadPage(true);
   };
 
   const loadAll = async () => {
@@ -336,7 +346,7 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
   /* H20: when the app poll sees a new/graded window, refresh the loaded
      rows in place (same count, filters and expansion preserved). */
   const rowsRef = useRef<Row[]>([]);
-  rowsRef.current = rows;
+  useEffect(() => { rowsRef.current = rows; }, [rows]);
   const firstSignal = useRef(true);
   useEffect(() => {
     if (firstSignal.current) { firstSignal.current = false; return; }
@@ -345,13 +355,23 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
     void (async () => {
       try {
         const collected: Row[] = [];
+        const seen = new Set<number>();
         let lastMeta: HistoryMeta | null = null;
+        let cursor: string | null = null;
+        let snapshotMaxId: number | null = null;
         while (collected.length < count) {
-          const res = await api.getHistory({ ...filters, limit: Math.min(100, count - collected.length), offset: collected.length });
+          const res = await api.getHistory({
+            ...filters, limit: Math.min(100, count - collected.length), offset: 0,
+            cursor, snapshotMaxId,
+          });
           if (seq !== requestSeq.current) return;
-          collected.push(...res.rows);
+          snapshotMaxId = res.snapshotMaxId;
+          for (const row of res.rows) {
+            if (!seen.has(row.id)) { seen.add(row.id); collected.push(row); }
+          }
           lastMeta = historyMetaOf(res);
-          if (!res.hasMore || res.rows.length === 0) break;
+          if (!res.hasMore || res.rows.length === 0 || !res.nextCursor) break;
+          cursor = res.nextCursor;
         }
         if (seq !== requestSeq.current) return;
         setRows(collected);
@@ -387,7 +407,8 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
   const t = meta?.timing ?? null;
   const f = meta?.filtered ?? null;
   const allMatch = a ? a.allMatch : true;
-  const hasMore = !loading && !!meta && rows.length < meta.filteredTotal;
+  // Server-reported hasMore inside the snapshot, not inferred from counts.
+  const hasMore = !loading && !!meta && meta.hasMore;
 
   return (
     <section id="kronos-audit" aria-label="Full history and audit" className="panel p-4 mt-3" style={{ scrollMarginTop: 16 }}>
@@ -397,7 +418,7 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
           <span className="text-xs text-[var(--dim)]">
             {meta ? `${meta.filteredTotal} of ${meta.total} windows${activeFilters ? " (filtered)" : ""}${asOf ? ` · as of ${etFull(asOf)} ET` : ""}` : error ? "History unavailable" : "Loading history…"}
           </span>
-          <button type="button" aria-label="Refresh history" onClick={() => void loadPage(0, false)}
+          <button type="button" aria-label="Refresh history" onClick={() => void loadPage(false)}
             disabled={loading || loadingMore}
             className="px-2 py-1 min-h-12 rounded border border-[var(--border)] text-xs font-semibold disabled:opacity-50">
             ⟳ Refresh
@@ -566,7 +587,7 @@ export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
         ) : error && rows.length === 0 ? (
           <p className="text-sm py-4" style={{ color: "var(--down)" }}>
             Could not load history: {error}{" "}
-            <button type="button" onClick={() => void loadPage(0, false)}
+            <button type="button" onClick={() => void loadPage(false)}
               className="px-3 py-2 min-h-12 rounded border border-[var(--border)] text-xs font-semibold">Retry</button>
           </p>
         ) : meta && meta.total === 0 ? (

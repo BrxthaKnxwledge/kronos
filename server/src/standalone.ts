@@ -26,6 +26,8 @@ import { migrate } from "drizzle-orm/libsql/migrator";
 import { Actions } from "./actions";
 import { backupDirFromEnv, createBackup, databaseFilePath, serverLockPath } from "./backups";
 import * as schema from "./schema";
+import { catchUpDue, nextBoundaryDelayMs, rateLimitClientKey } from "./robustness";
+export { catchUpDue, nextBoundaryDelayMs, rateLimitClientKey };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(HERE, "..", "..");
@@ -401,8 +403,11 @@ export type StandaloneConfig = {
   basePath?: string;
   auth?: BasicAuth;
   logger?: Logger;
-  // Trust X-Forwarded-For / X-Real-IP for the per-client rate limit when the
-  // server sits behind a reverse proxy that sets them. Default off.
+  // Trust forwarding headers for the per-client rate limit when the server
+  // sits behind ONE trusted appending reverse proxy: the last
+  // X-Forwarded-For entry (appended by that proxy) is the client; earlier
+  // client-spoofable entries are ignored. X-Real-IP is the fallback.
+  // Default off.
   trustProxy?: boolean;
 };
 
@@ -418,18 +423,8 @@ export function createApp(config: StandaloneConfig): AppHandler {
   // One fixed window per client address: 60 action requests per minute.
   const actionBuckets = new Map<string, { start: number; count: number }>();
   const authFailBuckets = new Map<string, { start: number; count: number }>();
-  const rateLimitClient = (req: Request, clientAddress?: string): string => {
-    const fallback = clientAddress || "local";
-    if (!config.trustProxy) return fallback;
-    const forwarded = req.headers.get("x-forwarded-for");
-    if (forwarded) {
-      const first = forwarded.split(",")[0]?.trim();
-      if (first && first.length <= 100) return `xff:${first}`;
-    }
-    const real = req.headers.get("x-real-ip")?.trim();
-    if (real && real.length <= 100) return `real:${real}`;
-    return fallback;
-  };
+  const rateLimitClient = (req: Request, clientAddress?: string): string =>
+    rateLimitClientKey(req.headers, clientAddress || "local", config.trustProxy === true);
 
   function unauthorized(): Response {
     return new Response("Authentication required.", {
@@ -604,6 +599,12 @@ export type AlertLoop = {
 // default 60s interval, ticks land at :05:00, :20:00, :35:00 and :50:00 UTC,
 // so the minute-5 lock does not wait for a browser request or drift with
 // process start time. Overlapping ticks run one at a time.
+// M13: the boundary timer is independent of tick duration — a long tick no
+// longer shifts/skips the schedule. A boundary that passes while a tick is
+// in flight is caught up immediately on completion when still inside the
+// grace window (min(interval, 90s), covering the 20s fetch grace + lock
+// window); older misses are skipped, never replayed stale, and the next
+// aligned boundary still runs.
 export function startSchedulerLoop(
   task: () => Promise<void>,
   intervalMs: number,
@@ -613,6 +614,8 @@ export function startSchedulerLoop(
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
+  let missedBoundaryMs: number | null = null;
+  const catchUpGraceMs = Math.min(intervalMs, 90_000);
 
   const runNow = (): Promise<void> => {
     if (stopped) return Promise.resolve();
@@ -621,6 +624,12 @@ export function startSchedulerLoop(
       log.error("[lock] tick failed", error);
     }).finally(() => {
       inFlight = null;
+      if (!stopped && catchUpDue(missedBoundaryMs, Date.now(), catchUpGraceMs)) {
+        missedBoundaryMs = null;
+        void runNow();
+      } else {
+        missedBoundaryMs = null;
+      }
     });
     inFlight = current;
     return current;
@@ -629,11 +638,17 @@ export function startSchedulerLoop(
   const scheduleNext = () => {
     if (stopped) return;
     const now = Date.now();
-    const next = Math.ceil((now + 1) / intervalMs) * intervalMs;
-    const delay = Math.max(1000, Math.min(intervalMs, next - now));
+    const delay = nextBoundaryDelayMs(now, intervalMs);
+    const boundaryMs = now + delay;
     timer = setTimeout(() => {
       if (stopped) return;
-      void runNow().finally(() => { if (!stopped) scheduleNext(); });
+      // Arm the following boundary first, so tick duration cannot shift it.
+      scheduleNext();
+      if (inFlight) {
+        if (missedBoundaryMs == null) missedBoundaryMs = boundaryMs;
+        return;
+      }
+      void runNow();
     }, delay);
   };
 
@@ -711,10 +726,27 @@ export async function sendUptimePing(url: string): Promise<boolean> {
       headers: { "user-agent": "Kronos-uptime/1.0" },
       signal: AbortSignal.timeout(5000),
     });
+    try { await res.body?.cancel(); } catch { /* already closed */ }
     return res.ok;
   } catch {
     return false;
   }
+}
+
+/**
+ * Wait until no HTTP requests are in flight, up to timeoutMs (M13 graceful
+ * shutdown drain). Returns true when drained, false on timeout — the
+ * caller then force-stops, having given in-flight inserts their chance.
+ */
+export async function waitForDrain(
+  inFlightCount: () => number, timeoutMs: number, pollMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (inFlightCount() > 0) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(1, deadline - Date.now()))));
+  }
+  return true;
 }
 
 async function main(): Promise<void> {
@@ -751,12 +783,20 @@ async function main(): Promise<void> {
     }
     await writeFile(lockPath, JSON.stringify({ pid: process.pid, host: osHostname(), startedAt: new Date().toISOString() }), { mode: 0o600 });
   }
+  let httpInFlight = 0;
   const server = Bun.serve({
     port: config.port,
     hostname: config.hostname,
     idleTimeout: 60,
     maxRequestBodySize: MAX_ACTION_BODY_BYTES,
-    fetch: (req, srv) => app(req, srv.requestIP(req)?.address ?? "local"),
+    fetch: async (req, srv) => {
+      httpInFlight++;
+      try {
+        return await app(req, srv.requestIP(req)?.address ?? "local");
+      } finally {
+        httpInFlight--;
+      }
+    },
   });
 
   console.log(`[server] Kronos standalone server on http://${config.hostname}:${server.port}${config.basePath}/`);
@@ -807,13 +847,22 @@ async function main(): Promise<void> {
 
   let closing = false;
   const shutdown = async (signal: string) => {
-    if (closing) return;
+    if (closing) {
+      // Second signal: operator wants out now.
+      console.log(`[server] ${signal} received again, forcing exit`);
+      process.exit(130);
+    }
     closing = true;
     console.log(`[server] ${signal} received, shutting down`);
     scheduler?.stop();
     backupLoop?.stop();
+    // M13: drain, don't cut — scheduler/backup ticks and in-flight HTTP
+    // requests (a minute-5 insert may be mid-flight) get up to 15s to
+    // finish before the server is force-stopped.
     try { await scheduler?.idle(); } catch { /* ignore */ }
     try { await backupLoop?.idle(); } catch { /* ignore */ }
+    const drained = await waitForDrain(() => httpInFlight, 15_000);
+    if (!drained) console.error(`[server] shutdown drain timed out with ${httpInFlight} request(s) in flight; force-stopping`);
     server.stop(true);
     try { client.close(); } catch { /* ignore */ }
     if (lockPath) await rm(lockPath, { force: true }).catch(() => undefined);

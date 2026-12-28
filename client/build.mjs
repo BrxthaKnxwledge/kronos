@@ -76,7 +76,6 @@ const icon180 = await emitHashed("icon-180.png", "apple-touch-icon");
 const icon192 = await emitHashed("icon-192.png", "icon-192");
 const icon512 = await emitHashed("icon-512.png", "icon-512");
 const iconMaskable = await emitHashed("icon-maskable-512.png", "icon-maskable-512");
-const swFile = await emitHashed("sw.js", "sw");
 
 // Manifest scope/start_url/id are injected here, not hand-kept in the source
 // manifest: the manifest is served from assets/pwa/, so "../../" resolves to
@@ -97,6 +96,37 @@ if (manifestText.includes("__")) throw new Error("manifest has unreplaced placeh
 const manifestBytes = Buffer.from(manifestText, "utf8");
 const manifestFile = `manifest.${shortHash(manifestBytes)}.json`;
 await writeFile(join(outDir, manifestFile), manifestBytes);
+
+// M19 manifest validation: scope/start_url/id pinned to the app root,
+// icons are exactly the emitted hashed files, standalone display.
+{
+  const emitted = new Set([icon192, icon512, iconMaskable]);
+  const icons = Array.isArray(manifestParsed.icons) ? manifestParsed.icons : [];
+  if (manifestParsed.id !== APP_ROOT_FROM_PWA || manifestParsed.display !== "standalone") {
+    throw new Error("manifest id/display validation failed");
+  }
+  if (icons.length !== 3 || icons.some((icon) => !emitted.has(icon.src))) {
+    throw new Error("manifest icons do not match emitted hashed icons");
+  }
+}
+
+// M19 offline shell: the service worker precaches the manifest + icons
+// (app document is added at install). The precache list and a cache
+// version derived from it are injected here; unreplaced placeholders or a
+// missing same-origin validation fail the build, not the phone.
+const precache = [manifestFile, icon180, icon192, icon512, iconMaskable]
+  .map((file) => `./${file}`);
+const cacheVersion = shortHash(Buffer.from(precache.join("|"), "utf8"));
+const swText = (await readFile(join(srcDir, "sw.js"), "utf8"))
+  .replace("/*__KRONOS_PRECACHE__*/[]", JSON.stringify(precache))
+  .replace('/*__KRONOS_CACHE_VERSION__*/"dev"', JSON.stringify(cacheVersion));
+if (swText.includes("__KRONOS_") || !swText.includes("sameOriginIconUrl")
+  || !swText.includes('addEventListener("fetch"')) {
+  throw new Error("service worker precache/validation injection failed");
+}
+const swBytes = Buffer.from(swText, "utf8");
+const swFile = `sw.${shortHash(swBytes)}.js`;
+await writeFile(join(outDir, swFile), swBytes);
 
 const html = await readFile(distIndex, "utf8");
 if (!html.includes(MARKER)) {

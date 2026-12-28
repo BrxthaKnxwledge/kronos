@@ -176,6 +176,8 @@ export async function sendWebPush(
       body: new Uint8Array(body),
       signal: AbortSignal.timeout(8000),
     });
+    // M14: push responses are never read — cancel instead of buffering.
+    try { await res.body?.cancel(); } catch { /* already closed */ }
     return { ok: res.ok, status: res.status, gone: res.status === 404 || res.status === 410 };
   } catch {
     return { ok: false, status: 0, gone: false };

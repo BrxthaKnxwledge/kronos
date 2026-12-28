@@ -43,7 +43,7 @@ kronos.example.com {
 
 Caddy gets and renews the certificate automatically. nginx or your host's HTTPS proxy works too. Forward all paths: `/`, `/actions`, `/assets`, and `/healthz`.
 
-Set `TRUST_PROXY=true` when a trusted reverse proxy sits in front of the container. The action rate limit (60 requests per minute) then uses the first `X-Forwarded-For` address, or `X-Real-IP` when that header is absent, so each real client gets its own limit. Leave `TRUST_PROXY=false` when clients connect directly: otherwise a client can spoof the header and get extra requests. Only enable it behind a proxy that sets these headers. Keep `AUTH_USER` and `AUTH_PASSWORD` set (or add auth in the proxy) before public use.
+Set `TRUST_PROXY=true` when a trusted reverse proxy sits in front of the container. The action rate limit (60 requests per minute) then uses the last `X-Forwarded-For` address — the one your single trusted proxy appended for the client it saw; earlier client-supplied entries are spoofable and ignored — or `X-Real-IP` when that header is absent, so each real client gets its own limit. This assumes exactly one appending proxy hop; with more hops the bucket is the nearest proxy (coarser, still not spoofable). Leave `TRUST_PROXY=false` when clients connect directly: otherwise a client can spoof the header and get extra requests. Only enable it behind a proxy that sets these headers. Keep `AUTH_USER` and `AUTH_PASSWORD` set (or add auth in the proxy) before public use.
 
 ## Deployment checklist
 

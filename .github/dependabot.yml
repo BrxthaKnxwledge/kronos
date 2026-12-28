@@ -1,0 +1,16 @@
+# M21: dependency hygiene — weekly update PRs for Bun packages and the
+# GitHub Actions used by CI. Exact pins + frozen lockfile stay; Dependabot
+# proposes, a human merges. (The @hatch/space-sdk git dependency is
+# SHA-pinned in package.json and is not covered by Dependabot.)
+version: 2
+updates:
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3

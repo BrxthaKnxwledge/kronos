@@ -548,10 +548,14 @@ function pushErrorText(e: unknown): string {
   return `Alerts could not be enabled: ${msg}`;
 }
 
-async function registerKronosWorker(cfg: PwaConfig): Promise<ServiceWorkerRegistration> {
+async function registerKronosWorker(
+  cfg: PwaConfig, isCancelled?: () => boolean,
+): Promise<ServiceWorkerRegistration> {
   const reg = await navigator.serviceWorker.register(cfg.swUrl, { scope: cfg.scope });
   const started = Date.now();
   while (!reg.active) {
+    // M20: unmount cancels the activation poll instead of spinning 12s.
+    if (isCancelled?.()) throw new Error("Service worker registration cancelled");
     if (Date.now() - started > 12_000) throw new Error("Service worker did not activate");
     await new Promise((resolve) => setTimeout(resolve, 120));
   }
@@ -602,8 +606,20 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
   const endpointRef = useRef<string | null>(null);
   const regRef = useRef<ServiceWorkerRegistration | null>(null);
   const keyRef = useRef<string | null>(null);
-  const cfgRef = useRef<PwaConfig | null | undefined>(undefined);
-  if (cfgRef.current === undefined) cfgRef.current = typeof window === "undefined" ? null : readPwaConfig();
+  // M20: config is read once in a state initializer, never by mutating a
+  // ref during render.
+  const [cfg] = useState<PwaConfig | null>(() =>
+    typeof window === "undefined" ? null : readPwaConfig());
+  // M20: synchronous busy guard — React state alone races rapid taps
+  // (toggle/snooze/mute checked `busy` but never set it). acquireBusy
+  // returns a release token; only the holder may release.
+  const busyRef = useRef(false);
+  const acquireBusy = (): (() => void) | null => {
+    if (busyRef.current) return null;
+    busyRef.current = true;
+    setBusy(true);
+    return () => { busyRef.current = false; setBusy(false); };
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -613,14 +629,14 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       setChecked(true);
     };
     if (env !== "ok") { setChecked(true); return; }
-    const cfg = cfgRef.current;
+
     if (!cfg) { setChecked(true); setError("Alert config missing — rebuild the client bundle."); return; }
     void (async () => {
       try {
         // Register and prefetch the VAPID key on mount so enable() can call
         // pushManager.subscribe() right after the permission gesture resolves.
         const [reg, keyRes] = await Promise.all([
-          registerKronosWorker(cfg),
+          registerKronosWorker(cfg, () => cancelled),
           api.getPushKey({}).catch(() => null),
         ]);
         regRef.current = reg;
@@ -654,7 +670,39 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       }
     })();
     return () => { cancelled = true; };
-  }, [env]);
+  }, [env, cfg]);
+
+  /* M20: OS permission can change while the page is open (system settings).
+     Re-read it on focus/visibility return, on the Permissions API change
+     event where available, and on each app-poll refresh signal. */
+  useEffect(() => {
+    const reread = () => {
+      if (typeof Notification !== "undefined") setPermission(Notification.permission);
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") reread(); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", reread);
+    let permStatus: PermissionStatus | null = null;
+    let cancelled = false;
+    try {
+      void navigator.permissions?.query({ name: "notifications" as PermissionName })
+        .then((status) => {
+          if (cancelled) return;
+          permStatus = status;
+          status.onchange = reread;
+        })
+        .catch(() => undefined);
+    } catch { /* Permissions API unavailable (iOS Safari) — focus re-read covers it */ }
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", reread);
+      if (permStatus) permStatus.onchange = null;
+    };
+  }, []);
+  useEffect(() => {
+    if (typeof Notification !== "undefined") setPermission(Notification.permission);
+  }, [refreshSignal]);
 
   /* H20: delivery status refreshes when the app poll sees a new window or
      grading (refreshSignal), not only on mount. */
@@ -662,7 +710,7 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
   useEffect(() => {
     if (firstSignal.current) { firstSignal.current = false; return; }
     const endpoint = endpointRef.current;
-    const cfg = cfgRef.current;
+
     if (!endpoint || !cfg || !active) return;
     let cancelled = false;
     void (async () => {
@@ -684,10 +732,10 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
   }, [refreshSignal]);
 
   const enable = async () => {
-    setError(null); setNote(null);
-    const cfg = cfgRef.current;
     if (env !== "ok" || !cfg) return;
-    setBusy(true);
+    const release = acquireBusy();
+    if (!release) return;
+    setError(null); setNote(null);
     try {
       // First call in the tap handler: iOS requires a user gesture for the prompt.
       const perm = await Notification.requestPermission();
@@ -733,15 +781,16 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
     } catch (e) {
       setError(pushErrorText(e));
     } finally {
-      setBusy(false);
+      release();
     }
   };
 
   const disable = async () => {
+    const release = acquireBusy();
+    if (!release) return;
     setError(null); setNote(null);
-    setBusy(true);
     try {
-      const cfg = cfgRef.current;
+
       const known = endpointRef.current;
       if (cfg) {
         const reg = regRef.current ?? await navigator.serviceWorker.getRegistration(cfg.scope);
@@ -760,18 +809,19 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
     } catch (e) {
       setError(pushErrorText(e));
     } finally {
-      setBusy(false);
+      release();
     }
   };
 
   const togglePref = async (key: keyof PushPrefs) => {
-    if (busy) return;
+    const release = acquireBusy();
+    if (!release) return;
     const prev = prefs;
     const next = { ...prefs, [key]: !prefs[key] };
     setPrefs(next);
     setError(null);
     const endpoint = endpointRef.current;
-    if (!endpoint) return;
+    if (!endpoint) { setPrefs(prev); release(); return; }
     try {
       const res = await api.updatePushPrefs({ endpoint, prefs: next, ownerToken: readPushOwnerToken() });
       if (!res.ok) {
@@ -782,14 +832,20 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       setPrefs(res.prefs);
       if (res.status) setDeliveryStatus(res.status);
     } catch (e) {
+      // Revert only this toggle's optimistic value; the busy guard means
+      // no later toggle can have overwritten prefs in the meantime.
       setPrefs(prev);
       setError(pushErrorText(e));
+    } finally {
+      release();
     }
   };
 
   const snooze = async (minutes: number) => {
     const endpoint = endpointRef.current;
-    if (!endpoint || busy) return;
+    if (!endpoint) return;
+    const release = acquireBusy();
+    if (!release) return;
     setError(null); setNote(null);
     try {
       const res = await api.snoozePush({ endpoint, minutes, ownerToken: readPushOwnerToken() });
@@ -801,12 +857,16 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       setNote(minutes > 0 ? `All alerts paused for ${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}.` : "Snooze cleared.");
     } catch (e) {
       setError(pushErrorText(e));
+    } finally {
+      release();
     }
   };
 
   const muteWindow = async () => {
     const endpoint = endpointRef.current;
-    if (!endpoint || !ticker || busy) return;
+    if (!endpoint || !ticker) return;
+    const release = acquireBusy();
+    if (!release) return;
     const mute = deliveryStatus?.mutedTicker !== ticker;
     setError(null); setNote(null);
     try {
@@ -819,17 +879,21 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       setNote(mute ? `Window alerts muted for ${ticker}.` : "Window mute cleared.");
     } catch (e) {
       setError(pushErrorText(e));
+    } finally {
+      release();
     }
   };
 
   const sendTest = async () => {
-    if (busy || testing) return;
-    setError(null); setNote(null);
+    if (testing) return;
     const endpoint = endpointRef.current;
     if (!endpoint) {
       setError("This device's subscription was not found. Turn alerts off, then on again.");
       return;
     }
+    const release = acquireBusy();
+    if (!release) return;
+    setError(null); setNote(null);
     setTesting(true);
     try {
       const res = await api.sendTestPush({ endpoint, ownerToken: readPushOwnerToken() });
@@ -839,6 +903,7 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       setError(pushErrorText(e));
     } finally {
       setTesting(false);
+      release();
     }
   };
 

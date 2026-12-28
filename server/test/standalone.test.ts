@@ -210,17 +210,19 @@ describe("standalone HTTP app", () => {
     expect(redactDatabaseUrl("file::memory:")).toBe("file:(memory)");
   });
 
-  test("uses the first X-Forwarded-For or X-Real-IP only when TRUST_PROXY is on", async () => {
+  test("uses the last X-Forwarded-For hop or X-Real-IP only when TRUST_PROXY is on", async () => {
     const app = createApp({ db: fakeDb, table, clientDist, logger: silentLogger, trustProxy: true });
-    const forwarded = (ip: string) => actionRequest({ action: "notes", args: {} }, {
-      "X-Forwarded-For": `${ip}, 10.0.0.1`,
+    // M13: the trusted proxy APPENDS the client it saw as the last entry;
+    // earlier entries are client-spoofable and must not mint fresh buckets.
+    const forwarded = (spoofed: string, appended: string) => actionRequest({ action: "notes", args: {} }, {
+      "X-Forwarded-For": `${spoofed}, ${appended}`,
     });
     for (let i = 0; i < 60; i++) {
-      expect((await app(forwarded("203.0.113.9"), "10.0.3.1")).status).toBe(200);
+      expect((await app(forwarded(`198.51.100.${i}`, "203.0.113.9"), "10.0.3.1")).status).toBe(200);
     }
-    expect((await app(forwarded("203.0.113.9"), "10.0.3.1")).status).toBe(429);
-    // A different forwarded client keeps its own bucket despite the same socket address.
-    expect((await app(forwarded("203.0.113.10"), "10.0.3.1")).status).toBe(200);
+    expect((await app(forwarded("198.51.100.250", "203.0.113.9"), "10.0.3.1")).status).toBe(429);
+    // A different appended client keeps its own bucket despite the same socket address.
+    expect((await app(forwarded("198.51.100.250", "203.0.113.10"), "10.0.3.1")).status).toBe(200);
     // X-Real-IP is the fallback when X-Forwarded-For is absent.
     const realIp = (ip: string) => actionRequest({ action: "notes", args: {} }, { "X-Real-IP": ip });
     for (let i = 0; i < 60; i++) expect((await app(realIp("198.51.100.7"), "10.0.3.2")).status).toBe(200);
