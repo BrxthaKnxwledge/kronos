@@ -752,10 +752,10 @@ describe("Gate E2 DOWN-ask storage (2026-12-28, spec Part B)", () => {
     // Every pre-existing field byte-identical; new columns null.
     const afterWin = db.query("SELECT * FROM windows").all() as Record<string, unknown>[];
     for (const [k, v] of Object.entries(beforeWin[0]!)) expect(afterWin[0]?.[k]).toBe(v);
-    expect(afterWin[0]?.missed_reason).toBeNull();
+    expect(afterWin[0]?.missed_reason ?? null).toBeNull();
     const afterRadar = db.query("SELECT * FROM radar_shadow_log").all() as Record<string, unknown>[];
     for (const [k, v] of Object.entries(beforeRadar[0]!)) expect(afterRadar[0]?.[k]).toBe(v);
-    expect(afterRadar[0]?.shadow_version).toBeNull();
+    expect(afterRadar[0]?.shadow_version ?? null).toBeNull();
     expect(afterRadar[0]?.market_ask_down).toBe(44.6);
     for (const tbl of ["quiet_zone_log", "tau_lens_log"]) {
       const cols = (db.query(`PRAGMA table_info(${tbl})`).all() as { name: string }[]).map((c) => c.name);

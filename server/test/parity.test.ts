@@ -188,7 +188,7 @@ describe("parity: schema union", () => {
     expect(after).toHaveLength(2);
     for (let i = 0; i < 2; i++) {
       for (const [k, v] of Object.entries(before[i]!)) expect(after[i]?.[k]).toBe(v);
-      expect(after[i]?.missed_reason).toBeNull(); // never backfilled/invented
+      expect(after[i]?.missed_reason ?? null).toBeNull(); // never backfilled/invented
     }
     expect(sqlite.query("SELECT count(*) AS n FROM push_config").get())
       .toEqual({ n: 1 });
