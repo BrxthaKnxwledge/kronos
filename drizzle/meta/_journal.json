@@ -148,6 +148,13 @@
       "when": 1798481000000,
       "tag": "0021_gate_e2_shadow_ask_storage",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1798482000000,
+      "tag": "0022_space_parity_shadow_logs_quiet_counters",
+      "breakpoints": true
     }
   ]
 }

@@ -8,6 +8,8 @@
 // leader = brain direction), logged at minute 5, and Brier-graded against
 // official settlement. Unavailable inputs are labeled unavailable, never
 // invented. Radar never moves the call, $5 book, or graded record.
+// clamp(NaN) stays NaN (K-BUG-01): computeRadar validates inputs finite
+// up front and add() treats a non-finite score as unavailable.
 const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x));
 const r1 = (x: number) => Math.round(x * 10) / 10;
 const mean = (a: number[]) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
@@ -20,6 +22,23 @@ function phi(x: number): number {
 const logit = (p: number) => Math.log(clamp(p, 0.005, 0.995) / (1 - clamp(p, 0.005, 0.995)));
 const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
 const feeC = (priceC: number) => 0.07 * (priceC / 100) * (1 - priceC / 100) * 100;
+// Shadow definition version (2026-12-27, safe fixes 7+9): weather bias
+// cohort, final-minute variance, flip renormalization/definition,
+// implicit max-pay, fee-inclusive scalp stake, stable RNG seed,
+// Shadow12 neutral counts. New radar log rows carry this tag; v1 rows
+// stay null and are never rewritten. Weight 0 throughout.
+// Methodology A era (2026-12-28): live comparator era changed
+// (M8/L1/L2), so new radar rows carry v3 and aggregates never pool
+// pre-era rows. Scalp plan contracts are integer with fees rounded
+// up (L2); radar remains shadow/display weight 0.
+export const RADAR_SHADOW_VERSION = "radar-shadow-v3";
+// Max-pay solves p = prob - feeC(p) - 5 implicitly (K-BUG-31): the fee
+// belongs at the max-pay price, not at the current ask.
+const maxPayFor = (probPct: number) => {
+  let p = probPct - 5;
+  for (let i = 0; i < 6; i++) p = probPct - feeC(clamp(p, 0.5, 99.5)) - 5;
+  return r1(p);
+};
 const fmt$ = (x: number) => "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const signed$ = (x: number) => (x >= 0 ? "+" : "−") + fmt$(Math.abs(x));
 
@@ -48,7 +67,7 @@ export type RadarInput = {
   spots: { name: string; price: number }[];
   yesAsk: number | null; yesBid: number | null; noAsk: number | null; noBid: number | null;
   kalshiNear: KalshiNear;
-  graded: { direction: string | null; probDir: number | null; result: string | null; brainVersion: string | null }[];
+  graded: { direction: string | null; probDir: number | null; result: string | null }[];
 };
 
 export type SettlementLens = {
@@ -102,9 +121,9 @@ export type ScalpRadar = {
 };
 export type Shadow12 = {
   rows: { name: string; source: string; score: number | null; status: string; agrees: boolean | null }[];
-  available: number; agreeing: number; disagreeing: number; verdict: string;
+  available: number; agreeing: number; disagreeing: number; neutral: number; verdict: string;
 };
-export type Radar = { flip: FlipRadar; lens: SettlementLens; weather: Weather; scalp: ScalpRadar; shadow12: Shadow12 };
+export type Radar = { flip: FlipRadar; lens: SettlementLens; weather: Weather; scalp: ScalpRadar; shadow12: Shadow12; shadowVersion: string };
 
 function hashSeed(s: string) {
   let h = 2166136261;
@@ -122,17 +141,25 @@ function mulberry32(seed: number) {
 }
 
 export function computeRadar(inp: RadarInput): Radar | null {
-  const { spot, target, minsLeft, closes, sigma1m } = inp;
-  if (!spot || !target || minsLeft == null) return null;
+  // Finite-input gate (K-BUG-01): malformed values yield no radar read
+  // (labeled unavailable in UI), never NaN probabilities in state/logs.
+  const closes = inp.closes.filter((c) => isFinite(c) && c > 0);
+  const spots = inp.spots.filter((x) => isFinite(x.price) && x.price > 0);
+  const { spot, target, minsLeft, sigma1m } = inp;
+  if (!isFinite(spot) || spot <= 0 || !isFinite(target) || target <= 0
+    || !isFinite(minsLeft) || minsLeft < 0 || !isFinite(sigma1m) || sigma1m <= 0
+    || !isFinite(inp.uncappedProbUp) || !isFinite(inp.uncappedProbDir)) return null;
+  inp = {
+    ...inp, closes, spots,
+    buyersPct: inp.buyersPct != null && isFinite(inp.buyersPct) ? inp.buyersPct : null,
+    chopPct: inp.chopPct != null && isFinite(inp.chopPct) ? inp.chopPct : null,
+    factors: inp.factors.map((f) => ({ ...f, score: f.score != null && isFinite(f.score) ? f.score : null })),
+    graded: inp.graded.filter((g) => g.probDir == null || isFinite(g.probDir)),
+  };
   const factor = (rank: number) => inp.factors.find((f) => f.rank === rank);
   const ret = (mins: number) => {
-    // Coinbase closes end with the in-progress 1m candle. Use the last
-    // completed close as the endpoint so m-minute returns span exactly m
-    // closed 1m bars instead of m-1 bars plus a partial minute.
-    const end = closes.length - 2;
-    const start = end - mins;
-    const c0 = closes[start], c1 = closes[end];
-    return c0 && c1 ? Math.log(c1 / c0) : null;
+    const c = closes[closes.length - 1 - mins];
+    return c ? Math.log(spot / c) : null;
   };
   const vel1 = ret(1), vel3 = ret(3), vel5 = ret(5);
   const velPerMin = vel3 != null ? vel3 / 3 : vel1 ?? 0;
@@ -146,10 +173,7 @@ export function computeRadar(inp: RadarInput): Radar | null {
     ? Math.max(...inp.spots.map((s) => s.price)) - Math.min(...inp.spots.map((s) => s.price)) : null;
   const drift = clamp(velPerMin, -sigma1m * 1.5, sigma1m * 1.5);
   const forecastAvg = spot * Math.exp(drift * Math.max(minsLeft - 0.5, 0));
-  // Variance-time factor (minutes) of the final-60s average: T - 2/3 for
-  // T >= 1, h^3/3 inside the final minute (continuous at T = 1). With locked
-  // prints, final-minute uncertainty shrinks toward zero as h -> 0.
-  const avgVarMins = Math.max(minsLeft >= 1 ? minsLeft - 2 / 3 : (Math.max(minsLeft, 0) ** 3) / 3, 1e-9);
+  const avgVarMins = Math.max(minsLeft - 1, 0) + 1 / 3;
   const sigmaAvg = Math.max(sigma1m * Math.sqrt(avgVarMins), 1e-6);
   const secsLeft = Math.max(0, Math.round(minsLeft * 60));
   let lensUp = r1(clamp(phi(Math.log(forecastAvg / target) / sigmaAvg) * 100, 0.5, 99.5));
@@ -174,7 +198,7 @@ export function computeRadar(inp: RadarInput): Radar | null {
       requiredRemainingAvg, requiredMoveUsd: requiredRemainingAvg - approx,
       flipPct: r1((leaderSide === "UP" ? 1 - pUp : pUp) * 100),
       flipSide: leaderSide === "UP" ? "DOWN" : "UP", leaderSide,
-      note: `~${printsLockedEst} prints locked (locked-print estimate from current constituent median — proxy estimate, not official BRTI; observed 1s prints unavailable server-side, never presented as observed). Grading uses official Kalshi settlement only. Remaining ${printsRemaining} must average ${signed$(requiredRemainingAvg - target)} vs target to flip — price can cross the target and still lose the average.`,
+      note: `~${printsLockedEst} prints locked (estimated from current constituent median — observed 1s prints unavailable server-side, never presented as observed). Remaining ${printsRemaining} must average ${signed$(requiredRemainingAvg - target)} vs target to flip — price can cross the target and still lose the average.`,
     };
   }
   // Tau_eff lens (shadow, weight 0; 2026-12-26): exact Brownian variance
@@ -213,7 +237,7 @@ export function computeRadar(inp: RadarInput): Radar | null {
     lockedPrintsEst: finalMinute?.printsLockedEst ?? null,
     lockedWeightPct: finalMinute ? Math.round((finalMinute.printsLockedEst / 60) * 100) : null,
     divergencePts: r1(tauUp - lensUp),
-    note: "Tau_eff shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it (v = sigma1m^2/60 per sec). Locked average is a locked-print estimate (proxy) — not official BRTI; observed 1s prints unavailable. Grading uses official Kalshi settlement only. Paired Brier vs live lens / brain / market on identical windows by stratum; 29-factor call unchanged.",
+    note: "Tau_eff shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it (v = sigma1m^2/60 per sec). Locked average is the labeled estimate — observed 1s prints unavailable. Paired Brier vs live lens / brain / market on identical windows by stratum; 29-factor call unchanged.",
   };
   const lens: SettlementLens = {
     approx,
@@ -246,7 +270,10 @@ export function computeRadar(inp: RadarInput): Radar | null {
   ];
   const wSum = scenDef.reduce((s, x) => s + x.w, 0);
   const TOTAL = 10000;
-  const rng = mulberry32(hashSeed(`${inp.seed}|${Math.floor(inp.elapsedMin)}`));
+  // Stable window seed (K-BUG-45): common random numbers across polls, so
+  // the ensemble probability cannot jump at a minute boundary from
+  // resampling alone. Monte Carlo error at 10,000 paths is ~±0.5pt max.
+  const rng = mulberry32(hashSeed(`${inp.seed}|radar-shadow-v3`));
   const gauss = () => {
     let u = 0, v = 0;
     while (!u) u = rng();
@@ -255,19 +282,22 @@ export function computeRadar(inp: RadarInput): Radar | null {
   };
   const allAvgs: number[] = [];
   let allocated = 0;
-  // Exact expected drift of the final-60s average (T - 1/2 pre-final,
-  // h^2/2 with locked prints inside the final minute) and jump scaling so
-  // the ensemble converges as remaining time goes to zero.
-  const driftSpan = minsLeft >= 1 ? minsLeft - 0.5 : (Math.max(minsLeft, 0) ** 2) / 2;
-  const jumpScale = clamp(minsLeft, 0, 1);
   const scenarios = scenDef.map((sc, i) => {
     const n = i === scenDef.length - 1 ? TOTAL - allocated : Math.round((sc.w / wSum) * TOTAL);
     allocated += n;
     const avgs: number[] = [];
-    const sd = sigma1m * sc.volMult * Math.sqrt(avgVarMins);
+    // Final-minute variance collapses tau-effectively (K-BUG-27): inside
+    // the settlement minute Var = v*h^3/(3*60^2), and paths center on the
+    // lens forecast average (locked prints = labeled estimate) instead
+    // of spot, so the ensemble converges to the locked average like the
+    // Lens/Tau shadows. Pre-final behavior is unchanged.
+    const weatherVarMins = secsLeft <= 60 ? tauEffSec / 60 : avgVarMins;
+    const sd = sigma1m * sc.volMult * Math.sqrt(weatherVarMins);
+    const center = secsLeft <= 60 ? lensForecastAvg : spot;
+    const muScale = secsLeft <= 60 ? Math.max(secsLeft, 0) / 60 : 1;
     for (let k = 0; k < n; k++) {
-      let logAvg = Math.log(spot) + sc.mu * driftSpan * (1 - sc.mrK * 0.5) + sd * gauss();
-      if (sc.jump && rng() < 0.08 * jumpScale) logAvg += sc.jump * sigma1m * 10 * Math.sqrt(jumpScale) * Math.abs(gauss());
+      let logAvg = Math.log(center) + sc.mu * Math.max(minsLeft - 0.5, 0) * (1 - sc.mrK * 0.5) * muScale + sd * gauss();
+      if (sc.jump && rng() < 0.08) logAvg += sc.jump * sigma1m * 10 * Math.abs(gauss());
       const avg = Math.exp(logAvg);
       avgs.push(avg); allAvgs.push(avg);
     }
@@ -298,13 +328,9 @@ export function computeRadar(inp: RadarInput): Radar | null {
     }
     if (analogN >= 8) analogUp = r1((ups / analogN) * 100);
   }
-  // Bias correction from the 29-factor graded record, shrunk n/(n+25), ±6 cap.
-  // Only rows whose recorded probability came from the 29-factor read count
-  // (v1 rows with no tag, or rows explicitly tagged kronos29). Extreme-era rows
-  // recorded a different probability source and are excluded — never rewritten.
+  // Bias correction from Kronos's own graded record, shrunk n/(n+25), ±6 cap.
   const bucketLo = Math.floor(inp.uncappedProbDir / 10) * 10;
   const bucketRows = inp.graded.filter((g) => g.probDir != null && g.result && g.direction
-    && (g.brainVersion == null || g.brainVersion === "kronos29")
     && Math.floor((g.probDir ?? 0) / 10) * 10 === bucketLo);
   const bucketWin = bucketRows.length
     ? bucketRows.filter((g) => g.direction === g.result).length / bucketRows.length * 100 : null;
@@ -351,26 +377,26 @@ export function computeRadar(inp: RadarInput): Radar | null {
     analog: {
       upPct: analogUp, n: analogN,
       note: analogUp != null
-        ? `${analogN} similar 5m-trend candle stretches: ${(analogUp).toFixed(1)}% resolved higher over the next ~${clamp(Math.round(minsLeft), 3, 15)}m.`
-        : `Analog unavailable — only ${analogN} similar candle stretches (needs 8+), never invented.`,
+        ? `Endpoint analog (not settlement-average): ${analogN} overlapping similar 5m-trend candle stretches (effective n smaller), ${(analogUp).toFixed(1)}% ended higher ~${clamp(Math.round(minsLeft), 3, 15)}m later; exact ties count as not-up.`
+        : `Endpoint analog unavailable — only ${analogN} similar candle stretches (needs 8+), never invented.`,
     },
     bias: {
       bucket: `${bucketLo}–${bucketLo + 10}%`, n: bucketRows.length,
       appliedBiasPts: Math.round(appliedBias * 10) / 10, correctedUpPct: correctedUp,
       note: bucketRows.length
-        ? `29-factor graded record in the ${bucketLo}–${bucketLo + 10}% bucket: n=${bucketRows.length}, shrunk bias ${appliedBias >= 0 ? "+" : ""}${appliedBias.toFixed(1)}pts (cap ±6). Extreme-era rows excluded.`
-        : "Bias correction unavailable — no graded 29-factor calls in this confidence bucket yet. Applied 0, never invented.",
+        ? `Kronos29 minute-5 uncapped graded record in the ${bucketLo}–${bucketLo + 10}% bucket: n=${bucketRows.length}, shrunk bias ${appliedBias >= 0 ? "+" : ""}${appliedBias.toFixed(1)}pts (cap ±6; corrected confidence floored at 50.5, so a negative bias cannot cross 50). Late, capped-only, and other-epoch rows are excluded.`
+        : "Bias correction unavailable — no Kronos29 minute-5 uncapped graded calls in this confidence bucket yet. Applied 0, never invented.",
     },
     regime: { label: regimeLabel, drivers },
     warning: { level: "Watch", flipPct: 0, note: "" }, // filled after Flip Radar
     value: {
       askC: wAskC,
-      maxPayC: r1(wConf - (wAskC != null ? feeC(wAskC) : 0) - 5),
+      maxPayC: maxPayFor(wConf),
       evC: wAskC != null ? r1((wConf / 100) * (100 - wAskC) - (1 - wConf / 100) * wAskC - feeC(wAskC)) : null,
       note: wAskC == null ? "No usable ask on the ensemble side."
-        : wAskC <= wConf - feeC(wAskC) - 5
-          ? `Ensemble side ask ${wAskC.toFixed(1)}¢ inside max ${(wConf - feeC(wAskC) - 5).toFixed(1)}¢ — ensemble value window.`
-          : `Ensemble side ask ${wAskC.toFixed(1)}¢ above max ${(wConf - feeC(wAskC) - 5).toFixed(1)}¢ — no ensemble value.`,
+        : wAskC <= maxPayFor(wConf)
+          ? `Ensemble side ask ${wAskC.toFixed(1)}¢ inside max ${maxPayFor(wConf).toFixed(1)}¢ (fee solved at max-pay price) — ensemble value window.`
+          : `Ensemble side ask ${wAskC.toFixed(1)}¢ above max ${maxPayFor(wConf).toFixed(1)}¢ (fee solved at max-pay price) — no ensemble value.`,
     },
   };
 
@@ -380,12 +406,10 @@ export function computeRadar(inp: RadarInput): Radar | null {
   const flipSign = leaderSide === "UP" ? -1 : 1;
   const toFlip = (upScore: number) => (leaderSide === "UP" ? -upScore : upScore);
   const factors: RadarFactor[] = [];
-  // L5: weights live only in the add() calls below; coverage sums this list
-  // instead of a second hand-copied weight array that could drift.
-  const flipWeights: number[] = [];
   const add = (name: string, available: boolean, detail: string, score: number, weight: number) => {
-    const s = available ? clamp(score, -1, 1) : 0;
-    flipWeights.push(weight);
+    const ok = available && isFinite(score);
+    const s = ok ? clamp(score, -1, 1) : 0;
+    available = ok;
     factors.push({ name, available, detail, score: Math.round(s * 100) / 100, contribution: Math.round(s * weight * 1000) / 1000 });
   };
   const distMult = Math.abs(Math.log(spot / target)) / Math.max(sigma1m * Math.sqrt(Math.max(minsLeft, 0.25)), 1e-9);
@@ -401,13 +425,14 @@ export function computeRadar(inp: RadarInput): Radar | null {
     const zAcc = (flipSign * accel) / Math.max(sigma1m, 1e-9);
     add("Acceleration (1m vs prior)", true, `${(accel * 100).toFixed(3)}%/min change (${zAcc >= 0 ? "speeding toward" : "slowing / away from"} flip)`, Math.tanh(zAcc * 0.55), 0.14);
   } else add("Acceleration (1m vs prior)", false, "unavailable — candle history too short", 0, 0.14);
-  const f13 = factor(13);
+  const f13 = factor(13), f17 = factor(17);
   if (inp.buyersPct != null || f13?.score != null) {
     const flowUp = clamp(((inp.buyersPct ?? 50) - 50) / 50 + (f13?.score ?? 0) * 0.5, -1, 1);
     add("Buyers/sellers + CVD proxy", true,
-      `buyers ${inp.buyersPct?.toFixed(1) ?? "—"}% / sellers ${inp.buyersPct != null ? (100 - inp.buyersPct).toFixed(1) : "—"}% · CVD factor ${f13?.score != null ? f13.score.toFixed(2) : "unavailable"} (read of factor 13 input)`,
+      `buyers ${inp.buyersPct?.toFixed(1) ?? "—"}% / sellers ${inp.buyersPct != null ? (100 - inp.buyersPct).toFixed(1) : "—"}% · CVD factor ${f13?.score != null ? f13.score.toFixed(2) : "unavailable"} (read of factor 13/17 inputs)`,
       toFlip(flowUp), 0.24);
   } else add("Buyers/sellers + CVD proxy", false, "unavailable — taker tape missing", 0, 0.24);
+  void f17;
   if (inp.kalshiNear && inp.kalshiNear.imbalance != null) {
     const k = inp.kalshiNear;
     const nearImb = k.yesNear + k.noNear > 0 ? (k.yesNear - k.noNear) / (k.yesNear + k.noNear) : k.imbalance ?? 0;
@@ -425,9 +450,7 @@ export function computeRadar(inp: RadarInput): Radar | null {
       const d = (closes[i] ?? 0) - (closes[i - 1] ?? 0);
       if (d > 0) gains += d; else losses -= d;
     }
-    const rsi = gains === 0 && losses === 0 ? 50
-      : losses === 0 ? 100
-      : 100 - 100 / (1 + gains / losses);
+    const rsi = losses === 0 ? 100 : 100 - 100 / (1 + gains / Math.max(losses, 1e-9));
     const ema = (n: number, end: number) => {
       let e = closes[end - n] ?? spot; const k = 2 / (n + 1);
       for (let i = end - n + 1; i <= end; i++) e = (closes[i] ?? e) * k + e * (1 - k);
@@ -463,9 +486,14 @@ export function computeRadar(inp: RadarInput): Radar | null {
   else add("Liquidations (OKX)", false, "unavailable — factor 11 unavailable this refresh", 0, 0.08);
   add("Cross-exchange price-lead timing", false, "unavailable — no synchronized venue price-lead clock, never invented", 0, 0.06);
 
-  const totalW = flipWeights.reduce((s, w) => s + w, 0);
-  const availW = factors.reduce((s, f, i) => s + (f.available ? flipWeights[i] ?? 0 : 0), 0);
-  const adj = clamp(factors.reduce((s, f) => s + f.contribution, 0) * 0.62, -0.9, 0.95);
+  const totalW = 0.34 + 0.22 + 0.14 + 0.24 + 0.18 + 0.18 + 0.12 + 0.12 + 0.16 + 0.08 + 0.16 + 0.08 + 0.08 + 0.06;
+  const availW = factors.reduce((s, f, i) => s + (f.available ? [0.34, 0.22, 0.14, 0.24, 0.18, 0.18, 0.12, 0.12, 0.16, 0.08, 0.16, 0.08, 0.08, 0.06][i] ?? 0 : 0), 0);
+  // Renormalize over available weight (K-BUG-28): missing inputs no
+  // longer shrink the adjustment toward the base rate unlabeled.
+  // Coverage % is displayed beside the read.
+  const adj = clamp(
+    factors.reduce((s, f) => s + f.contribution, 0) * 0.62 * (availW > 0 ? totalW / availW : 1),
+    -0.9, 0.95);
   const baseFlip = clamp((100 - inp.uncappedProbDir) / 100, 0.01, 0.99);
   const flipSettle = clamp(sigmoid(logit(baseFlip) + adj), 0.005, 0.96);
   const horizon = minsLeft - 4;
@@ -475,14 +503,21 @@ export function computeRadar(inp: RadarInput): Radar | null {
     const driftToward = clamp(adj, -0.6, 0.9) * sigma1m * 0.55 * horizon;
     const zEff = Math.max((Math.abs(Math.log(spot / target)) - driftToward) / Math.max(sigmaH, 1e-9), 0);
     const pCross = clamp(2 * (1 - phi(zEff)), 0.005, 0.985);
-    flipBy11Pct = r1(clamp(pCross * 0.72 + flipSettle * 0.28, 0.005, 0.985) * 100);
+    // Leader-side reversal by minute 11 (K-BUG-28): a target touch is
+    // only a reversal estimate while spot is still on the leader side.
+    // If spot is already opposite the leader, the reversal has happened
+    // at spot level and the by-11 read is the settlement-flip estimate.
+    const spotOnLeaderSide = leaderSide === "UP" ? dist >= 0 : dist < 0;
+    flipBy11Pct = spotOnLeaderSide
+      ? r1(clamp(pCross * 0.72 + flipSettle * 0.28, 0.005, 0.985) * 100)
+      : r1(flipSettle * 100);
   }
   const flipSettlePct = r1(flipSettle * 100);
   const heat = Math.max(flipSettlePct, (flipBy11Pct ?? 0) * 0.85);
   const level: FlipRadar["level"] = heat >= 55 ? "Severe" : heat >= 35 ? "High" : "Watch";
   const oppAskRaw = flipSide === "UP" ? inp.yesAsk : inp.noAsk;
   const oppositeAskC = oppAskRaw != null && oppAskRaw > 0.001 && oppAskRaw < 0.9995 ? r1(oppAskRaw * 100) : null;
-  const maxPayC = r1(flipSettlePct - (oppositeAskC != null ? feeC(oppositeAskC) : 0) - 5);
+  const maxPayC = maxPayFor(flipSettlePct);
   const evC = oppositeAskC != null
     ? r1((flipSettlePct / 100) * (100 - oppositeAskC) - (1 - flipSettlePct / 100) * oppositeAskC - feeC(oppositeAskC)) : null;
   const valueWindow = oppositeAskC == null ? "no-ask" : oppositeAskC <= maxPayC ? "open" : oppositeAskC <= 30 ? "cheap-not-enough" : "too-rich";
@@ -560,15 +595,20 @@ export function computeRadar(inp: RadarInput): Radar | null {
   const watch = !!pick && !open && pick.score >= 38 && minsLeft >= 4;
   const scalpState: ScalpRadar["state"] = open ? "OPEN" : watch ? "WATCH" : "NO SCALP";
   let plan: ScalpRadar["plan"] = null;
-  if (pick && pick.askC != null && pick.targetC != null && pick.stopC != null) {
-    // $5 total entry budget including fee (same convention as the main book).
-    const contracts = 500 / (pick.askC + feeC(pick.askC));
-    const entryCost = contracts * (pick.askC + feeC(pick.askC)) / 100; // = $5
-    const atTarget = contracts * (pick.targetC - feeC(pick.targetC)) / 100 - entryCost;
-    const atStop = contracts * (pick.stopC - feeC(pick.stopC)) / 100 - entryCost;
+  // Plan only when OPEN (K-BUG-31): a WATCH/NO SCALP hypothetical plan
+  // read as actionable. Stake is fee-inclusive: $5 total spend.
+  if (scalpState === "OPEN" && pick && pick.askC != null && pick.targetC != null && pick.stopC != null) {
+    // L2 integer contracts, entry/exit fees rounded UP to the cent.
+    const feeUp = (c: number, priceC: number) =>
+      Math.ceil(0.07 * c * (priceC / 100) * (1 - priceC / 100) * 100) / 100;
+    let contracts = Math.floor(5 / (pick.askC / 100));
+    while (contracts > 0 && contracts * (pick.askC / 100) + feeUp(contracts, pick.askC) > 5) contracts--;
+    const entryCost = contracts * (pick.askC / 100) + feeUp(contracts, pick.askC);
+    const atTarget = contracts * (pick.targetC / 100) - feeUp(contracts, pick.targetC) - entryCost;
+    const atStop = contracts * (pick.stopC / 100) - feeUp(contracts, pick.stopC) - entryCost;
     plan = {
       side: pick.side, entryAskC: pick.askC, targetC: pick.targetC, stopC: pick.stopC,
-      stakeUsd: 5, contracts: Math.round(contracts * 10) / 10,
+      stakeUsd: Math.round(entryCost * 100) / 100, contracts,
       profitAtTargetUsd: Math.round(atTarget * 100) / 100,
       lossAtStopUsd: Math.round(atStop * 100) / 100,
       rewardRisk: atStop < 0 ? Math.round((atTarget / Math.abs(atStop)) * 100) / 100 : null,
@@ -580,7 +620,7 @@ export function computeRadar(inp: RadarInput): Radar | null {
       ? `Time stop at minute 11 (${(minsLeft - 4).toFixed(1)}m from now) — a scalp exits before settlement, win or lose.`
       : "Past minute 11 — time stop passed; any paper scalp should already be out.",
     note: scalpState === "OPEN" && pick && plan
-      ? `Paper scalp OPEN on ${pick.side}: buy ${plan.entryAskC.toFixed(1)}¢, target ${plan.targetC.toFixed(1)}¢, stop ${plan.stopC.toFixed(1)}¢, out by minute 11. $5 paper ${plan.profitAtTargetUsd >= 0 ? "+" : "−"}$${Math.abs(plan.profitAtTargetUsd).toFixed(2)} at target vs −$${Math.abs(plan.lossAtStopUsd).toFixed(2)} at stop, fees in. Paper only — no order placed, $5 book untouched.`
+      ? `Paper scalp OPEN on ${pick.side}: buy ${plan.entryAskC.toFixed(1)}¢, target ${plan.targetC.toFixed(1)}¢, stop ${plan.stopC.toFixed(1)}¢, out by minute 11. $5 total paper spend incl. entry fee ${plan.profitAtTargetUsd >= 0 ? "+" : "−"}$${Math.abs(plan.profitAtTargetUsd).toFixed(2)} at target vs −$${Math.abs(plan.lossAtStopUsd).toFixed(2)} at stop, fees in. Paper only — no order placed, $5 book untouched.`
       : scalpState === "WATCH" && pick
         ? `Watching ${pick.side} (score ${pick.score}/100): ${pick.reasons[0] ?? "setup forming"}${pick.blockers[0] ? ` — held back: ${pick.blockers[0]}` : windowBlockers[0] ? ` — held back: ${windowBlockers[0]}` : ""}.`
         : `No scalp: ${windowBlockers[0] ?? pick?.blockers[0] ?? "no side cheap enough with confirmation"}. Waiting is a position.`,
@@ -606,14 +646,17 @@ export function computeRadar(inp: RadarInput): Radar | null {
   });
   const agreeing = rows.filter((r) => r.agrees === true).length;
   const disagreeing = rows.filter((r) => r.agrees === false).length;
+  const neutral = rows.filter((r) => r.score != null && r.agrees == null).length;
   const available = rows.filter((r) => r.score != null).length;
+  const directional = agreeing + disagreeing;
   const shadow12: Shadow12 = {
-    rows, available, agreeing, disagreeing,
+    rows, available, agreeing, disagreeing, neutral,
     verdict: available === 0 ? "Shadow12 unavailable — no shadow reads live."
-      : agreeing >= disagreeing + 4 ? `Shadow12 strongly agrees with ${leaderSide} (${agreeing}/${available} reads) — weight 0.`
-      : disagreeing >= agreeing + 2 ? `Shadow12 pushes against ${leaderSide} (${disagreeing}/${available} reads disagree) — fragile call, weight 0.`
-      : `Shadow12 split on ${leaderSide} (${agreeing} agree / ${disagreeing} disagree of ${available}) — weight 0.`,
+      : directional === 0 ? `Shadow12 neutral on ${leaderSide} (${neutral} neutral reads, none directional) — weight 0.`
+      : agreeing >= disagreeing + 4 ? `Shadow12 strongly agrees with ${leaderSide} (${agreeing}/${directional} directional reads, ${neutral} neutral) — weight 0.`
+      : disagreeing >= agreeing + 2 ? `Shadow12 pushes against ${leaderSide} (${disagreeing}/${directional} directional reads disagree, ${neutral} neutral) — fragile call, weight 0.`
+      : `Shadow12 split on ${leaderSide} (${agreeing} agree / ${disagreeing} disagree of ${directional} directional, ${neutral} neutral) — weight 0.`,
   };
 
-  return { flip, lens, weather, scalp, shadow12 };
+  return { flip, lens, weather, scalp, shadow12, shadowVersion: RADAR_SHADOW_VERSION };
 }

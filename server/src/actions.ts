@@ -4,18 +4,117 @@
 // invented, renormalized transparently. The 29-factor probability IS the
 // call everywhere (cockpit, flip risk, edge/NO TRADE gates, minute-5
 // recording/grading); the Quiet Zone cap (58.0 + NO TRADE) applies on top.
-// Methodology A era (2026-12-28): M8 HMM-underflow = null chop + Quiet
-// fail-closed WAIT, L1 exact-compare direction / half-up display, L2
-// integer contracts + per-level fees (paper.ts). M9/M10 are weight-0
-// shadows; M5 lifetime aggregates; M18 server Quiet counters. Brain
-// changes in this batch are ONLY M8 + L1 (+ L2 paper sizing).
 // Extreme Equation v2 was REMOVED completely on 2026-12-26 at the owner's
 // direction — no blend, no chart/ensemble/settlement/flip components in
 // the call. Windows recorded under it keep brain_version='extreme-v2'
 // plus their stored component breakdown, preserved and separately tagged,
 // never rewritten or regraded; new rows carry brain_version='kronos29'.
+//
+// Data-integrity batch K-BUG-01..04 (owner-approved 2026-12-27, prospective
+// only; brain equation/weights/coefficients/Quiet cap/factor definitions
+// unchanged, identical clean inputs -> identical probabilities):
+// 01 non-finite external values are rejected at ingestion and a non-finite
+//    factor score becomes UNAVAILABLE weight 0, never available/invented.
+// 02 current market must satisfy open_time <= now < close_time with finite
+//    floor_strike > 0 in the KXBTC15M series; no expired/future substitute.
+// 03 recording floor: >=2 fresh constituents, >=60 candles with last candle
+//    <=360s old and >=30 returns in the last 60, available base weight >=75
+//    of 110.5. Below floor: display labeled degraded, nothing recorded
+//    (missed row + reason only once eligibility has ended).
+// 04 spot median includes only constituents with known age <=30s; stale or
+//    unknown-age constituents are excluded and labeled, never silently fresh.
 // Radar suite (Flip/Lens/Weather/Scalp/Shadow12/Tau_eff) is shadow/display
 // weight 0 only — it never moves the call, $5 book, or graded record.
+// K-BUG-05 coverage-scaled adjScore shadow (owner-approved 2026-12-27,
+// recommendation A): adjScore scaled by available non-factor-1 base
+// weight fraction, otherwise identical equation/inputs, logged per
+// recorded window (coverage_shadow_log) and paired-Brier-graded vs the
+// live kronos29 primary cohort + market. Weight 0 — never changes the
+// live probability, call, Quiet, trade, record, grading, or headline.
+// Promotion needs evidence + separate owner approval + a new brain
+// version; pre-registration in DATA-PLAN.md.
+// Batch 4 shadows (owner-authorized 2026-12-27, spec section 3, Space
+// only, paper only, weight 0): TWO separable shadows, each with its
+// own identity/version, storage, aggregates, and display, recorded
+// prospectively in the same pass/instant as the recorded window,
+// immutable, graded on official settlement only, paired Brier vs
+// live brain + market on identical windows, promotion never
+// automatic (3a: 200 paired; 3b: 100 interim / 200 promotion, each
+// beating brain + market after fees + owner approval + new era).
+//  3a factor16 market-free (factor16-shadow-v1): same 29 legs,
+//     equation, and inputs; factor 16 removed (unavailable, weight
+//     0, adjustment renormalizes over remaining available weight —
+//     the live coverage semantics, nothing beyond it); coverage
+//     reported identical to live; live Quiet state/cap 58 identical.
+//     Difference from live attributes to factor 16 alone.
+//  3b factor4/coverage (factor4-coverage-shadow-v1): factor-4 decay
+//     only vs a genuinely-prior stored snapshot (distinct identity,
+//     age 45-300s at brain as-of; self-comparison impossible), else
+//     shadow factor 4 unavailable weight 0; adjScore divides by
+//     total non-factor-1 weight 96.5 (NO coverage renormalization),
+//     coverage reported, floor = shadow available base weight >= 75
+//     (below: shadow unavailable, recorded as such, never invented);
+//     factor 16 + Quiet identical to live. Reconciled with K-BUG-05:
+//     no-renorm adjScore equals adjScore x coverage given identical
+//     scores, so 3b differs from that shadow only via genuine-prior
+//     factor 4 — separate logs/aggregates, never pooled/double-
+//     counted. Neither shadow moves the live kronos29 probability,
+//     call, Quiet, $5 book, record, cohort, or headline.
+// Batch 1 record integrity (owner-approved 2026-12-27, NEW-02 +
+// K-BUG-03 denominator): quiet/radar/coverage shadow aggregates count
+// ONLY the current shadow-definition version (older/null-version rows
+// are counted separately as excluded, never pooled); missed windows
+// are reconciled from actually-observed Kalshi markets (current window
+// at eligibility end, plus the settled-market list after close) so the
+// denominator is complete without inventing windows or reasons; every
+// grade update is result-IS-NULL guarded and verifies the returned
+// ticker matches before counting. Brain/Quiet cap/history unchanged.
+// Batch 2 freshness fail-closed (owner-approved 2026-12-27 16:23 EST):
+// a verdict-only freshness gate forces STALE — WAIT / NO TRADE when
+// the snapshot is >45s old at verdict/receipt, the Coinbase book or
+// Kalshi quote is crossed, the Coinbase tape's newest print is >120s
+// old, candle recency breaches the 360s floor (incl. Kraken/ETH legs
+// still scoring), a present slow leg (liquidations/stablecoin/whale/
+// RSS/GDELT) is older than its validity bound at use time, or the
+// data-quality floor fails. DISCLOSED LIMIT: making crossed/stale
+// inputs factor-UNAVAILABLE would move live probabilities, so factor
+// scores/weights, the 29-factor equation, direction, Quiet cap 58.0,
+// shadow definitions, and history are ALL unchanged — only the paper
+// verdict (display + recorded trade/stake) is gated. A gated window
+// still records its direction/probability above the quality floor
+// with trade=0; NO TRADE never means no call.
+// Batch 3 performance (owner-approved 2026-12-27 16:44 EST): performance
+// only — single-flight/coalescing (state builds, identical upstream
+// fetches, per-ticker grade fetches), completion-stamped cache TTLs with
+// true data as-of preserved (snapshot cache stamped at completion, age
+// still measured from snap.at so the Batch 2 freshness gate fires
+// identically), SQL-aggregate fingerprint cache for the record/shadow
+// aggregate sections (recomputed verbatim whenever any app write —
+// insert or grade — changes the fingerprint), narrow column selects,
+// parallel independent reads, compute-once radar/Weather per exact
+// input set, additive indexes (drizzle/0013), and client memo/clock
+// isolation. Same inputs -> identical probabilities (capped/uncapped),
+// verdicts, aggregates, and history; brain/Quiet cap/gates untouched.
+// Methodology A batch (owner-approved 2026-12-28, decisions file
+// kronos-methodology-decisions-2026-12-28.txt; Space canonical only,
+// GitHub separate): M5 lifetime aggregates (no 2,000/4,000 roll-off;
+// one labeled Brier definition, 4dp, identical windows for paired
+// series); M8 HMM likelihood underflow -> factor 10 UNAVAILABLE
+// weight 0, chop null, Quiet fail-closed WAIT (cap 58 unchanged);
+// M9 settlement-shaped shadow weight 0 (separate log/aggregate/
+// display); M10 verified Coinbase trade side is MAKER side (live
+// factors 5/13/15/17 + buyers% inverted — live brain unchanged by
+// M10, corrections in signcheck shadow weight 0 only, incl.
+// word-boundary RSS tone; factor-16 double-count stays 3a); M18
+// canonical server-side Quiet counters (validated, replace device-
+// observed); L1 exact-compare direction (49.96% = DOWN 50.0 display
+// half-up); L2 integer contracts with fees rounded up per walked
+// Kalshi book level. Prospective new era brain_version
+// 'kronos29-methA' from the first window recorded after deploy;
+// prior cohorts (original/extreme-v2/kronos29) preserved separate,
+// never pooled, history never rewritten. Shadow definition versions
+// bumped where the live comparator changed so evidence never pools
+// across the era boundary. Paper only.
 // Live public feeds only, no keys, no orders. Exact Kalshi floor_strike;
 // settlement = final-60s BRTI average, tie (>= strike) resolves UP.
 //
@@ -34,48 +133,10 @@
 // flows have no keyless source and are never included). Any proxy fetch
 // failure → that factor is UNAVAILABLE at weight 0, never invented.
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, isNull, lt, max, sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { computeRadar, RADAR_SHADOW_VERSION, type KalshiNear, type Radar } from "./radar";
 import { exportReadOnly } from "./exportReadOnly";
-import { computeRadar, type KalshiNear, type Radar } from "./radar";
-import {
-  generateOwnerToken, generateVapidKeys, hashOwnerToken, mapWithConcurrency,
-  ownerTokenMatches, sendWebPush, validPushEndpoint,
-  type PushPayload, type VapidKeys,
-} from "./push";
-import { evaluatePaperGate, GATE_VERSION, netEdge as paperNetEdge, paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
-export { GATE_VERSION };
-import {
-  MINUTE_5_FETCH_GRACE_MS, MINUTE_5_LOCK_OFFSET_MS, isOverGrace, minute5InputCutoffMs,
-  summarizeAudit, summarizeTiming,
-} from "./audit";
-import { buildEvidence } from "./evidence";
-import {
-  buildFactorInputReceipt, factorInputsOf, isMalformedPointInTimeReceipt, pointInTimeSummaryOf,
-  type FactorInputProbe,
-} from "./point-in-time";
-import { parseSettlement } from "./settlement";
-import { bookRecord, eraRecord, headlineRecord, isOnTimeCall } from "./record";
-import { mapPool, singleFlight } from "./concurrency";
-import {
-  decisionAsk, finiteNumber, kalshiQuotesOf, marketWindowOf, newsFactorAvailable,
-  pageHistoryRows, parseGdeltDate, positiveFinite, pruneWhaleTxs,
-  readResponseTextCapped, selectCurrentMarket, whaleFactorAvailable,
-} from "./robustness";
-import {
-  BRAIN_ERA, BRAIN_ERA_LABEL, HEADLINE_BRIER_LABEL, LIFETIME_SCOPE_LABEL,
-  LOCKED_PRINT_PROXY_LABEL, METHODOLOGY_A_BOUNDARY_ISO, PAIRED_BRIER_LABEL,
-  QUIET_COUNTER_MISSED_FLIP_LABEL, QUIET_COUNTER_VERSION,
-  SETTLEMENT_SHADOW_VERSION, SIGN_SHADOW_VERSION,
-  brierOf, buildM10ReviewPacket, coinbaseTakerSide, directionFromExact,
-  hmmPosterior, lockedAvgFromPrints, nextQuietCounter, plainWaitReason,
-  roundHalfUp1, rssToneCorrected, settlementShadowProb, shadowWouldCall,
-  signedFlowImbalance, validateQuietCounterState, type ShadowWouldCall,
-} from "./methodology-a";
-export {
-  BRAIN_ERA, METHODOLOGY_A_BOUNDARY_ISO, SETTLEMENT_SHADOW_VERSION,
-  SIGN_SHADOW_VERSION, QUIET_COUNTER_VERSION,
-};
 
 // ---------- factor registry (rank, tier, base weight) ----------
 const FACTORS = [
@@ -116,7 +177,22 @@ type FactorOut = {
 };
 
 // ---------- helpers ----------
+// clamp(NaN) stays NaN by design (K-BUG-01): callers that accept a score
+// must finite-check it (factor set() converts non-finite to UNAVAILABLE);
+// clamp never silently invents a bound value for malformed input.
 const clamp = (x: number, lo = -1, hi = 1) => Math.max(lo, Math.min(hi, x));
+// Finite-number ingestion guard (K-BUG-01): only real numbers / numeric
+// strings count; null/boolean/array/object/NaN/Infinity become null.
+function numOrNull(v: unknown): number | null {
+  if (typeof v !== "number" && typeof v !== "string") return null;
+  if (typeof v === "string" && v.trim() === "") return null;
+  const n = Number(v);
+  return isFinite(n) ? n : null;
+}
+const posOrNull = (v: unknown): number | null => {
+  const n = numOrNull(v);
+  return n != null && n > 0 ? n : null;
+};
 const tanh = (x: number) => Math.tanh(x);
 const mean = (a: number[]) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
 const stdev = (a: number[]) => {
@@ -136,263 +212,349 @@ function phi(x: number): number {
   const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
   return x >= 0 ? 1 - p : p;
 }
-// L1: display rounding is half-up everywhere a probability is shown.
-const r1 = roundHalfUp1;
+const r1 = (x: number) => Math.round(x * 10) / 10;
+// L1 (Methodology A): display rounding is half-up to one decimal;
+// direction is decided on the EXACT unrounded probability, never on
+// the rounded display value (raw 49.96% is DOWN, displayed 50.0).
+const displayHalfUp1 = (x: number) => Math.floor(x * 10 + 0.5) / 10;
+const exactDirection = (probUpExact: number): "UP" | "DOWN" =>
+  probUpExact >= 50 ? "UP" : "DOWN";
+// M5 one Brier definition: mean((pUP/100 - outcome)^2), outcome
+// UP=1 / DOWN=0, on the stated probability series; paired series
+// use identical graded windows. Reported to 4 decimals everywhere.
+const BRIER_DEFINITION =
+  "Brier = mean((pUP/100 - outcome)^2), outcome UP=1/DOWN=0, on the stated series; paired series on identical graded windows (4dp)";
+function brierMean<T extends { result: string | null }>(
+  rowsIn: T[], pick: (r: T) => number | null,
+): number | null {
+  const usable = rowsIn.filter((r) => r.result && pick(r) != null && isFinite(pick(r) ?? NaN));
+  return usable.length
+    ? Math.round((usable.reduce((a, r) => a + ((pick(r) ?? 50) / 100 - (r.result === "UP" ? 1 : 0)) ** 2, 0) / usable.length) * 10000) / 10000
+    : null;
+}
 const fmt$ = (x: number) => "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-// Timed fetch legs (audit C1/H13): every leg records when it STARTED and
-// when it COMPLETED, plus the HTTP status / error on failure. Input
-// receipts stamp completion (receivedAt) and source time — never the
-// fetch start, which would let data landing after the lock look on-time.
-// Failures are logged with host+path+status (query stripped), throttled
-// per host/status so a down feed cannot flood the log.
-export type TimedFetch<T> = {
-  data: T | null;
-  startedAt: number;
-  completedAt: number;
-  status: number | null;
-  error: string | null;
-};
-const fetchLogThrottle = new Map<string, number>();
-function logFetchFailure(url: string, status: number | null, error: string | null): void {
-  let where = url;
-  try { const u = new URL(url); where = `${u.host}${u.pathname}`; } catch { /* keep raw */ }
-  const key = `${where}|${status ?? error ?? "?"}`;
-  const now = Date.now();
-  if (now - (fetchLogThrottle.get(key) ?? 0) < 60_000) return;
-  fetchLogThrottle.set(key, now);
-  console.error(`[kronos] fetch failed ${where} status=${status ?? "none"} error=${error ?? "none"}`);
+// Server logging (K-BUG-16): scope + error message only — never payloads,
+// keys, or secrets (there are none; all feeds are keyless public).
+function logErr(scope: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[kronos] ${scope} failed: ${msg.slice(0, 300)}`);
 }
-// M14: upstream bodies are read streaming with a hard byte cap (default
-// 8 MiB — the Coinbase level-2 book and Deribit option summary are the
-// largest legitimate payloads; RSS text defaults to 2 MiB). Oversized
-// bodies are cancelled mid-stream and the leg fails labeled, never buffered.
-const MAX_UPSTREAM_JSON_BYTES = 8 * 1024 * 1024;
-const MAX_UPSTREAM_TEXT_BYTES = 2 * 1024 * 1024;
-async function getJsonTimed(
-  url: string, timeoutMs = 7000, capBytes = MAX_UPSTREAM_JSON_BYTES,
-): Promise<TimedFetch<any>> {
-  const startedAt = Date.now();
+
+// Response-size caps (K-BUG-17) sized well above legitimate payloads
+// (Deribit all-options / DeFiLlama stablecoins are the largest JSON legs).
+const MAX_JSON_BYTES = 8_000_000;
+const MAX_TEXT_BYTES = 2_000_000;
+// Per-host 429 backoff (K-BUG-14): honor Retry-After (capped), else 30s.
+const hostBackoffUntil = new Map<string, number>();
+function hostOf(url: string): string {
+  try { return new URL(url).host; } catch { return url; }
+}
+function noteRateLimit(url: string, res: Response): void {
+  if (res.status !== 429) return;
+  const ra = Number(res.headers.get("retry-after"));
+  const waitMs = isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 120_000) : 30_000;
+  hostBackoffUntil.set(hostOf(url), Date.now() + waitMs);
+  console.error(`[kronos] ${hostOf(url)} rate-limited (429); backing off ${Math.round(waitMs / 1000)}s`);
+}
+function inBackoff(url: string): boolean {
+  const until = hostBackoffUntil.get(hostOf(url)) ?? 0;
+  if (until <= Date.now()) {
+    // Retention (Batch 3): expired backoff entries are pruned on read
+    // so the map holds only currently-backed-off hosts.
+    if (until) hostBackoffUntil.delete(hostOf(url));
+    return false;
+  }
+  return true;
+}
+
+// Single-flight coalescing (Batch 3): concurrent callers with the same
+// key share one in-flight promise instead of duplicating the work
+// (upstream fetch, state build, grade fetch). The entry is removed on
+// settle — this is never a TTL cache, so no caller can receive a
+// result older than the build/fetch it joined, and freshness ages
+// (measured from the data's own as-of) are unchanged.
+function coalesce<K, V>(inFlight: Map<K, Promise<V>>, key: K, fn: () => Promise<V>): Promise<V> {
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const p = fn().finally(() => {
+    if (inFlight.get(key) === p) inFlight.delete(key);
+  });
+  inFlight.set(key, p);
+  return p;
+}
+
+const jsonInFlight = new Map<string, Promise<any | null>>();
+const textInFlight = new Map<string, Promise<string | null>>();
+// Identical URL+timeout fetches coalesce (Batch 3): concurrent polls,
+// the minute-5 cron, and the five graders share one upstream request
+// per URL instead of stampeding providers into 429s. Sequential
+// callers still fetch fresh — no response is cached here.
+async function getJson(url: string, timeoutMs = 7000): Promise<any | null> {
+  return coalesce(jsonInFlight, `${timeoutMs}|${url}`, () => getJsonInner(url, timeoutMs));
+}
+// Streaming size cap (Batch 3): read the body in chunks and abort as
+// soon as the decoded length passes the cap, instead of downloading
+// the whole oversized payload first. Accept/reject is identical to
+// the previous post-download length check (same cap, same null);
+// only the wasted download/memory is gone.
+async function readCappedText(res: Response, maxLen: number): Promise<string | null> {
+  if (!res.body) {
+    const text = await res.text();
+    return text.length > maxLen ? null : text;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+    if (text.length > maxLen) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  text += decoder.decode();
+  return text.length > maxLen ? null : text;
+}
+
+async function getJsonInner(url: string, timeoutMs: number): Promise<any | null> {
+  if (inBackoff(url)) return null;
   try {
     const res = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
       headers: { "user-agent": "Kronos-paper-analyzer/1.0", accept: "application/json" },
     });
-    if (!res.ok) {
-      try { await res.body?.cancel(); } catch { /* already closed */ }
-      logFetchFailure(url, res.status, null);
-      return { data: null, startedAt, completedAt: Date.now(), status: res.status, error: `HTTP ${res.status}` };
+    if (!res.ok) { noteRateLimit(url, res); return null; }
+    const text = await readCappedText(res, MAX_JSON_BYTES);
+    if (text == null) {
+      console.error(`[kronos] oversized JSON from ${hostOf(url)} (>${MAX_JSON_BYTES} chars, aborted early) — treated unavailable`);
+      return null;
     }
-    const data = JSON.parse(await readResponseTextCapped(res, capBytes));
-    return { data, startedAt, completedAt: Date.now(), status: res.status, error: null };
-  } catch (e) {
-    const error = e instanceof Error ? `${e.name}: ${e.message}`.slice(0, 160) : String(e).slice(0, 160);
-    logFetchFailure(url, null, error);
-    return { data: null, startedAt, completedAt: Date.now(), status: null, error };
+    try { return JSON.parse(text); } catch { return null; }
+  } catch {
+    return null;
   }
 }
-async function getJson(url: string, timeoutMs = 7000, capBytes?: number): Promise<any | null> {
-  return (await getJsonTimed(url, timeoutMs, capBytes)).data;
+
+async function getText(url: string, timeoutMs = 9000): Promise<string | null> {
+  return coalesce(textInFlight, `${timeoutMs}|${url}`, () => getTextInner(url, timeoutMs));
 }
-async function getTextTimed(
-  url: string, timeoutMs = 9000, capBytes = MAX_UPSTREAM_TEXT_BYTES,
-): Promise<TimedFetch<string>> {
-  const startedAt = Date.now();
+async function getTextInner(url: string, timeoutMs: number): Promise<string | null> {
+  if (inBackoff(url)) return null;
   try {
     const res = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
       headers: { "user-agent": "Kronos-paper-analyzer/1.0", accept: "application/rss+xml, application/xml, text/xml" },
     });
-    if (!res.ok) {
-      try { await res.body?.cancel(); } catch { /* already closed */ }
-      logFetchFailure(url, res.status, null);
-      return { data: null, startedAt, completedAt: Date.now(), status: res.status, error: `HTTP ${res.status}` };
+    if (!res.ok) { noteRateLimit(url, res); return null; }
+    const text = await readCappedText(res, MAX_TEXT_BYTES);
+    if (text == null) {
+      console.error(`[kronos] oversized text from ${hostOf(url)} (>${MAX_TEXT_BYTES} chars, aborted early) — treated unavailable`);
+      return null;
     }
-    const data = await readResponseTextCapped(res, capBytes);
-    return { data, startedAt, completedAt: Date.now(), status: res.status, error: null };
-  } catch (e) {
-    const error = e instanceof Error ? `${e.name}: ${e.message}`.slice(0, 160) : String(e).slice(0, 160);
-    logFetchFailure(url, null, error);
-    return { data: null, startedAt, completedAt: Date.now(), status: null, error };
+    return text;
+  } catch {
+    return null;
   }
-}
-async function getText(url: string, timeoutMs = 9000): Promise<string | null> {
-  return (await getTextTimed(url, timeoutMs)).data;
 }
 
 type Candle = { t: number; low: number; high: number; open: number; close: number; vol: number };
+// Every candle field finite-checked (K-BUG-01): a malformed time/OHLC/vol
+// drops the candle instead of poisoning returns, sigma, or toISOString.
 function validCandle(c: Candle): boolean {
-  return Number.isFinite(c.t) && c.t > 0
-    && [c.low, c.high, c.open, c.close].every((v) => Number.isFinite(v) && v > 0)
-    && Number.isFinite(c.vol) && c.vol >= 0 && c.high >= c.low;
+  return isFinite(c.t) && c.t > 0
+    && [c.low, c.high, c.open, c.close].every((v) => isFinite(v) && v > 0)
+    && isFinite(c.vol) && c.vol >= 0 && c.high >= c.low;
 }
 function cbCandles(raw: any): Candle[] {
   if (!Array.isArray(raw)) return [];
   return raw
-    .map((c: any[]) => ({ t: Number(c?.[0]) * 1000, low: Number(c?.[1]), high: Number(c?.[2]), open: Number(c?.[3]), close: Number(c?.[4]), vol: Number(c?.[5]) }))
+    .filter((c: any) => Array.isArray(c))
+    .slice(-1000)
+    .map((c: any[]) => ({ t: Number(c[0]) * 1000, low: Number(c[1]), high: Number(c[2]), open: Number(c[3]), close: Number(c[4]), vol: Number(c[5]) }))
     .filter(validCandle)
     .sort((a, b) => a.t - b.t);
 }
-function returns(c: Candle[]): number[] {
+// Candle-return validation (K-BUG-19, owner-approved Batch A
+// 2026-12-27): a return counts only between two complete, exactly
+// 60s-spaced candles. Gaps (dt > 60s), duplicates/out-of-order
+// (dt <= 0), and the still-forming partial last candle
+// (t + 60s > asOf) are excluded — never scaled, interpolated, or
+// treated as a full minute. For a clean, complete, evenly spaced
+// series the output is identical to the pre-fix returns().
+function returns(c: Candle[], asOfMs: number): number[] {
   const out: number[] = [];
   for (let i = 1; i < c.length; i++) {
-    const a = c[i - 1]?.close ?? 0, b = c[i]?.close ?? 0;
-    if (a > 0 && b > 0) out.push(Math.log(b / a));
+    const prev = c[i - 1], cur = c[i];
+    if (!prev || !cur) continue;
+    if (cur.t - prev.t !== 60_000) continue;
+    if (cur.t + 60_000 > asOfMs) continue; // partial candle, not a full minute
+    if (prev.close > 0 && cur.close > 0) out.push(Math.log(cur.close / prev.close));
   }
   return out;
 }
+// Sigma sanity bound (K-BUG-19): sigma1m above 2%/min sustained over
+// the last 60 returns is not a plausible BTC minute-vol regime — it
+// means a bad print or corrupt candle series. Sigma is marked
+// degraded via the recording floor (quality reason), never clamped
+// to an invented value; display continues labeled degraded.
+const SIGMA1M_MAX = 0.02;
 
 // ---------- live snapshot ----------
-type FeedProbe = { key: string; name: string; critical: boolean; ok: boolean; zeroReason: string; error?: string | null; ageSec?: number | null };
-type LegTime = { startedAt: number; completedAt: number; status: number | null; error: string | null };
 type Snapshot = {
-  /** Snapshot completion time (assembly), never fetch start. */
+  // Brain as-of (K-BUG-18): when the feed fetch began. Every brain
+  // input was requested at this instant; recording/stratum
+  // boundaries are evaluated against `at`, never against a later
+  // wall-clock write time, so a pre-minute-5 brain can never be
+  // recorded as a minute-5 call. `completedAt` is when the last
+  // feed (incl. the sequential orderbook) landed.
   at: number;
-  fetchStartedAt: number;
   completedAt: number;
-  /** Per-leg fetch completion times for point-in-time receipts (C1). */
-  legs: Record<string, LegTime>;
   market: any | null;
   settled: any[];
-  spots: { name: string; price: number; ageSec: number | null; at: number; sourceAt: number | null; receivedAt: number }[];
+  // included = in the spot median (known age <=30s, K-BUG-04); excluded
+  // constituents stay listed with their reason, never silently fresh.
+  spots: { name: string; price: number; ageSec: number | null; included: boolean; excludeReason: string | null }[];
   spot: number;
   candles: Candle[];
   ethCandles: Candle[];
   krakenCandles: Candle[];
   book: { bids: [number, number][]; asks: [number, number][] } | null;
   trades: { side: string; size: number; price: number; time: number }[];
-  krakenTrades: { side: string; size: number; time: number | null }[];
-  okxTrades: { side: string; size: number; time: number | null }[];
+  krakenTrades: { side: string; size: number }[];
+  okxTrades: { side: string; size: number }[];
   perp: number | null;
-  perpSourceAt: number | null;
-  fundingSourceAt: number | null;
-  oiSourceAt: number | null;
-  longShortSourceAt: number | null;
-  dvolSourceAt: number | null;
   funding: number | null;
   oiUsd: number | null;
   longShort: number | null;
   dvol: number | null;
   options: { strike: number; oi: number; iv: number }[];
   kalshiNear: KalshiNear;
-  // Ask ladder for a $5 market buy (UP=YES offers = no-bid ladder flipped;
-  // DOWN=NO offers = yes-bid ladder flipped). Null when the book is missing.
-  askLevels: { UP: AskLevel[]; DOWN: AskLevel[] } | null;
-  feeds: FeedProbe[];
-  feedsRecorded?: boolean;
+  // L2 walked-book levels (Methodology A): executable ask levels per
+  // side derived from the Kalshi orderbook bids (buy YES walks NO
+  // bids at 1-price; buy NO walks YES bids at 1-price), cheapest
+  // first, integer contract sizes. Null when the book is unavailable
+  // — the paper book then falls back to the single best ask level,
+  // labeled in the decision reason, never invented depth.
+  kalshiAskLevels: { yes: { price: number; size: number }[]; no: { price: number; size: number }[] } | null;
   errors: string[];
 };
 
 let cache: { at: number; snap: Snapshot } | null = null;
+let snapInFlight: Promise<Snapshot> | null = null;
 
-// H2: a snapshot whose fetch started before the current window's minute-5
-// point can never become the minute-5 lock. If the minute-5 point has
-// passed since the cached fetch started, the cache is bypassed and a fresh
-// snapshot is fetched for the lock, however young the cache is.
-export function cacheCrossedMinute5(
-  fetchStartedAt: number, marketOpenMs: number | null, nowMs: number,
-): boolean {
-  if (marketOpenMs == null || !Number.isFinite(marketOpenMs)) return false;
-  const lockPoint = marketOpenMs + 5 * 60_000;
-  return fetchStartedAt < lockPoint && nowMs >= lockPoint;
+// Single-flight (K-BUG-14): concurrent polls + the 1-minute cron share one
+// 19-feed fetch instead of stampeding providers into 429s. A forced caller
+// joining an in-flight fetch gets a snapshot started moments ago.
+// Current-market test (K-BUG-02): the exact BTC 15m series, finite
+// floor_strike > 0, valid open < close, and open <= now < close. An
+// expired or future market is never substituted for the current window.
+function isCurrentMarket(m: any, now: number): boolean {
+  if (!m || typeof m !== "object") return false;
+  if (typeof m.ticker !== "string" || !m.ticker.startsWith("KXBTC15M-")) return false;
+  if (m.event_ticker != null && !(typeof m.event_ticker === "string" && m.event_ticker.startsWith("KXBTC15M-"))) return false;
+  if (m.series_ticker != null && m.series_ticker !== "KXBTC15M") return false;
+  const floor = posOrNull(m.floor_strike);
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  return floor != null && isFinite(openMs) && isFinite(closeMs)
+    && openMs < closeMs && openMs <= now && now < closeMs;
+}
+
+async function fetchSnapshot(force = false): Promise<Snapshot> {
+  // A cached snapshot whose window has closed is never served as current
+  // (K-BUG-02): refetch so the next window (or an honest gap) shows.
+  if (!force && cache && Date.now() - cache.at < 8000
+    && (!cache.snap.market || isCurrentMarket(cache.snap.market, Date.now()))) return cache.snap;
+  if (!snapInFlight) {
+    snapInFlight = fetchSnapshotInner().finally(() => { snapInFlight = null; });
+  }
+  return snapInFlight;
 }
 
 async function fetchSnapshotInner(): Promise<Snapshot> {
-  const fetchStartedAt = Date.now();
-  const now = fetchStartedAt;
+  const now = Date.now();
   const dvolStart = now - 26 * 3600_000;
-  const legDefs: Array<[string, string]> = [
-    ["kalshiOpen", "https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=open&limit=5"],
-    // H7: settled lookback widened from 6 to a full page; markMissedWindows
-    // paginates further when downtime exceeds this page.
-    ["kalshiSettled", "https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=100"],
-    ["cbTick", "https://api.exchange.coinbase.com/products/BTC-USD/ticker"],
-    ["krTick", "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"],
-    ["bsTick", "https://www.bitstamp.net/api/v2/ticker/btcusd/"],
-    ["gmTick", "https://api.gemini.com/v1/pubticker/btcusd"],
-    ["cbCand", "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60"],
-    ["ethCand", "https://api.exchange.coinbase.com/products/ETH-USD/candles?granularity=60"],
-    ["krCand", `https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1&since=${Math.floor((now - 4 * 3600_000) / 1000)}`],
-    ["cbBook", "https://api.exchange.coinbase.com/products/BTC-USD/book?level=2"],
-    ["cbTrades", "https://api.exchange.coinbase.com/products/BTC-USD/trades?limit=300"],
-    ["krTrades", "https://api.kraken.com/0/public/Trades?pair=XBTUSD"],
-    ["okxTick", "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP"],
-    ["okxFund", "https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP"],
-    ["okxOi", "https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP"],
-    ["okxLs", "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy=BTC&period=5m"],
-    ["okxTrades", "https://www.okx.com/api/v5/market/trades?instId=BTC-USDT-SWAP&limit=100"],
-    ["deribitOpts", "https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=option"],
-    ["deribitDvol", `https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${dvolStart}&end_timestamp=${now}&resolution=3600`],
-  ];
-  const legResults = await Promise.all(legDefs.map(([, url]) => getJsonTimed(url)));
-  const legs: Record<string, LegTime> = {};
-  const legData: Record<string, any> = {};
-  legDefs.forEach(([key], i) => {
-    const r = legResults[i]!;
-    legs[key] = { startedAt: r.startedAt, completedAt: r.completedAt, status: r.status, error: r.error };
-    legData[key] = r.data;
-  });
-  const {
-    kalshiOpen, cbTick, krTick, bsTick, gmTick,
+  const [
+    kalshiOpen, kalshiSettled, cbTick, krTick, bsTick, gmTick,
     cbCand, ethCand, krCand, cbBook, cbTrades, krTrades,
     okxTick, okxFund, okxOi, okxLs, okxTrades, deribitOpts, deribitDvol,
-  } = legData;
-  let settledRaw = legData.kalshiSettled;
-  if (!settledRaw?.markets?.length) {
-    const retry = await getJsonTimed(
-      "https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=100");
-    legs.kalshiSettled = {
-      startedAt: retry.startedAt, completedAt: retry.completedAt,
-      status: retry.status, error: retry.error,
-    };
-    settledRaw = retry.data;
-  }
+  ] = await Promise.all([
+    getJson("https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=open&limit=5"),
+    getJson("https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=6"),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/ticker"),
+    getJson("https://api.kraken.com/0/public/Ticker?pair=XBTUSD"),
+    getJson("https://www.bitstamp.net/api/v2/ticker/btcusd/"),
+    getJson("https://api.gemini.com/v1/pubticker/btcusd"),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60"),
+    getJson("https://api.exchange.coinbase.com/products/ETH-USD/candles?granularity=60"),
+    getJson(`https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1&since=${Math.floor((now - 4 * 3600_000) / 1000)}`),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/book?level=2"),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/trades?limit=300"),
+    getJson("https://api.kraken.com/0/public/Trades?pair=XBTUSD"),
+    getJson("https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP"),
+    getJson("https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP"),
+    getJson("https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP"),
+    getJson("https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy=BTC&period=5m"),
+    getJson("https://www.okx.com/api/v5/market/trades?instId=BTC-USDT-SWAP&limit=100"),
+    getJson("https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=option"),
+    getJson(`https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${dvolStart}&end_timestamp=${now}&resolution=3600`),
+  ]);
+
+  // No identical-URL settled retry (K-BUG-14): one attempt per snapshot;
+  // a failed leg is labeled unavailable, never hammered.
+  const settledRaw = kalshiSettled;
   const errors: string[] = [];
   const markets: any[] = Array.isArray(kalshiOpen?.markets) ? kalshiOpen.markets : [];
-  // M3: current window only — expired/future/invalid-strike markets are
-  // rejected, never shown live or recorded against the next future strike.
-  const market = selectCurrentMarket(markets, now);
+  // Only a market that is open right now qualifies (K-BUG-02) — no
+  // close+60s grace, no future window displayed as current. If none
+  // qualifies the gap is labeled, never masked by substitution.
+  const market = markets
+    .filter((m) => isCurrentMarket(m, now))
+    .sort((a, b) => new Date(a.close_time).getTime() - new Date(b.close_time).getTime())[0] ?? null;
   if (!market) {
-    errors.push(markets.length
-      ? "Kalshi open market unavailable (no current window; expired/future/invalid rejected)"
-      : "Kalshi open market unavailable");
+    errors.push(kalshiOpen == null
+      ? "Kalshi open-market fetch unavailable — no current window, nothing substituted"
+      : "No current KXBTC15M window (open ≤ now < close, finite strike) — expired/future markets are not substituted");
   }
-  // Kalshi near-market book for Flip/Scalp Radar shadows (weight 0) and the
-  // paper fill check. Near = within 10c of best bid; failure -> null, labeled.
+  // Kalshi near-market book for Flip/Scalp Radar shadows (weight 0).
+  // Near = within 10c of best bid; failure -> null, labeled unavailable.
   let kalshiNear: KalshiNear = null;
-  let askLevels: Snapshot["askLevels"] = null;
-  let kalshiBookOk = false;
+  let kalshiAskLevels: Snapshot["kalshiAskLevels"] = null;
   if (market?.ticker) {
-    const obLeg = await getJsonTimed(
-      `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(market.ticker)}/orderbook`, 6000);
-    legs.kalshiBook = {
-      startedAt: obLeg.startedAt, completedAt: obLeg.completedAt,
-      status: obLeg.status, error: obLeg.error,
-    };
-    const obRaw = obLeg.data;
+    const obRaw = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${market.ticker}/orderbook`, 6000);
     const ob = obRaw?.orderbook_fp ?? obRaw?.orderbook ?? null;
     if (ob) {
-      const levels = (lv: any) => (Array.isArray(lv) ? lv : [])
-        .map((l: any) => ({ price: parseFloat(l[0]), size: parseFloat(l[1]) }))
-        .filter((l: any) => isFinite(l.price) && isFinite(l.size) && l.price > 0.005 && l.price < 0.995 && l.size > 0);
+      // Unit detection (K-BUG-43): legacy levels may be cents, not
+      // dollars. If the median raw price is > 1.5 the book is in cents
+      // and is converted; zero valid levels on both sides means the
+      // near book is UNAVAILABLE (null), never real zero depth.
+      const levels = (lv: any) => {
+        const raw = (Array.isArray(lv) ? lv : [])
+          .slice(0, 1000)
+          .map((l: any) => ({ price: parseFloat(l?.[0]), size: parseFloat(l?.[1]) }))
+          .filter((l: any) => isFinite(l.price) && isFinite(l.size) && l.price > 0 && l.size > 0);
+        const sorted = raw.map((l: any) => l.price).sort((a: number, b: number) => a - b);
+        const medianPrice = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+        const scale = medianPrice > 1.5 ? 0.01 : 1;
+        return raw
+          .map((l: any) => ({ price: l.price * scale, size: l.size }))
+          .filter((l: any) => l.price > 0.005 && l.price < 0.995);
+      };
       const yes = levels(ob.yes_dollars ?? ob.yes);
       const no = levels(ob.no_dollars ?? ob.no);
-      kalshiBookOk = Array.isArray(ob.yes_dollars ?? ob.yes)
-        && Array.isArray(ob.no_dollars ?? ob.no);
-      // Buying YES takes NO bids (price = 1 - no bid); buying NO takes YES bids.
-      const asksFrom = (bids: { price: number; size: number }[]): AskLevel[] => bids
-        .map((l) => ({ price: 1 - l.price, size: l.size }))
-        .filter((l) => l.price > 0.005 && l.price < 0.995 && l.size > 0)
-        .sort((a, b) => a.price - b.price);
-      askLevels = { UP: asksFrom(no), DOWN: asksFrom(yes) };
+      const bestOf = (lv: { price: number; size: number }[]) =>
+        lv.reduce((a, l) => Math.max(a, l.price), 0);
       const near = (lv: { price: number; size: number }[]) => {
         if (!lv.length) return 0;
-        const best = Math.max(...lv.map((l) => l.price));
+        const best = bestOf(lv);
         return Math.round(lv.filter((l) => l.price >= best - 0.10).reduce((a, l) => a + l.size, 0));
       };
       const wall = (lv: { price: number; size: number }[]) => {
         if (!lv.length) return null;
-        const best = Math.max(...lv.map((l) => l.price));
+        const best = bestOf(lv);
         let top: { price: number; size: number } | null = null;
         for (const l of lv) {
           if (l.price < best - 0.10) continue;
@@ -401,174 +563,116 @@ async function fetchSnapshotInner(): Promise<Snapshot> {
         return top ? { priceCents: Math.round(top.price * 1000) / 10, size: Math.round(top.size) } : null;
       };
       const yesNear = near(yes), noNear = near(no);
-      kalshiNear = {
+      // L2: executable ask levels. Kalshi book levels are bids:
+      // buying YES lifts NO bids (ask = 1 - noBid), buying NO lifts
+      // YES bids (ask = 1 - yesBid). Cheapest ask first; sizes are
+      // floored to whole contracts (fractional depth never fills a
+      // fractional contract).
+      const askLevelsFrom = (bids: { price: number; size: number }[]) => bids
+        .map((l) => ({ price: Math.round((1 - l.price) * 10000) / 10000, size: Math.floor(l.size) }))
+        .filter((l) => l.price > 0.005 && l.price < 0.995 && l.size >= 1)
+        .sort((a, b) => a.price - b.price)
+        .slice(0, 50);
+      const yesAskLevels = askLevelsFrom(no);
+      const noAskLevels = askLevelsFrom(yes);
+      kalshiAskLevels = yesAskLevels.length || noAskLevels.length
+        ? { yes: yesAskLevels, no: noAskLevels } : null;
+      kalshiNear = yes.length + no.length === 0 ? null : {
         yesNear, noNear,
         imbalance: yesNear + noNear > 0 ? (yesNear - noNear) / (yesNear + noNear) : null,
         yesWall: wall(yes), noWall: wall(no),
       };
     }
-  } else {
-    legs.kalshiBook = { startedAt: fetchStartedAt, completedAt: Date.now(), status: null, error: "no market" };
   }
 
+  // Constituent ages (K-BUG-04): every venue is age-bound from a source
+  // timestamp — Coinbase ticker time, Bitstamp timestamp, Kraken's last
+  // trade time (its ticker carries none). Gemini pubticker has no
+  // last-trade timestamp (volume.timestamp is minute-bucketed), so its
+  // age is honestly unknown. Only known age <=30s (factor 9's frozen
+  // stale threshold) enters the spot median; stale/unknown-age prices
+  // are excluded and labeled, never treated as fresh.
+  const krTrAll: any[] = Array.isArray(krTrades?.result?.XXBTZUSD) ? krTrades.result.XXBTZUSD : [];
+  const krLastTradeSec = krTrAll.length ? numOrNull(krTrAll[krTrAll.length - 1]?.[2]) : null;
   const spots: Snapshot["spots"] = [];
-  const pushSpot = (name: string, price: any, legKey: string, tsMs?: number) => {
-    const p = Number(price);
-    if (isFinite(p) && p > 0) {
-      const receivedAt = legs[legKey]?.completedAt ?? Date.now();
-      const sourceAt = tsMs != null && Number.isFinite(tsMs) && tsMs > 0 ? tsMs : null;
-      spots.push({
-        name, price: p,
-        ageSec: sourceAt != null ? Math.max(0, (receivedAt - sourceAt) / 1000) : null,
-        // `at` is the effective input time max(source, received) for legacy
-        // readers; receipts use sourceAt/receivedAt separately (C1).
-        at: Math.max(sourceAt ?? 0, receivedAt),
-        sourceAt, receivedAt,
-      });
-    }
+  const pushSpot = (name: string, price: any, tsMs: number | null) => {
+    const p = posOrNull(price);
+    if (p == null) return;
+    // A source timestamp far in the future is not proof of freshness.
+    const ageSec = tsMs != null && isFinite(tsMs) && tsMs <= now + 10_000
+      ? Math.max(0, (now - tsMs) / 1000) : null;
+    const included = ageSec != null && ageSec <= 30;
+    spots.push({
+      name, price: p, ageSec, included,
+      excludeReason: included ? null
+        : ageSec == null ? "age unknown — excluded from spot median, never assumed fresh"
+        : `stale ${Math.floor(ageSec)}s (>30s) — excluded from spot median`,
+    });
   };
-  pushSpot("Coinbase", cbTick?.price, "cbTick", cbTick?.time ? new Date(cbTick.time).getTime() : undefined);
-  pushSpot("Kraken", krTick?.result?.XXBTZUSD?.c?.[0], "krTick");
-  pushSpot("Bitstamp", bsTick?.last, "bsTick", bsTick?.timestamp ? Number(bsTick.timestamp) * 1000 : undefined);
-  pushSpot("Gemini", gmTick?.last, "gmTick");
-  if (spots.length < 2) errors.push("Spot constituents degraded");
+  pushSpot("Coinbase", cbTick?.price, cbTick?.time ? new Date(cbTick.time).getTime() : null);
+  pushSpot("Kraken", krTick?.result?.XXBTZUSD?.c?.[0], krLastTradeSec != null ? krLastTradeSec * 1000 : null);
+  pushSpot("Bitstamp", bsTick?.last, bsTick?.timestamp ? Number(bsTick.timestamp) * 1000 : null);
+  pushSpot("Gemini", gmTick?.last, null);
+  const freshSpots = spots.filter((s) => s.included);
+  if (freshSpots.length < 3) {
+    const excluded = spots.filter((s) => !s.included).map((s) => `${s.name} (${s.excludeReason})`);
+    errors.push(`Spot constituents degraded: ${freshSpots.length} fresh in median${excluded.length ? `; excluded ${excluded.join(", ")}` : ""}`);
+  }
 
-  const krRaw: any[] = krCand?.result?.XXBTZUSD ?? [];
-  const krakenCandles: Candle[] = krRaw.map((c: any[]) => ({
-    t: Number(c?.[0]) * 1000, open: Number(c?.[1]), high: Number(c?.[2]), low: Number(c?.[3]), close: Number(c?.[4]), vol: Number(c?.[6]),
+  const krRaw: any[] = Array.isArray(krCand?.result?.XXBTZUSD) ? krCand.result.XXBTZUSD.slice(-1000) : [];
+  const krakenCandles: Candle[] = krRaw.filter((c: any) => Array.isArray(c)).map((c: any[]) => ({
+    t: Number(c[0]) * 1000, open: Number(c[1]), high: Number(c[2]), low: Number(c[3]), close: Number(c[4]), vol: Number(c[6]),
   })).filter(validCandle).sort((a, b) => a.t - b.t);
 
-  // M4: malformed book levels (NaN/non-positive price or size) are dropped;
-  // a book with no valid level on either side is unavailable, not LIVE.
-  const bookLevels = (raw: any): [number, number][] => (Array.isArray(raw) ? raw : [])
-    .map((l: any) => [Number(l?.[0]), Number(l?.[1])] as [number, number])
-    .filter(([price, size]) => Number.isFinite(price) && price > 0 && Number.isFinite(size) && size > 0)
-    .slice(0, 200);
-  const bookBids = bookLevels(cbBook?.bids).sort((a, b) => b[0] - a[0]);
-  const bookAsks = bookLevels(cbBook?.asks).sort((a, b) => a[0] - b[0]);
-  const book = bookBids.length && bookAsks.length
-    ? { bids: bookBids, asks: bookAsks }
-    : null;
+  // Book/trade fields finite-checked (K-BUG-01): malformed levels/prints
+  // are dropped; an empty side means the book is unavailable, not zero.
+  const bookSide = (lv: any): [number, number][] => (Array.isArray(lv) ? lv : [])
+    .slice(0, 200)
+    .map((l: any) => [posOrNull(l?.[0]), numOrNull(l?.[1])] as [number | null, number | null])
+    .filter((l): l is [number, number] => l[0] != null && l[1] != null && l[1] > 0);
+  const bookBids = bookSide(cbBook?.bids), bookAsks = bookSide(cbBook?.asks);
+  const book = bookBids.length && bookAsks.length ? { bids: bookBids, asks: bookAsks } : null;
 
   const trades = Array.isArray(cbTrades)
-    ? cbTrades.map((t: any) => ({ side: String(t.side), size: Number(t.size), price: Number(t.price), time: new Date(t.time).getTime() }))
-        .filter((t) => Number.isFinite(t.time) && Number.isFinite(t.size) && t.size > 0 && Number.isFinite(t.price) && t.price > 0)
+    ? cbTrades.slice(0, 300)
+      .map((t: any) => ({ side: String(t?.side), size: posOrNull(t?.size), price: posOrNull(t?.price), time: new Date(t?.time).getTime() }))
+      .filter((t): t is { side: string; size: number; price: number; time: number } =>
+        (t.side === "buy" || t.side === "sell") && t.size != null && t.price != null && isFinite(t.time))
     : [];
-  const krTr: any[] = krTrades?.result?.XXBTZUSD ?? [];
-  const krakenTrades = krTr.slice(-300).map((t: any[]) => ({
-    side: String(t?.[3]), size: Number(t?.[1]),
-    time: Number.isFinite(Number(t?.[2])) && Number(t?.[2]) > 0 ? Number(t[2]) * 1000 : null,
-  })).filter((t) => (t.side === "b" || t.side === "s") && Number.isFinite(t.size) && t.size > 0);
+  const krakenTrades = krTrAll.slice(-300)
+    .map((t: any) => ({ side: String(t?.[3]), size: posOrNull(t?.[1]) }))
+    .filter((t): t is { side: string; size: number } => (t.side === "b" || t.side === "s") && t.size != null);
   const okxTr: any[] = Array.isArray(okxTrades?.data) ? okxTrades.data : [];
-  const okxTradeList = okxTr.map((t: any) => ({
-    side: String(t?.side), size: Number(t?.sz),
-    time: Number.isFinite(Number(t?.ts)) && Number(t?.ts) > 0 ? Number(t.ts) : null,
-  })).filter((t) => (t.side === "buy" || t.side === "sell") && Number.isFinite(t.size) && t.size > 0);
+  const okxTradeList = okxTr.slice(0, 100)
+    .map((t: any) => ({ side: String(t?.side), size: posOrNull(t?.sz) }))
+    .filter((t): t is { side: string; size: number } => (t.side === "buy" || t.side === "sell") && t.size != null);
 
   const opts: Snapshot["options"] = [];
   if (Array.isArray(deribitOpts?.result)) {
-    for (const o of deribitOpts.result) {
+    for (const o of deribitOpts.result.slice(0, 5000)) {
+      if (!o || typeof o !== "object") continue;
       const parts = String(o.instrument_name).split("-");
-      const strike = positiveFinite(parts[2]);
-      const oi = positiveFinite(o?.open_interest);
-      const iv = finiteNumber(o?.mark_iv);
-      if (strike != null && oi != null && iv != null && iv >= 0) {
-        opts.push({ strike, oi, iv });
+      const strike = posOrNull(parts[2]);
+      const oi = posOrNull(o.open_interest);
+      const iv = numOrNull(o.mark_iv);
+      if (strike != null && oi != null) {
+        opts.push({ strike, oi, iv: iv != null && iv >= 0 ? iv : 0 });
       }
     }
   }
-  const dvolData: any[] = deribitDvol?.result?.data ?? [];
-  const dvol = dvolData.length ? positiveFinite(dvolData[dvolData.length - 1]?.[4]) : null;
-  const dvolSourceAt = dvolData.length && Number.isFinite(Number(dvolData[dvolData.length - 1]?.[0]))
-    ? Number(dvolData[dvolData.length - 1]?.[0]) : null;
-  const okxTs = (v: any): number | null =>
-    v != null && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
+  const dvolData: any[] = Array.isArray(deribitDvol?.result?.data) ? deribitDvol.result.data : [];
+  const dvol = dvolData.length ? posOrNull(dvolData[dvolData.length - 1]?.[4]) : null;
 
-  const hasArray = (v: any) => Array.isArray(v) && v.length > 0;
-  // H1: feed health is age-aware, not presence-only. A stale-but-well-formed
-  // payload is a failing feed with the age in the error.
-  const completedApprox = Date.now();
-  const spotAge = (name: string) => spots.find((x) => x.name === name)?.ageSec ?? null;
-  const candleAgeSec = (raw: any) => {
-    const cs = cbCandles(raw);
-    return cs.length ? (completedApprox - ((cs[cs.length - 1]?.t ?? 0) + 60_000)) / 1000 : null;
-  };
-  const cbCandleAge = candleAgeSec(cbCand);
-  const tradeAgeSec = trades.length
-    ? (completedApprox - Math.max(...trades.map((t) => t.time))) / 1000 : null;
-  const perpAgeSec = okxTs(okxTick?.data?.[0]?.ts) != null
-    ? (completedApprox - (okxTs(okxTick?.data?.[0]?.ts) ?? completedApprox)) / 1000 : null;
-  const staleErr = (age: number | null, max: number) =>
-    age != null && age > max ? `stale: source age ${Math.round(age)}s > ${max}s` : null;
-  const probe = (key: string, name: string, critical: boolean, ok: boolean, zeroReason: string, legKey?: string): FeedProbe =>
-    ({ key, name, critical, ok, zeroReason, error: ok ? null : (legKey ? legs[legKey]?.error ?? "No response" : "No response") });
-  const feeds: FeedProbe[] = [
-    probe("kalshi_open", "Kalshi open market", true, market != null,
-      "Kalshi open market did not answer; no live window or minute-5 call (call factors weight 0).", "kalshiOpen"),
-    probe("kalshi_settled", "Kalshi settled markets", true, settledRaw != null,
-      "Kalshi settled markets did not answer; grading and the prior-window factor (28) may be delayed (weight 0).", "kalshiSettled"),
-    probe("kalshi_orderbook", "Kalshi order book", true, kalshiBookOk,
-      "Kalshi order book did not answer; paper fill is NO TRADE and Flip/Scalp depth is weight 0.", "kalshiBook"),
-    probe("coinbase_spot", "Coinbase spot", true, cbTick?.price != null,
-      "Coinbase spot did not answer; constituent median and factor 2 lose this leg (weight 0).", "cbTick"),
-    probe("kraken_spot", "Kraken spot", false, krTick?.result?.XXBTZUSD?.c?.[0] != null,
-      "Kraken spot did not answer; constituent median uses fewer feeds (weight 0 for this leg).", "krTick"),
-    probe("bitstamp_spot", "Bitstamp spot", false, bsTick?.last != null,
-      "Bitstamp spot did not answer; constituent median uses fewer feeds (weight 0 for this leg).", "bsTick"),
-    probe("gemini_spot", "Gemini spot", false, gmTick?.last != null,
-      "Gemini spot did not answer; constituent median uses fewer feeds (weight 0 for this leg).", "gmTick"),
-    probe("coinbase_candles", "Coinbase 1m candles", true, hasArray(cbCand),
-      "Coinbase candles did not answer; volatility, structure, regime, VWAP and fib factors show UNAVAILABLE weight 0.", "cbCand"),
-    probe("eth_candles", "Coinbase ETH candles", false, hasArray(ethCand),
-      "Coinbase ETH candles did not answer; correlation factor 20 shows UNAVAILABLE weight 0.", "ethCand"),
-    probe("kraken_candles", "Kraken 1m candles", false, hasArray(krRaw),
-      "Kraken candles did not answer; cross-exchange lead-lag factor 3 shows UNAVAILABLE weight 0.", "krCand"),
-    probe("coinbase_book", "Coinbase order book", true, book != null,
-      "Coinbase order book did not answer; depth, vacuum, toxicity and snapshot-diff factors show UNAVAILABLE weight 0.", "cbBook"),
-    probe("coinbase_trades", "Coinbase trades", true, Array.isArray(cbTrades) && cbTrades.length > 0,
-      "Coinbase trades did not answer; VPIN/CVD/taker factors show UNAVAILABLE weight 0.", "cbTrades"),
-    probe("kraken_trades", "Kraken trades", false, krTrades?.result != null,
-      "Kraken trades did not answer; taker-ratio factor 17 loses this leg (weight 0).", "krTrades"),
-    probe("okx_perp", "OKX perp ticker", false, okxTick?.data?.[0]?.last != null,
-      "OKX perp ticker did not answer; basis factor 12 is UNAVAILABLE weight 0.", "okxTick"),
-    probe("okx_funding", "OKX funding rate", false, okxFund?.data?.[0]?.fundingRate != null,
-      "OKX funding did not answer; funding factor 21 loses this leg (weight 0).", "okxFund"),
-    probe("okx_open_interest", "OKX open interest", false, okxOi?.data?.[0]?.oiUsd != null,
-      "OKX open interest did not answer; positioning factor 21 loses this leg (weight 0).", "okxOi"),
-    probe("okx_long_short", "OKX long/short ratio", false, okxLs?.data?.[0]?.[1] != null,
-      "OKX long/short ratio did not answer; positioning factor 21 loses this leg (weight 0).", "okxLs"),
-    probe("okx_trades", "OKX trades", false, hasArray(okxTr),
-      "OKX trades did not answer; cross-venue taker factor 17 loses this leg (weight 0).", "okxTrades"),
-    probe("deribit_options", "Deribit options", false, hasArray(deribitOpts?.result),
-      "Deribit options did not answer; options/OI factor 23 loses this leg (weight 0).", "deribitOpts"),
-    probe("deribit_dvol", "Deribit DVOL", false, dvol != null,
-      "Deribit DVOL did not answer; IV-gap factors 14/23 lose this leg (weight 0).", "deribitDvol"),
-  ];
-
-  const ageByKey: Record<string, { age: number | null; max: number }> = {
-    coinbase_spot: { age: spotAge("Coinbase"), max: 60 },
-    bitstamp_spot: { age: spotAge("Bitstamp"), max: 60 },
-    coinbase_candles: { age: cbCandleAge, max: 180 },
-    coinbase_trades: { age: tradeAgeSec, max: 300 },
-    okx_perp: { age: perpAgeSec, max: 180 },
-  };
-  for (const f of feeds) {
-    const a = ageByKey[f.key];
-    if (!a) continue;
-    f.ageSec = a.age;
-    const err = staleErr(a.age, a.max);
-    if (f.ok && err) { f.ok = false; f.error = err; }
-  }
   const completedAt = Date.now();
   const snap: Snapshot = {
-    at: completedAt,
-    fetchStartedAt,
+    at: now,
     completedAt,
-    legs,
     market,
     settled: Array.isArray(settledRaw?.markets) ? settledRaw.markets : [],
     spots,
-    spot: spots.length ? median(spots.map((s) => s.price)) : 0,
+    // Fresh-only median (K-BUG-04); 0 = no fresh constituent, spot
+    // unavailable — the brain and recording floor treat it as such.
+    spot: freshSpots.length ? median(freshSpots.map((s) => s.price)) : 0,
     candles: cbCandles(cbCand),
     ethCandles: cbCandles(ethCand),
     krakenCandles,
@@ -576,120 +680,73 @@ async function fetchSnapshotInner(): Promise<Snapshot> {
     trades,
     krakenTrades,
     okxTrades: okxTradeList,
-    perp: positiveFinite(okxTick?.data?.[0]?.last),
-    perpSourceAt: okxTs(okxTick?.data?.[0]?.ts),
-    funding: finiteNumber(okxFund?.data?.[0]?.fundingRate),
-    fundingSourceAt: okxTs(okxFund?.data?.[0]?.ts),
-    oiUsd: positiveFinite(okxOi?.data?.[0]?.oiUsd),
-    oiSourceAt: okxTs(okxOi?.data?.[0]?.ts),
-    longShort: positiveFinite(okxLs?.data?.[0]?.[1]),
-    longShortSourceAt: okxTs(okxLs?.data?.[0]?.[0]),
+    perp: posOrNull(okxTick?.data?.[0]?.last),
+    funding: numOrNull(okxFund?.data?.[0]?.fundingRate),
+    oiUsd: posOrNull(okxOi?.data?.[0]?.oiUsd),
+    longShort: posOrNull(okxLs?.data?.[0]?.[1]),
     dvol,
-    dvolSourceAt,
     options: opts,
     kalshiNear,
-    askLevels,
-    feeds,
-    feedsRecorded: false,
+    kalshiAskLevels,
     errors,
   };
-  cache = { at: completedAt, snap };
+  // A slower older fetch never overwrites a newer cache entry; a partial
+  // snapshot (no Kalshi market) is cached only briefly so the next poll
+  // retries instead of serving 8s of known-missing market (K-BUG-14).
+  if (!cache || completedAt >= cache.at) {
+    cache = { at: market ? completedAt : completedAt - 6000, snap };
+  }
   return snap;
 }
-
-let snapshotInFlight: { promise: Promise<Snapshot>; startedAt: number } | null = null;
-async function fetchSnapshot(force = false): Promise<Snapshot> {
-  if (!force && cache && Date.now() - cache.at < 8000) {
-    const openMs = cache.snap.market ? new Date(cache.snap.market.open_time).getTime() : null;
-    if (!cacheCrossedMinute5(cache.snap.fetchStartedAt, openMs, Date.now())) {
-      return cache.snap;
-    }
-    // H2: cached pre-minute-5 data must not become the lock — fetch fresh.
-  }
-  // H3 single-flight: concurrent polls/tabs/scheduler join one fetch.
-  // A forced lock fetch joins only if the in-flight fetch started at or
-  // after this window's minute-5 point; otherwise it waits, then fetches
-  // fresh so pre-minute-5 data cannot become the lock (H2).
-  if (snapshotInFlight) {
-    const nowMs = Date.now();
-    const windowStart = Math.floor(nowMs / 900_000) * 900_000;
-    const crossedLock = snapshotInFlight.startedAt < windowStart + 300_000
-      && nowMs >= windowStart + 300_000;
-    if (!force || !crossedLock) return snapshotInFlight.promise;
-    await snapshotInFlight.promise.catch(() => undefined);
-    return fetchSnapshot(force);
-  }
-  const startedAt = Date.now();
-  const promise = fetchSnapshotInner().finally(() => {
-    if (snapshotInFlight?.promise === promise) snapshotInFlight = null;
-  });
-  snapshotInFlight = { promise, startedAt };
-  return promise;
-}
-
 
 // ---------- slow proxy factors (#11 liquidations, #22 whale/stablecoin,
 // #24 news) — keyless public sources, cached server-side, refreshed every
 // few minutes, never every tick. Each leg caches independently with its own
-// TTL and retry floor. M7: retention is consistent across legs — a failed
-// refresh keeps the last good reading only inside that leg's retention cap,
-// with its real age labeled in the factor detail; past the cap the leg is
-// null and the factor falls back to UNAVAILABLE weight 0 (or a labeled
-// partial) — never invented, never presented as fresh. ----------
+// TTL and retry floor; a failed leg yields null and the factor falls back
+// to UNAVAILABLE weight 0 (or a labeled partial) — never invented. ----------
 type LiqData = {
   fetchedAt: number; longUsd: number; shortUsd: number; count: number;
-  newestAt: number | null; newestAgeMin: number; spanMin: number;
+  newestAgeMin: number; spanMin: number;
 };
 type WhaleData = {
   fetchedAt: number;
+  // Per-leg fetch instants (Batch 2): fetchedAt is only the slow
+  // refresh that assembled this object — a cached stablecoin leg or
+  // an old whale sample must carry its own age, never the refresh's.
+  stableFetchedAt: number | null; whaleSampledAt: number | null;
   stableTotalUsd: number | null; stableChg1dPct: number | null; stableChg7dPct: number | null;
-  /** When the stablecoin reading was actually fetched (retention age). */
-  stableAt: number | null;
   whaleCount: number | null; whaleLargestBtc: number | null; whaleSampleMin: number;
-  /** Last successful mempool sample; the whale leg is null when this is stale. */
-  whaleLastOkAt: number | null;
 };
 type NewsData = {
+  // M10 corrected RSS tone (word-boundary keyword matching) for the
+  // signcheck shadow only; live factor 24 keeps the substring tone.
+  rssToneCorrected?: number | null;
   fetchedAt: number;
+  // Per-leg fetch instant for the RSS leg (Batch 2); GDELT carries
+  // gdeltAgeMin measured at assembly, aged forward at use time.
+  rssFetchedAt: number | null;
   gdeltTone: number | null; gdeltAgeMin: number | null;
-  /** GDELT source-point time (not fetch time); age is measured from here. */
-  gdeltAt: number | null; gdeltFetchedAt: number | null; gdeltSourceKnown: boolean;
-  rssTone: number | null; rssCount3h: number; rssCountPrior9h: number; rssFeeds: string; rssAt: number | null;
-  // M10 shadow inputs: word-boundary tone, future-dated items excluded.
-  rssToneCorrected: number | null; rssCount3hCorrected: number; rssCountPrior9hCorrected: number;
+  rssTone: number | null; rssCount3h: number; rssCountPrior9h: number; rssFeeds: string;
 };
 type SlowData = { liq: LiqData | null; whale: WhaleData | null; news: NewsData | null; fetchedAt: number };
 
 let slowCache: SlowData | null = null;
 let slowInFlight: Promise<SlowData> | null = null;
-// Per-leg caches: { at = last attempt, dataAt = when data was fetched }.
-// The TTL doubles as a retry floor so a down/rate-limited source isn't
-// hammered; data survives a failed attempt only inside its retention cap.
-type SlowLeg<T> = { at: number; data: T | null; dataAt: number | null };
-const LIQ_RETENTION_MS = 12 * 60_000;
-const STABLE_RETENTION_MS = 2 * 3600_000;
-const RSS_RETENTION_MS = 30 * 60_000;
-const GDELT_RETENTION_MS = 6 * 3600_000;
-const WHALE_SAMPLE_MAX_AGE_MS = 15 * 60_000;
-function retainLeg<T>(
-  prev: SlowLeg<T> | null, data: T | null, retentionMs: number,
-): SlowLeg<T> {
-  const now = Date.now();
-  if (data != null) return { at: now, data, dataAt: now };
-  const kept = prev?.data != null && prev.dataAt != null && now - prev.dataAt <= retentionMs
-    ? prev.data : null;
-  return { at: now, data: kept, dataAt: kept ? prev!.dataAt : null };
-}
-let liqLeg: SlowLeg<LiqData> | null = null;
-let stableLeg: SlowLeg<{ totalUsd: number; chg1dPct: number; chg7dPct: number }> | null = null;
-let rssLeg: SlowLeg<{ tone: number; count3h: number; countPrior9h: number; feeds: string; toneCorrected: number; count3hCorrected: number; countPrior9hCorrected: number }> | null = null;
+// Per-leg caches: { at, data } — data null means last attempt failed; the
+// TTL doubles as a retry floor so a down/rate-limited source isn't hammered.
+let liqLeg: { at: number; data: LiqData | null } | null = null;
+let stableLeg: { at: number; data: { totalUsd: number; chg1dPct: number; chg7dPct: number } | null } | null = null;
+let rssLeg: { at: number; data: { tone: number; toneCorrected: number; count3h: number; countPrior9h: number; feeds: string } | null } | null = null;
 let lastGdeltAttempt = 0;
-let lastGoodGdelt: { tone: number; sourceAt: number; fetchedAt: number; sourceKnown: boolean } | null = null;
+let lastGoodGdelt: { tone: number; at: number } | null = null;
 // mempool.space /mempool/recent returns only the ~10 newest mempool txs, so
 // whale activity is sampled by accumulating seen txids across refreshes.
 const whaleTxSeen = new Map<string, { btc: number; seenAt: number }>();
 let whaleSamplingSince = 0;
-let whaleLastOkAt: number | null = null;
+// Last successful whale sample instant (Batch 2 slow-leg age): a
+// sample that stopped refreshing must age honestly, not inherit the
+// slow-refresh timestamp.
+let lastWhaleSampleAt = 0;
 
 async function fetchLiquidations(now: number): Promise<LiqData | null> {
   // OKX public keyless liquidation orders, BTC-USDT swap only (partial
@@ -699,12 +756,14 @@ async function fetchLiquidations(now: number): Promise<LiqData | null> {
     "https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&uly=BTC-USDT&state=filled&limit=100",
     9000,
   );
-  const details: any[] = raw?.data?.[0]?.details ?? [];
-  if (!Array.isArray(details) || raw?.code !== "0") return null;
+  const details: any[] = Array.isArray(raw?.data?.[0]?.details) ? raw.data[0].details.slice(0, 500) : [];
+  if (!details.length && raw?.code !== "0") return null;
+  if (raw?.code !== "0") return null;
   // Score window is the last 60 minutes only; older orders in the batch
   // are context for the newest-print age, never part of the signal.
   let longUsd = 0, shortUsd = 0, newest = 0, oldest = Infinity, count = 0;
   for (const d of details) {
+    if (!d || typeof d !== "object") continue;
     const notional = Number(d.sz) * 0.01 * Number(d.bkPx);
     const ts = Number(d.ts ?? d.time);
     if (!isFinite(notional) || notional <= 0 || !isFinite(ts)) continue;
@@ -717,8 +776,7 @@ async function fetchLiquidations(now: number): Promise<LiqData | null> {
     count++;
   }
   return {
-    fetchedAt: Date.now(), longUsd, shortUsd, count,
-    newestAt: newest || null,
+    fetchedAt: now, longUsd, shortUsd, count,
     newestAgeMin: newest ? Math.max(0, (now - newest) / 60_000) : Infinity,
     spanMin: newest && isFinite(oldest) ? (newest - oldest) / 60_000 : 0,
   };
@@ -728,17 +786,17 @@ async function fetchStablecoins(): Promise<{ totalUsd: number; chg1dPct: number;
   // DeFiLlama free stablecoin supply: total USD-pegged circulating and its
   // 1d/7d change — a mint/burn (dry-powder) proxy, not exchange flows.
   const raw = await getJson("https://stablecoins.llama.fi/stablecoins?includePrices=false", 15000);
-  const assets: any[] = raw?.peggedAssets ?? [];
-  if (!Array.isArray(assets) || !assets.length) return null;
+  const assets: any[] = Array.isArray(raw?.peggedAssets) ? raw.peggedAssets.slice(0, 1000) : [];
+  if (!assets.length) return null;
   let total = 0, prevDay = 0, prevWeek = 0;
   for (const a of assets) {
     if (a?.pegType !== "peggedUSD") continue;
-    total += positiveFinite(a.circulating?.peggedUSD) ?? 0;
-    prevDay += positiveFinite(a.circulatingPrevDay?.peggedUSD) ?? 0;
-    prevWeek += positiveFinite(a.circulatingPrevWeek?.peggedUSD) ?? 0;
+    // Finite-only sums (K-BUG-01): one Infinity leg must not poison totals.
+    total += posOrNull(a.circulating?.peggedUSD) ?? 0;
+    prevDay += posOrNull(a.circulatingPrevDay?.peggedUSD) ?? 0;
+    prevWeek += posOrNull(a.circulatingPrevWeek?.peggedUSD) ?? 0;
   }
-  if (!(total > 0) || !(prevDay > 0) || !(prevWeek > 0)
-    || !Number.isFinite(total) || !Number.isFinite(prevDay) || !Number.isFinite(prevWeek)) return null;
+  if (total <= 0 || prevDay <= 0 || prevWeek <= 0) return null;
   return {
     totalUsd: total,
     chg1dPct: (total / prevDay - 1) * 100,
@@ -750,37 +808,37 @@ async function sampleWhaleTxs(now: number): Promise<boolean> {
   // mempool.space keyless recent-mempool sample. Output value includes
   // change and direction (to/from an exchange) is unlabeled — the factor
   // detail says both, and this leg never sets the score's sign.
-  // M7: prune by age FIRST, regardless of whether this fetch succeeds —
-  // an outage must never leave txs older than the claimed <=90m sample.
-  pruneWhaleTxs(whaleTxSeen, now);
+  // Prune/cap before any early return so the map can never grow unbounded
+  // across failed samples (K-BUG-17).
+  for (const [txid, v] of whaleTxSeen) {
+    if (now - v.seenAt > 90 * 60_000) whaleTxSeen.delete(txid);
+  }
+  while (whaleTxSeen.size > 5000) {
+    const oldest = whaleTxSeen.keys().next().value;
+    if (oldest == null) break;
+    whaleTxSeen.delete(oldest);
+  }
   const raw = await getJson("https://mempool.space/api/mempool/recent", 9000);
   if (!Array.isArray(raw)) return false;
-  if (!whaleSamplingSince || (whaleLastOkAt != null && now - whaleLastOkAt > 90 * 60_000)) {
-    // Sampling (re)starts now; a >90m gap means the old sample is gone.
-    whaleTxSeen.clear();
-    whaleSamplingSince = now;
-  }
-  for (const tx of raw) {
-    const btc = Number(tx?.value) / 1e8;
-    if (tx?.txid && isFinite(btc) && btc > 0 && !whaleTxSeen.has(String(tx.txid))) {
+  if (!whaleSamplingSince) whaleSamplingSince = now;
+  lastWhaleSampleAt = now;
+  for (const tx of raw.slice(0, 100)) {
+    if (!tx || typeof tx !== "object") continue;
+    const btc = Number(tx.value) / 1e8;
+    if (tx.txid && isFinite(btc) && btc > 0 && !whaleTxSeen.has(String(tx.txid))) {
       whaleTxSeen.set(String(tx.txid), { btc, seenAt: now });
     }
   }
-  pruneWhaleTxs(whaleTxSeen, now);
-  whaleLastOkAt = now;
   return true;
 }
 
 const NEWS_BULL = ["rally", "surge", "soar", "record high", "inflow", "approval", "approved", "gains", "jump", "climb", "bullish", "adoption", "breakout", "all-time high", "buying", "accumulat"];
 const NEWS_BEAR = ["crash", "plunge", "outflow", "hack", "ban", "lawsuit", "selloff", "sell-off", "fear", "slump", "decline", "drop", "falls", "bearish", "liquidation", "bankrupt", "fraud", "warning"];
-// BTC/macro only: generic "crypto" and bare "etf" substrings are not enough (an
-// altcoin or equity-ETF headline must not count as BTC/macro news). ETF stories
-// still count when the headline mentions Bitcoin/BTC.
-const NEWS_RELEVANT = /bitcoin|\bbtc\b|federal reserve|\bfed\b|inflation|\bcpi\b|jobs report|treasury|interest rate/i;
+const NEWS_RELEVANT = /bitcoin|\bbtc\b|etf|federal reserve|\bfed\b|inflation|\bcpi\b|jobs report|treasury|interest rate|crypto/i;
 
 function parseRssItems(xml: string): { title: string; at: number }[] {
   const items: { title: string; at: number }[] = [];
-  for (const chunk of xml.split("<item>").slice(1)) {
+  for (const chunk of xml.split("<item>").slice(1, 201)) {
     const titleM = chunk.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
     const dateM = chunk.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
     if (!titleM?.[1] || !dateM?.[1]) continue;
@@ -793,7 +851,20 @@ function parseRssItems(xml: string): { title: string; at: number }[] {
   return items;
 }
 
-async function fetchRssNews(now: number): Promise<{ tone: number; count3h: number; countPrior9h: number; feeds: string; toneCorrected: number; count3hCorrected: number; countPrior9hCorrected: number } | null> {
+// M10 RSS correction: word-boundary keyword matching. Substring
+// matching false-fires ("bank" contains "ban", "waterfalls"
+// contains "falls"); stems ending in a partial word ("accumulat")
+// match as a word prefix. Live factor 24 is unchanged — this tone
+// feeds only the signcheck shadow.
+const newsWordHit = (titleLower: string, word: string) => {
+  const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Short complete words must end at a non-letter ("ban" must not
+  // fire inside "bank"); long stems ("accumulat", "bankrupt") may
+  // continue as a word prefix.
+  const tail = word.length >= 7 ? "" : "(?![a-z])";
+  return new RegExp(`\\b${esc}${tail}`).test(titleLower);
+};
+async function fetchRssNews(now: number): Promise<{ tone: number; toneCorrected: number; count3h: number; countPrior9h: number; feeds: string } | null> {
   const [cd, ct] = await Promise.all([
     getText("https://www.coindesk.com/arc/outboundfeeds/rss/"),
     getText("https://cointelegraph.com/rss"),
@@ -807,25 +878,22 @@ async function fetchRssNews(now: number): Promise<{ tone: number; count3h: numbe
   const last3h = relevant.filter((i) => now - i.at <= 3 * 3600_000);
   const prior9h = relevant.filter((i) => now - i.at > 3 * 3600_000 && now - i.at <= 12 * 3600_000);
   let toneSum = 0;
+  let toneCorrectedSum = 0;
   for (const i of last3h) {
     const t = i.title.toLowerCase();
     const bull = NEWS_BULL.some((w) => t.includes(w)) ? 1 : 0;
     const bear = NEWS_BEAR.some((w) => t.includes(w)) ? 1 : 0;
     toneSum += bull - bear;
+    const bullC = NEWS_BULL.some((w) => newsWordHit(t, w)) ? 1 : 0;
+    const bearC = NEWS_BEAR.some((w) => newsWordHit(t, w)) ? 1 : 0;
+    toneCorrectedSum += bullC - bearC;
   }
-  // M10 corrected shadow read over the same relevant headlines: word
-  // boundaries (no "ban" in "bank") and no future-dated items at all
-  // (brain leg tolerates +5m clock skew; shadow does not).
-  const corrected = rssToneCorrected(
-    items.filter((i) => NEWS_RELEVANT.test(i.title)), now);
   return {
     tone: last3h.length ? toneSum / last3h.length : 0,
+    toneCorrected: last3h.length ? toneCorrectedSum / last3h.length : 0,
     count3h: last3h.length,
     countPrior9h: prior9h.length,
     feeds: feeds.join("+"),
-    toneCorrected: corrected.tone,
-    count3hCorrected: corrected.count3h,
-    countPrior9hCorrected: corrected.countPrior9h,
   };
 }
 
@@ -834,108 +902,68 @@ async function fetchGdeltTone(now: number): Promise<void> {
   // newest point already lags ~15m). Shared egress is 429-prone: attempt at
   // most every 15m, keep the last good tone with its age labeled, drop it
   // after 6h. Failure never invents a tone.
-  // M7: age/retention run from the timeline point's SOURCE date, never the
-  // fetch time (which understated age by >=15m). An unparsable date is
-  // labeled source-unknown and aged fetch+15m, not presented as fresh.
   if (now - lastGdeltAttempt < 15 * 60_000) return;
   lastGdeltAttempt = now;
   const raw = await getJson(
     "https://api.gdeltproject.org/api/v2/doc/doc?query=%28bitcoin%20OR%20%22bitcoin%20ETF%22%29&mode=timelinetone&timespan=1d&format=json",
-    12000, 1024 * 1024,
+    12000,
   );
   const data: any[] = Array.isArray(raw?.timeline?.[0]?.data) ? raw.timeline[0].data : [];
   const last = data.length ? data[data.length - 1] : null;
-  const tone = finiteNumber(last?.value);
-  if (tone == null) return;
-  const fetchedAt = Date.now();
-  const parsedSourceAt = parseGdeltDate(last?.date);
-  if (parsedSourceAt != null && parsedSourceAt > fetchedAt + 5 * 60_000) return;
-  lastGoodGdelt = {
-    tone,
-    sourceAt: parsedSourceAt ?? fetchedAt - 15 * 60_000,
-    fetchedAt,
-    sourceKnown: parsedSourceAt != null,
-  };
+  const tone = last ? Number(last.value) : NaN;
+  if (isFinite(tone)) lastGoodGdelt = { tone, at: now };
 }
 
 async function refreshSlow(): Promise<SlowData> {
   const now = Date.now();
   const jobs: Promise<unknown>[] = [];
   if (!liqLeg || now - liqLeg.at > 3 * 60_000) {
-    jobs.push(fetchLiquidations(now)
-      .then((data) => { liqLeg = retainLeg(liqLeg, data, LIQ_RETENTION_MS); })
-      .catch(() => { liqLeg = retainLeg(liqLeg, null, LIQ_RETENTION_MS); }));
+    jobs.push(fetchLiquidations(now).then((data) => { liqLeg = { at: Date.now(), data }; }).catch((err) => { logErr("liquidation leg", err); liqLeg = { at: Date.now(), data: null }; }));
   }
   if (!stableLeg || now - stableLeg.at > 10 * 60_000) {
-    jobs.push(fetchStablecoins()
-      .then((data) => { stableLeg = retainLeg(stableLeg, data, STABLE_RETENTION_MS); })
-      .catch(() => { stableLeg = retainLeg(stableLeg, null, STABLE_RETENTION_MS); }));
+    jobs.push(fetchStablecoins().then((data) => { stableLeg = { at: Date.now(), data }; }).catch((err) => { logErr("stablecoin leg", err); stableLeg = { at: Date.now(), data: null }; }));
   }
   if (!rssLeg || now - rssLeg.at > 5 * 60_000) {
-    jobs.push(fetchRssNews(now)
-      .then((data) => { rssLeg = retainLeg(rssLeg, data, RSS_RETENTION_MS); })
-      .catch(() => { rssLeg = retainLeg(rssLeg, null, RSS_RETENTION_MS); }));
+    jobs.push(fetchRssNews(now).then((data) => { rssLeg = { at: Date.now(), data }; }).catch((err) => { logErr("rss news leg", err); rssLeg = { at: Date.now(), data: null }; }));
   }
-  jobs.push(sampleWhaleTxs(now).catch(() => false));
+  jobs.push(sampleWhaleTxs(now).catch((err) => { logErr("whale sample", err); return false; }));
   // GDELT is slow/429-prone: never block a tick on it. It fills
   // lastGoodGdelt in the background and joins the next slow refresh;
   // until then factor 24 runs on its RSS leg, labeled partial.
-  void fetchGdeltTone(now).catch(() => undefined);
+  void fetchGdeltTone(now).catch((err) => logErr("gdelt tone", err));
   await Promise.all(jobs);
 
   const after = Date.now();
-  // Prune again at assembly: even if every slow fetch failed, the sample
-  // handed to the brain contains only txs inside the claimed 90m.
-  pruneWhaleTxs(whaleTxSeen, after);
-  const whaleSampleFresh = whaleLastOkAt != null && after - whaleLastOkAt <= WHALE_SAMPLE_MAX_AGE_MS;
   const whaleSampleMin = whaleSamplingSince ? Math.min(90, (after - whaleSamplingSince) / 60_000) : 0;
   const bigTxs = [...whaleTxSeen.values()].filter((v) => v.btc >= 10);
-  const whale: WhaleData | null = stableLeg?.data || whaleSampleFresh
+  const whale: WhaleData | null = stableLeg?.data || whaleSamplingSince
     ? {
         fetchedAt: after,
+        stableFetchedAt: stableLeg?.data ? stableLeg.at : null,
+        whaleSampledAt: lastWhaleSampleAt || null,
         stableTotalUsd: stableLeg?.data?.totalUsd ?? null,
         stableChg1dPct: stableLeg?.data?.chg1dPct ?? null,
         stableChg7dPct: stableLeg?.data?.chg7dPct ?? null,
-        stableAt: stableLeg?.data ? stableLeg.dataAt : null,
-        // A stale sample (no successful fetch in 15m) understates the
-        // count, so the leg is unavailable rather than a claimed count.
-        whaleCount: whaleSampleFresh ? bigTxs.length : null,
-        whaleLargestBtc: whaleSampleFresh ? (bigTxs.length ? Math.max(...bigTxs.map((v) => v.btc)) : 0) : null,
+        whaleCount: whaleSamplingSince ? bigTxs.length : null,
+        whaleLargestBtc: whaleSamplingSince ? bigTxs.reduce((a, v) => Math.max(a, v.btc), 0) : null,
         whaleSampleMin,
-        whaleLastOkAt,
       }
     : null;
-  const gdeltFresh = lastGoodGdelt && after - lastGoodGdelt.sourceAt <= GDELT_RETENTION_MS
-    ? lastGoodGdelt : null;
+  const gdeltFresh = lastGoodGdelt && after - lastGoodGdelt.at <= 6 * 3600_000 ? lastGoodGdelt : null;
   const news: NewsData | null = gdeltFresh || rssLeg?.data
     ? {
         fetchedAt: after,
+        rssFetchedAt: rssLeg?.data ? rssLeg.at : null,
         gdeltTone: gdeltFresh?.tone ?? null,
-        gdeltAgeMin: gdeltFresh ? Math.max(0, (after - gdeltFresh.sourceAt) / 60_000) : null,
-        gdeltAt: gdeltFresh?.sourceAt ?? null,
-        gdeltFetchedAt: gdeltFresh?.fetchedAt ?? null,
-        gdeltSourceKnown: gdeltFresh?.sourceKnown ?? false,
+        gdeltAgeMin: gdeltFresh ? (after - gdeltFresh.at) / 60_000 : null,
         rssTone: rssLeg?.data?.tone ?? null,
+        rssToneCorrected: rssLeg?.data?.toneCorrected ?? null,
         rssCount3h: rssLeg?.data?.count3h ?? 0,
         rssCountPrior9h: rssLeg?.data?.countPrior9h ?? 0,
-        rssToneCorrected: rssLeg?.data?.toneCorrected ?? null,
-        rssCount3hCorrected: rssLeg?.data?.count3hCorrected ?? 0,
-        rssCountPrior9hCorrected: rssLeg?.data?.countPrior9hCorrected ?? 0,
         rssFeeds: rssLeg?.data?.feeds ?? "",
-        rssAt: rssLeg?.data ? rssLeg.dataAt : null,
       }
     : null;
-  // Retained liquidation data ages honestly: newest-print age is recomputed
-  // at assembly, not frozen at fetch time.
-  const liq = liqLeg?.data
-    ? {
-        ...liqLeg.data,
-        newestAgeMin: liqLeg.data.newestAt != null
-          ? Math.max(0, (after - liqLeg.data.newestAt) / 60_000)
-          : Infinity,
-      }
-    : null;
-  slowCache = { liq, whale, news, fetchedAt: after };
+  slowCache = { liq: liqLeg?.data ?? null, whale, news, fetchedAt: after };
   return slowCache;
 }
 
@@ -957,11 +985,27 @@ async function fetchSlow(): Promise<SlowData> {
 // Book-snapshot history for factor 8's snapshot-diff proxy (and factor 4's
 // imbalance decay). Points are Coinbase near-touch depth readings.
 type BookPoint = { t: number; spot: number; askNear: number; bidNear: number };
-type BookHistory = { prevImbalance: number | null; points: BookPoint[] };
+// Batch 4 shadow 3b genuinely-prior snapshot: a stored book snapshot
+// with a distinct row identity whose taken-at is 45-300s before the
+// brain as-of. The minimum age makes self/near-self comparison
+// impossible by construction (a row stored for this same snapshot
+// carries taken-at ~= as-of, age ~0); the identity check in
+// computeBrain is a second, independent guard. Live factor 4 keeps
+// its existing prevImbalance semantics untouched.
+export const FACTOR4_PRIOR_MIN_AGE_SEC = 45;
+export const FACTOR4_PRIOR_MAX_AGE_SEC = 300;
+type ShadowPriorSnapshot = { id: number; takenAtMs: number; imbalance: number; ageSec: number };
+type BookHistory = {
+  prevImbalance: number | null; prevImbalanceAgeSec: number | null; points: BookPoint[];
+  shadowPrior: ShadowPriorSnapshot | null;
+  currentSnapshotId: number | null;
+};
 
 // ---------- the brain: 29 factors, nothing else ----------
 export type QuietZone = {
   active: boolean;
+  // M8 fail-closed: HMM underflow/unavailable chop forces QUIET/WAIT.
+  failClosed: boolean;
   state: "QUIET" | "ACTIVE";
   cap: number;
   reasons: string[];
@@ -973,302 +1017,319 @@ export type QuietZone = {
   distBps: number;
   distSigma: number;
   chopPct: number | null;
-  /** M8: HMM likelihood underflow — chop unknown, Quiet fail-closed WAIT. */
-  hmmUnderflow: boolean;
   sigma1mPct: number;
   askDir: number | null;
   edgeUncapped: number | null;
   edgeCapped: number | null;
 };
-export const BRAIN_VERSION = BRAIN_ERA;
-export const BRAIN_VERSION_LABEL = BRAIN_ERA_LABEL;
-export type MethodologyShadows = {
-  settlement: {
-    version: string; weight: 0; probUp: number; direction: "UP" | "DOWN";
-    stratum: string; lockedSecs: number; lockedCoverage: number | null;
-    forecastAvg: number; detail: string;
-  } | null;
-  signs: {
-    version: string; weight: 0; probUp: number; direction: "UP" | "DOWN";
-    buyersPctCorrected: number | null; detail: string;
-  } | null;
+// Methodology A era (2026-12-28): M8 fail-closed HMM + L1 exact
+// direction + L2 per-level paper book change live behavior, so new
+// recordings carry a new era tag from the first window recorded
+// after deploy. Prior kronos29/original/extreme-v2 cohorts are
+// preserved separate and never pooled into this headline.
+export const BRAIN_VERSION = "kronos29-methA";
+export const BRAIN_VERSION_LABEL = "29-factor brain · Methodology A era";
+export const PRIOR_BRAIN_VERSION = "kronos29";
+// Recording data-quality floor (K-BUG-03, owner-approved 2026-12-27).
+// Thresholds chosen so a normal healthy window passes with margin
+// (typically 3 fresh constituents, ~350 candles, ~100 of 110.5 base
+// weight available at minute 5) while a degenerate feed cannot record:
+//   fresh constituents (known age <=30s, in the median) >= 2
+//   1m candles >= 60, last candle start <= 360s old (Coinbase's candle
+//     endpoint intermittently serves a ~5m-stale cached response —
+//     observed 306-311s lag on a healthy feed 2026-12-27, fresh on the
+//     next poll — so 360s blocks truly stale candles without blocking
+//     normal cache lag; spot constituents remain <=30s fresh), >= 30 returns in
+//     the last 60 (sigma from real returns, not the 0.0002 floor alone)
+//   available base weight >= 75 of 110.5 total (~68%)
+export const RECORDING_FLOOR = {
+  minFreshConstituents: 2,
+  maxConstituentAgeSec: 30,
+  minCandles: 60,
+  maxCandleAgeSec: 360,
+  minReturns60: 30,
+  minAvailableBaseWeight: 75,
+} as const;
+export const TOTAL_BASE_WEIGHT = FACTORS.reduce((a, f) => a + f[3], 0);
+// K-BUG-05 shadow constants: non-factor-1 base weight total is
+// 110.5 - 14 = 96.5. Coverage = available non-factor-1 base weight /
+// 96.5 at the recording instant. Shadow definition version is tagged
+// on every row; a changed definition gets a new version and a fresh
+// count, never a rewrite of these rows.
+export const TOTAL_NON_F1_WEIGHT = FACTORS.reduce((a, f) => a + (f[0] === 1 ? 0 : f[3]), 0);
+export const COVERAGE_SHADOW_VERSION = "coverage-scaled-v2";
+// Batch 4 shadow identities (2026-12-27): tagged on every row; a
+// changed definition gets a new version and a fresh count, never a
+// rewrite of these rows.
+export const FACTOR16_SHADOW_VERSION = "factor16-shadow-v2";
+export const FACTOR4_COVERAGE_SHADOW_VERSION = "factor4-coverage-shadow-v2";
+// 3b stated floor: shadow available base weight (live available
+// base weight adjusted for shadow factor-4 availability) must reach
+// the same 75-of-110.5 bound as the recording floor, else the
+// shadow is unavailable that window (recorded as such).
+export const FACTOR4_COVERAGE_FLOOR = RECORDING_FLOOR.minAvailableBaseWeight;
+export type CoverageShadow = {
+  // Uncapped shadow UP% (primary paired-Brier series) and the same
+  // read with the live Quiet cap applied (deployment-view secondary).
+  probUp: number; cappedProbUp: number;
+  direction: "UP" | "DOWN"; probDir: number;
+  coverage: number; availableNonF1Weight: number; totalNonF1Weight: number;
+  adjScore: number; scaledAdjScore: number;
+};
+// Batch 4 shadow reads (weight 0, computed after the live
+// probability is final; nothing here feeds back into it). Always an
+// object when a brain exists: available=false carries the exact
+// reason and null probabilities, so recording can store an honest
+// unavailable row instead of inventing or silently skipping.
+export type Batch4Shadow = {
+  available: boolean; unavailableReason: string | null;
+  probUp: number | null; cappedProbUp: number | null;
+  direction: "UP" | "DOWN" | null; probDir: number | null;
+  coverage: number; availableNonF1Weight: number; totalNonF1Weight: number;
+  adjScore: number; shadowAdjScore: number | null;
+};
+export type Factor16Shadow = Batch4Shadow & {
+  factor16Score: number | null; factor16Available: boolean;
+};
+export type Factor4CoverageShadow = Batch4Shadow & {
+  factor4LiveScore: number | null; factor4ShadowScore: number | null;
+  factor4Available: boolean;
+  currentImbalance: number | null;
+  priorSnapshotId: number | null; priorSnapshotTakenAtMs: number | null;
+  priorSnapshotAgeSec: number | null; priorImbalance: number | null;
+  shadowAvailableBaseWeight: number; coverageFloor: number;
+};
+export type DataQuality = {
+  ok: boolean; reasons: string[];
+  freshConstituents: number; candleCount: number;
+  candleAgeSec: number | null; returns60: number;
+  availableBaseWeight: number; totalBaseWeight: number;
 };
 type Brain = {
   factors: FactorOut[];
-  inputProbes: FactorInputProbe[];
   version: string; versionLabel: string;
   // probUp/probDir/flipRisk are the DISPLAYED (capped in Quiet Zone) values;
   // uncapped* preserve the raw 29-factor brain output for shadow grading.
   probUp: number; direction: "UP" | "DOWN"; probDir: number; flipRisk: number;
   uncappedProbUp: number; uncappedProbDir: number; uncappedFlipRisk: number;
   quiet: QuietZone;
-  /** Fix 2: plain-words WAIT + weight-0 shadow would-call (uncapped lean). */
-  wait: { active: boolean; plainReason: string | null; shadowWouldCall: ShadowWouldCall };
-  /** M9/M10 weight-0 shadow reads at this instant (never move the call). */
-  shadows: MethodologyShadows;
   sigma1m: number;
   buyersPct: number | null; sellersPct: number | null;
   weightedScore: number; availableCount: number; staleWarning: string | null;
-  coverage: CoverageGate;
-};
-export type CoverageGate = {
-  ok: boolean;
-  state: "OK" | "WAIT";
-  reasons: string[];
-  availableCount: number;
-  availableWeightPct: number;
-  freshSpots: number;
-  candleCount: number;
-  sigmaKnown: boolean;
-  gateVersion: string;
+  quality: DataQuality;
+  // K-BUG-05 shadow read from the identical inputs (weight 0). Null
+  // only if the shadow computation itself is non-finite — that
+  // degrades the shadow alone, never the live brain.
+  coverageShadow: CoverageShadow | null;
+  // Batch 4 shadows 3a/3b (weight 0; see header). Display + logged
+  // at recording only; never the call.
+  factor16Shadow: Factor16Shadow;
+  factor4CoverageShadow: Factor4CoverageShadow;
+  // Methodology A shadows (weight 0): M9 settlement-shaped and M10
+  // sign-correction reads. Display + logged at recording only.
+  settlementShadow: Batch4Shadow & {
+    forecastAvg: number | null; tauEffSec: number | null;
+    sigmaAvgPct: number | null; driftPctMin: number | null;
+    lockedPrintsEst: number | null; lockedAvgEst: number | null;
+    spreadUsd: number | null;
+  };
+  signcheckShadow: Batch4Shadow & {
+    liveBuyersPct: number | null; correctedBuyersPct: number | null;
+    corrections: { rank: number; liveScore: number | null; correctedScore: number | null }[];
+    rssToneLive: number | null; rssToneCorrected: number | null;
+  };
+  hmmUnderflow: boolean;
 };
 export const QUIET_CAP = 58.0;
+// Shadow definition version for new quiet log rows (K-BUG-25/42):
+// entry-minute cohort reporting + trigger/context reasons. v1 rows
+// stay null, never rewritten.
+export const QUIET_SHADOW_VERSION = "quiet-shadow-v3";
+// Methodology A new shadows (weight 0) + canonical counters + tau tag.
+export const SETTLEMENT_SHADOW_VERSION = "settlement-shadow-v1";
+export const SIGNCHECK_SHADOW_VERSION = "signcheck-shadow-v1";
+export const TAU_SHADOW_VERSION = "tau-shadow-v2";
+export const QUIET_COUNTER_VERSION = "quiet-counters-server-v2-minute-bucket";
+// Fixes 1-6 (2026-12-28): fast-track M10 sign-correction shadow
+// review at n=100 paired (interim). Review-ready is a flag + packet
+// only — NO auto-promote; promotion still needs the 200 paired
+// primary bar beating brain + market after fees + owner approval +
+// a new era.
+export const M10_REVIEW_THRESHOLD = 100;
 
 // Quiet Zone state for the uncapped 29-factor call probability/direction
 // (low-edge depends on the called side's ask + uncapped edge).
 function buildQuiet(args: {
   spot: number; target: number; dist: number; distBps: number; distSigma: number;
   nearTarget: boolean; chop: boolean | null; lowVol: boolean | null;
-  hmmChopPct: number | null; hmmUnderflow?: boolean; sigma1m: number;
+  hmmChopPct: number | null; sigma1m: number;
   direction: "UP" | "DOWN"; uncappedProbDir: number; askDir: number | null;
+  failClosed?: boolean;
 }): QuietZone {
   const { spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol, hmmChopPct, sigma1m } = args;
   const qAsk = args.askDir;
   const edgeUncapped = qAsk != null ? args.uncappedProbDir / 100 - qAsk : null;
-  // H8: low-edge is judged on NET edge after fees.
-  const netEdgeUncapped = qAsk != null ? paperNetEdge(args.uncappedProbDir, qAsk).netEdge : null;
-  const lowEdge = netEdgeUncapped == null ? null : netEdgeUncapped < 0.04;
-  // C5 fail-closed: near target, unknown chop/low-vol caps confidence and
-  // forces NO TRADE instead of failing open. Only known-false on both
-  // clears the near-target cap.
-  const nearUnknown = nearTarget && !(chop === false && lowVol === false)
-    && !(chop === true || lowVol === true);
-  // M8: HMM underflow is fail-closed WAIT regardless of distance — a jump
-  // return is exactly when "no chop" must not be assumed.
-  const hmmUnderflow = args.hmmUnderflow === true;
-  const active =
-    hmmUnderflow ||
+  const lowEdge = edgeUncapped == null ? null : edgeUncapped < 0.04;
+  const failClosed = args.failClosed === true;
+  const active = failClosed ||
     (nearTarget && (chop === true || lowVol === true)) ||
-    nearUnknown ||
     (chop === true && lowVol === true && lowEdge === true);
   const reasons: string[] = [];
-  if (active) {
-    if (nearTarget) reasons.push(`Near target: spot ${fmt$(spot)} is ${fmt$(Math.abs(dist))} (${distBps.toFixed(1)}bp, ${distSigma.toFixed(2)}σ of remaining move) from target ${fmt$(target)}`);
-    if (chop) reasons.push(`Chop: regime HMM chop posterior ${(hmmChopPct ?? 0).toFixed(0)}% (≥45%)`);
-    if (lowVol) reasons.push(`Low volatility: σ1m ${(sigma1m * 100).toFixed(3)}%/min (<0.035%) and 5m vol not expanding`);
-    if (nearUnknown) reasons.push(`Chop/low-vol unknown near target (chop ${chop == null ? "unknown" : chop}, low-vol ${lowVol == null ? "unknown" : lowVol}) — fail-closed cap, NO TRADE`);
-    if (hmmUnderflow) reasons.push("HMM underflow: jump return made every regime likelihood underflow — chop unknown (null, not 0%), Quiet fail-closed WAIT, NO TRADE");
-    if (lowEdge) reasons.push(`Low net edge: uncapped net edge ${((netEdgeUncapped ?? 0) * 100).toFixed(1)}pts after fees vs ${((qAsk ?? 0) * 100).toFixed(1)}¢ ask (<4.0pts required)`);
+  if (failClosed) {
+    reasons.push("Trigger: HMM chop unavailable (likelihood underflow / regime filter could not run) — Quiet fail-closed WAIT (M8); chop is null, never read as no-chop");
+  }
+  if (active && !failClosed) {
+    // Triggering vs contextual (K-BUG-42): only the conditions that
+    // actually activated QUIET are labeled Trigger; other true
+    // conditions are context, never implied causes.
+    const nearPath = nearTarget && (chop === true || lowVol === true);
+    const trig = {
+      near: nearPath,
+      chop: chop === true && (nearPath || (lowVol === true && lowEdge === true)),
+      lowVol: lowVol === true && (nearPath || (chop === true && lowEdge === true)),
+      lowEdge: !nearPath && chop === true && lowVol === true && lowEdge === true,
+    };
+    const tag = (t: boolean) => (t ? "Trigger: " : "Also true (context, not a trigger): ");
+    if (nearTarget) reasons.push(`${tag(trig.near)}Near target: spot ${fmt$(spot)} is ${fmt$(Math.abs(dist))} (${distBps.toFixed(1)}bp, ${distSigma.toFixed(2)}σ of remaining move) from target ${fmt$(target)}`);
+    if (chop) reasons.push(`${tag(trig.chop)}Chop: regime HMM chop posterior ${(hmmChopPct ?? 0).toFixed(0)}% (≥45%)`);
+    if (lowVol) reasons.push(`${tag(trig.lowVol)}Low volatility: σ1m ${(sigma1m * 100).toFixed(3)}%/min (<0.035%) and 5m vol not expanding`);
+    if (lowEdge) reasons.push(`${tag(trig.lowEdge)}Low edge: uncapped gross edge (pre-fee) ${((edgeUncapped ?? 0) * 100).toFixed(2)}pts vs ${((qAsk ?? 0) * 100).toFixed(1)}¢ ask (<4.0pts required)`);
   }
   const probDir = active ? Math.min(args.uncappedProbDir, QUIET_CAP) : args.uncappedProbDir;
   return {
-    active, state: active ? "QUIET" : "ACTIVE", cap: QUIET_CAP, reasons,
+    active, failClosed, state: active ? "QUIET" : "ACTIVE", cap: QUIET_CAP, reasons,
     nearTarget, chop, lowVol, lowEdge,
     distUsd: Math.round(dist * 100) / 100,
     distBps: Math.round(distBps * 10) / 10,
     distSigma: Math.round(distSigma * 100) / 100,
     chopPct: hmmChopPct == null ? null : r1(hmmChopPct),
-    hmmUnderflow,
     sigma1mPct: Math.round(sigma1m * 100 * 1000) / 1000,
     askDir: qAsk, edgeUncapped,
     edgeCapped: qAsk != null ? probDir / 100 - qAsk : null,
   };
 }
 
-// H1 freshness view: stale-but-well-formed payloads are unavailable
-// (weight 0), never LIVE. Source-timestamped legs are age-checked on
-// source time; untimestamped legs on receipt age. Returns a shallow copy;
-// the cached snapshot is never mutated.
-function freshView(snap: Snapshot): { s: Snapshot; freshSpots: number; candleStale: boolean } {
-  const nowMs = Date.now();
-  const legAgeSec = (key: string) => (nowMs - (snap.legs[key]?.completedAt ?? snap.completedAt)) / 1000;
-  const sourceAgeSec = (sourceAt: number | null) =>
-    sourceAt == null ? null : (snap.completedAt - sourceAt) / 1000;
-  const usableSpots = snap.spots.filter((x) =>
-    x.sourceAt != null ? (sourceAgeSec(x.sourceAt) ?? Infinity) <= 60 : legAgeSec("cbTick") <= 30);
-  const candleFresh = (cs: Candle[]) => {
-    if (!cs.length) return false;
-    const endAge = (snap.completedAt - ((cs[cs.length - 1]?.t ?? 0) + 60_000)) / 1000;
-    return endAge <= 180;
-  };
-  const candlesOk = candleFresh(snap.candles);
-  const newestTradeAge = snap.trades.length
-    ? (snap.completedAt - Math.max(...snap.trades.map((t) => t.time))) / 1000 : null;
-  const tapeOk = newestTradeAge != null && newestTradeAge <= 300;
-  const krTapeAge = snap.krakenTrades.some((t) => t.time != null)
-    ? (snap.completedAt - Math.max(...snap.krakenTrades.map((t) => t.time ?? 0))) / 1000 : null;
-  const okxTapeAge = snap.okxTrades.some((t) => t.time != null)
-    ? (snap.completedAt - Math.max(...snap.okxTrades.map((t) => t.time ?? 0))) / 1000 : null;
-  const perpAge = sourceAgeSec(snap.perpSourceAt);
-  const s: Snapshot = {
-    ...snap,
-    spots: usableSpots,
-    spot: usableSpots.length ? median(usableSpots.map((x) => x.price)) : snap.spot,
-    candles: candlesOk ? snap.candles : [],
-    ethCandles: candleFresh(snap.ethCandles) ? snap.ethCandles : [],
-    krakenCandles: candleFresh(snap.krakenCandles) ? snap.krakenCandles : [],
-    book: legAgeSec("cbBook") <= 30 ? snap.book : null,
-    trades: tapeOk ? snap.trades : [],
-    krakenTrades: krTapeAge != null && krTapeAge <= 300 ? snap.krakenTrades : [],
-    okxTrades: okxTapeAge != null && okxTapeAge <= 300 ? snap.okxTrades : [],
-    perp: perpAge == null || perpAge <= 180 ? snap.perp : null,
-    funding: (sourceAgeSec(snap.fundingSourceAt) ?? 0) <= 900 ? snap.funding : null,
-    oiUsd: (sourceAgeSec(snap.oiSourceAt) ?? 0) <= 900 ? snap.oiUsd : null,
-    longShort: (sourceAgeSec(snap.longShortSourceAt) ?? 0) <= 900 ? snap.longShort : null,
-    dvol: (sourceAgeSec(snap.dvolSourceAt) ?? 0) <= 7200 ? snap.dvol : null,
-    askLevels: legAgeSec("kalshiBook") <= 30 ? snap.askLevels : null,
-    kalshiNear: legAgeSec("kalshiBook") <= 30 ? snap.kalshiNear : null,
-  };
-  return { s, freshSpots: usableSpots.length, candleStale: snap.candles.length > 0 && !candlesOk };
-}
-
-function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null): Brain | null {
-  const { s, freshSpots, candleStale } = freshView(snapIn);
+function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Brain | null {
   const prevImbalance = hist.prevImbalance;
   const m = s.market;
-  if (!m || !Number.isFinite(s.spot) || s.spot <= 0) return null;
-  const now = s.completedAt;
-  // M3/M4: no brain for an invalid/expired/future window or bad strike —
-  // a cached snapshot crossing the close must not produce an extreme
-  // "live" probability for a window that is already over.
-  const window = marketWindowOf(m);
-  if (!window || now < window.openMs || now >= window.closeMs) return null;
-  const target = window.floorStrike;
-  const openMs = window.openMs;
-  const closeMs = window.closeMs;
+  // No brain for a non-current window or without a fresh spot
+  // (K-BUG-01/02/04): probUp/direction can never be NaN from here.
+  if (!m || !isFinite(s.spot) || s.spot <= 0 || !isCurrentMarket(m, s.at)) return null;
+  const now = s.at;
+  const target = posOrNull(m.floor_strike) ?? 0;
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
   const minsLeft = Math.max(0, (closeMs - now) / 60_000);
   const spot = s.spot;
   const dist = spot - target;
 
-  const rets = returns(s.candles);
+  const rets = returns(s.candles, now);
   const rets60 = rets.slice(-60);
-  const rawSigma1m = stdev(rets60);
-  // C5: the sigma floor is a prior, not evidence. With too few returns or
-  // a degenerate (near-zero) realized vol, sigma is unknown and the
-  // coverage gate WAITs/caps instead of manufacturing confidence.
-  const sigmaKnown = rets.length >= 20 && rawSigma1m >= 0.00005;
-  const sigma1m = Math.max(rawSigma1m, 0.0002); // log-return vol per minute
+  const sigma1m = Math.max(stdev(rets60), 0.0002); // log-return vol per minute
   const trend15 = s.candles.length > 15
     ? Math.log((s.candles[s.candles.length - 1]?.close ?? spot) / (s.candles[s.candles.length - 16]?.close ?? spot))
     : 0;
 
   const raw = new Map<number, { score: number | null; status: string; detail: string }>();
-  const inputProbes = new Map<number, FactorInputProbe>();
-  // C1: each factor probe carries receivedAt = completion time of the
-  // fetch leg(s) that carried its inputs, and sourceAt = newest source/
-  // data timestamp inside those payloads. Neither is fetch-start, and
-  // slow legs keep their real (older) completion time.
-  type InputStamp = { receivedAt?: number | null; sourceAt?: number | null; data: unknown };
-  const noteInput = (rank: number, input: InputStamp) => {
-    inputProbes.set(rank, {
-      rank,
-      receivedAt: input.receivedAt ?? null,
-      sourceAt: input.sourceAt ?? null,
-      data: input.data,
-    });
-  };
-  const set = (rank: number, score: number | null, status: string, detail: string, input?: InputStamp) => {
-    // M4: a non-finite score is malformed data, not a neutral LIVE factor
-    // (and never a NaN probability defaulting DOWN): UNAVAILABLE weight 0.
-    if (score != null && !Number.isFinite(score)) {
-      raw.set(rank, { score: null, status: "UNAVAILABLE", detail: `${detail} (non-finite score rejected — weight 0)` });
-    } else {
-      raw.set(rank, { score: score == null ? null : clamp(score), status, detail });
+  // Non-finite score -> UNAVAILABLE weight 0, labeled (K-BUG-01 gated
+  // availability half, owner-approved): malformed data never counts as
+  // a live factor and is never replaced with an invented value.
+  const set = (rank: number, score: number | null, status: string, detail: string) => {
+    if (score != null && !isFinite(score)) {
+      raw.set(rank, { score: null, status: "UNAVAILABLE", detail: `${detail} — non-finite score from malformed feed data; weight 0, never invented` });
+      return;
     }
-    if (input) noteInput(rank, input);
+    raw.set(rank, { score: score == null ? null : clamp(score), status, detail });
   };
-  const unavail = (rank: number, detail: string, input?: InputStamp) =>
-    set(rank, null, "UNAVAILABLE", detail, input);
-  const legDone = (key: string): number => s.legs[key]?.completedAt ?? s.completedAt;
-  const recv = (...keys: string[]): number => Math.max(...keys.map(legDone));
-  const srcMax = (...times: Array<number | null | undefined>): number | null => {
-    let max: number | null = null;
-    for (const t of times) if (t != null && Number.isFinite(t) && t > 0 && (max == null || t > max)) max = t;
-    return max;
-  };
-  // A 1m candle stamped t is only fully known at t+60s.
-  const candleSourceAt = (cs: Candle[]): number | null =>
-    cs.length ? (cs[cs.length - 1]?.t ?? 0) + 60_000 : null;
-  const tradeSourceAt = (lastN = s.trades.length): number | null =>
-    srcMax(...s.trades.slice(0, Math.max(0, lastN)).map((t) => t.time));
-  const spotReceivedAt = s.spots.length ? Math.max(...s.spots.map((x) => x.receivedAt)) : recv("cbTick", "krTick", "bsTick", "gmTick");
-  const spotSourceAt = srcMax(...s.spots.map((x) => x.sourceAt));
-  const spotStamp = { receivedAt: spotReceivedAt, sourceAt: spotSourceAt };
-  const spotSamples = s.spots.map((x) => [x.name, x.price, x.sourceAt, x.receivedAt]);
-  const coinbaseTape = s.trades.map((t) => [t.side, t.size, t.price, t.time]);
+  const unavail = (rank: number, detail: string) => set(rank, null, "UNAVAILABLE", detail);
 
   // 1 Settlement-average path: final-60s average vs strike, vol-scaled.
-  // Variance time factor (minutes) of the final-60s average: T - 2/3 for
-  // T ≥ 1 min to close, h³/3 inside the final minute (h = T). Continuous at
-  // T = 1. The tiny floor only guards division by zero at the exact close.
-  const effT = Math.max(minsLeft >= 1 ? minsLeft - 2 / 3 : (minsLeft ** 3) / 3, 1e-9);
+  const effT = Math.max(minsLeft - 2 / 3, 0.04);
   const zSettle = Math.log(spot / target) / (sigma1m * Math.sqrt(effT));
   const pSettle = phi(zSettle);
   set(1, 2 * pSettle - 1, "LIVE",
-    `Spot ${fmt$(spot)} vs target ${fmt$(target)} (${dist >= 0 ? "+" : ""}${fmt$(dist)}), ${minsLeft.toFixed(1)}m left, σ1m ${(sigma1m * 100).toFixed(3)}% → final-60 avg path ${(pSettle * 100).toFixed(1)}% UP`, {
-    receivedAt: Math.max(spotReceivedAt, legDone("cbCand"), legDone("kalshiOpen")),
-    sourceAt: srcMax(spotSourceAt, candleSourceAt(s.candles)),
-    data: { spot, target, openMs, closeMs, sigma1m, spots: spotSamples, candles: s.candles.slice(-60).map((c) => [c.t, c.close]) },
-  });
+    `Spot ${fmt$(spot)} vs target ${fmt$(target)} (${dist >= 0 ? "+" : ""}${fmt$(dist)}), ${minsLeft.toFixed(1)}m left, σ1m ${(sigma1m * 100).toFixed(3)}% → final-60 avg path ${(pSettle * 100).toFixed(1)}% UP`);
 
-  // 2 BRTI constituent divergence
-  const brtiInput = { ...spotStamp, data: { target, spots: spotSamples } };
-  if (s.spots.length >= 3) {
-    const devs = s.spots.map((x) => x.price - spot);
-    const spread = Math.max(...s.spots.map((x) => x.price)) - Math.min(...s.spots.map((x) => x.price));
-    const above = s.spots.filter((x) => x.price >= target).length;
-    const score = clamp((above / s.spots.length - 0.5) * 2 * Math.min(1, Math.abs(dist) / Math.max(spread, 1)) + tanh(mean(devs) / 25) * 0.2);
+  // 2 BRTI constituent divergence — fresh constituents only (K-BUG-04);
+  // stale/unknown-age venues are excluded from the median and this read.
+  const freshSpots = s.spots.filter((x) => x.included);
+  const excludedSpots = s.spots.filter((x) => !x.included);
+  if (freshSpots.length >= 3) {
+    const devs = freshSpots.map((x) => x.price - spot);
+    const spread = Math.max(...freshSpots.map((x) => x.price)) - Math.min(...freshSpots.map((x) => x.price));
+    const above = freshSpots.filter((x) => x.price >= target).length;
+    const score = clamp((above / freshSpots.length - 0.5) * 2 * Math.min(1, Math.abs(dist) / Math.max(spread, 1)) + tanh(mean(devs) / 25) * 0.2);
     set(2, score, "LIVE",
-      `${s.spots.map((x) => `${x.name} ${fmt$(x.price)}`).join(" · ")} — spread ${fmt$(spread)}, ${above}/${s.spots.length} constituents ≥ target`, brtiInput);
-  } else unavail(2, "Fewer than 3 constituent feeds live", brtiInput);
+      `${freshSpots.map((x) => `${x.name} ${fmt$(x.price)}`).join(" · ")} — spread ${fmt$(spread)}, ${above}/${freshSpots.length} fresh constituents ≥ target${excludedSpots.length ? `; excluded ${excludedSpots.map((x) => `${x.name} (${x.excludeReason})`).join(", ")}` : ""}`);
+  } else unavail(2, `Fewer than 3 fresh constituent feeds (${freshSpots.length} fresh${excludedSpots.length ? `; excluded ${excludedSpots.map((x) => `${x.name} (${x.excludeReason})`).join(", ")}` : ""})`);
 
   // 3 Cross-exchange lead-lag: Coinbase vs Kraken 1m return timing
-  const krRets = returns(s.krakenCandles);
-  const leadLagInput = {
-    receivedAt: recv("cbCand", "krCand"),
-    sourceAt: srcMax(candleSourceAt(s.candles), candleSourceAt(s.krakenCandles)),
-    data: {
-      coinbase: s.candles.slice(-25).map((c) => [c.t, c.close]),
-      kraken: s.krakenCandles.slice(-25).map((c) => [c.t, c.close]),
-      sigma1m,
-    },
-  };
+  const krRets = returns(s.krakenCandles, now);
   if (rets.length > 20 && krRets.length > 20) {
     const cb5 = mean(rets.slice(-5)), kr5 = mean(krRets.slice(-5));
     const cb1 = rets[rets.length - 1] ?? 0, kr1 = krRets[krRets.length - 1] ?? 0;
     const lead = (cb1 - kr1) + (cb5 - kr5) * 2;
     set(3, tanh(lead / (sigma1m * 2.5)), "LIVE",
-      `Coinbase vs Kraken 1m/5m return gap ${(lead * 10000).toFixed(1)}bp — ${lead >= 0 ? "Coinbase leading up" : "Coinbase leading down / Kraken ahead"}`, leadLagInput);
-  } else unavail(3, "Cross-exchange candles unavailable", leadLagInput);
+      `Coinbase vs Kraken 1m/5m return gap ${(lead * 10000).toFixed(1)}bp — ${lead >= 0 ? "Coinbase leading up" : "Coinbase leading down / Kraken ahead"}`);
+  } else unavail(3, "Cross-exchange candles unavailable");
+
+  // Book/tape validation honesty (K-BUG-23 + Batch 2): crossed book
+  // and tape age are detected and labeled on the affected factors;
+  // scores and weights are unchanged — rejecting stale/crossed
+  // inputs (unavailable) would move live probabilities, so Batch 2
+  // gates the paper verdict instead (freshnessGate below).
+  const bestBid = s.book?.bids[0]?.[0] ?? null;
+  const bestAsk = s.book?.asks[0]?.[0] ?? null;
+  const bookCrossed = bestBid != null && bestAsk != null && bestBid >= bestAsk;
+  const bookWarn = bookCrossed
+    ? ` — CROSSED BOOK (best bid ${fmt$(bestBid ?? 0)} ≥ best ask ${fmt$(bestAsk ?? 0)}): depth read unreliable; factor score unchanged (brain preserved), paper verdict gated NO TRADE by the Batch 2 freshness gate`
+    : "";
+  const tapeNewest = s.trades.length ? Math.max(...s.trades.map((t) => t.time)) : null;
+  const tapeOldest = s.trades.length ? Math.min(...s.trades.map((t) => t.time)) : null;
+  const tapeAgeSec = tapeNewest != null ? Math.max(0, (now - tapeNewest) / 1000) : null;
+  const tapeSpanSec = tapeNewest != null && tapeOldest != null ? (tapeNewest - tapeOldest) / 1000 : null;
+  const tapeWarn = tapeAgeSec != null && tapeAgeSec > 120
+    ? ` — STALE TAPE (newest print ${Math.floor(tapeAgeSec)}s old): factor score unchanged (brain preserved), paper verdict gated NO TRADE by the Batch 2 freshness gate`
+    : "";
 
   // 4 Order-book imbalance decay
   let imbalance: number | null = null, bidDepth = 0, askDepth = 0;
-  const bookInput = { receivedAt: legDone("cbBook"), sourceAt: null, data: { spot, book: s.book ? { bids: s.book.bids, asks: s.book.asks } : null, prevImbalance } };
   if (s.book) {
     bidDepth = s.book.bids.filter(([p]) => p > spot - 150).reduce((a, [, q]) => a + q, 0);
     askDepth = s.book.asks.filter(([p]) => p < spot + 150).reduce((a, [, q]) => a + q, 0);
     imbalance = bidDepth + askDepth > 0 ? (bidDepth - askDepth) / (bidDepth + askDepth) : 0;
-    const decay = prevImbalance != null ? imbalance - prevImbalance : 0;
-    set(4, clamp(imbalance * 1.4 + decay * 1.2), "LIVE",
-      `Coinbase ±$150 depth bid ${bidDepth.toFixed(2)} / ask ${askDepth.toFixed(2)} BTC, imbalance ${(imbalance * 100).toFixed(1)}%${prevImbalance != null ? `, decay Δ ${(decay * 100).toFixed(1)}pts vs prior snapshot` : " (decay arms after next snapshot)"}`, bookInput);
-  } else unavail(4, "Coinbase book unavailable", bookInput);
+    // prevImbalance age limit (K-BUG-24): decay vs a snapshot older
+    // than 5m (e.g. after downtime) is not decay — term is 0 and
+    // labeled, never compared across hours/days. Fresh-snapshot
+    // behavior is identical to before.
+    const prevAge = hist.prevImbalanceAgeSec;
+    const prevFresh = prevImbalance != null && prevAge != null && prevAge <= 300;
+    const decay = prevFresh ? imbalance - (prevImbalance ?? 0) : 0;
+    set(4, clamp(imbalance * 1.4 + decay * 1.2), bookCrossed ? "PARTIAL" : "LIVE",
+      `Coinbase ±$150 depth bid ${bidDepth.toFixed(2)} / ask ${askDepth.toFixed(2)} BTC, imbalance ${(imbalance * 100).toFixed(1)}%${prevFresh ? `, decay Δ ${(decay * 100).toFixed(1)}pts vs prior snapshot (${prevAge?.toFixed(0)}s ago)` : prevImbalance != null ? ` (prior snapshot ${prevAge != null ? `${Math.floor(prevAge)}s` : "age unknown"} old — decay not applied, K-BUG-24)` : " (decay arms after next snapshot)"}${bookWarn}`);
+  } else unavail(4, "Coinbase book unavailable");
 
-  // 5 VPIN / toxicity: signed volume buckets. M10 verified 2026-12-28:
-  // Coinbase trade side is the MAKER side, so this brain leg reads flow
-  // inverted; the corrected read runs weight-0 shadow only (brain change
-  // needs prospective evidence + owner approval, not a silent sign flip).
+  // M10 sign-correction capture (shadow only): Coinbase trade `side`
+  // is the MAKER side (verified 2026-12-28, official Coinbase docs +
+  // live tape: sell prints upticked 73-6, buy prints downticked
+  // 69-17), so the live reads below are inverted. Live scores are
+  // UNCHANGED by M10; corrected scores are captured here for the
+  // weight-0 signcheck shadow. Kraken/OKX sides are taker side.
+  const correctedScores = new Map<number, number | null>();
+  // 5 VPIN / toxicity: signed volume buckets (Coinbase trade side = taker side,
+  // cross-checked live against Kraken/OKX taker tape)
   let takerBuyVol = 0, takerSellVol = 0;
   for (const t of s.trades) {
     if (t.side === "buy") takerBuyVol += t.size; else takerSellVol += t.size;
   }
   const totVol = takerBuyVol + takerSellVol;
   const flowImb = totVol > 0 ? (takerBuyVol - takerSellVol) / totVol : 0;
-  const tapeInput = { receivedAt: legDone("cbTrades"), sourceAt: tradeSourceAt(), data: { count: s.trades.length, trades: coinbaseTape } };
   if (s.trades.length >= 50) {
     const vpin = Math.abs(flowImb);
-    set(5, clamp(flowImb * (0.6 + vpin)), "LIVE",
-      `VPIN proxy ${vpin.toFixed(2)} over last ${s.trades.length} Coinbase trades; toxic flow ${flowImb >= 0 ? "buy-side" : "sell-side"} ${(Math.abs(flowImb) * 100).toFixed(1)}%`, tapeInput);
-  } else unavail(5, "Trade tape too thin", tapeInput);
+    correctedScores.set(5, clamp(-flowImb * (0.6 + vpin)));
+    set(5, clamp(flowImb * (0.6 + vpin)), tapeWarn ? "PARTIAL" : "LIVE",
+      `VPIN proxy ${vpin.toFixed(2)} over last ${s.trades.length} Coinbase trades${tapeSpanSec != null ? ` spanning ${tapeSpanSec.toFixed(0)}s, newest ${tapeAgeSec?.toFixed(0)}s old` : ""}; toxic flow ${flowImb >= 0 ? "buy-side" : "sell-side"} ${(Math.abs(flowImb) * 100).toFixed(1)}%${tapeWarn}`);
+  } else unavail(5, "Trade tape too thin");
 
   // 6 Target-touch + time-to-flip (barrier approximation)
   const barrier = Math.abs(Math.log(spot / target));
@@ -1277,14 +1338,9 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     : (dist === 0 ? 1 : 0);
   const flipP = dist >= 0 ? 1 - pSettle : pSettle;
   set(6, clamp((dist >= 0 ? 1 : -1) * (1 - touchP) * 0.9 + (2 * pSettle - 1) * 0.4), "LIVE",
-    `P(touch target before close) ${(touchP * 100).toFixed(1)}%, P(final avg flips side) ${(flipP * 100).toFixed(1)}%, ${minsLeft.toFixed(1)}m to flip`, {
-    receivedAt: Math.max(spotReceivedAt, legDone("cbCand")),
-    sourceAt: srcMax(spotSourceAt, candleSourceAt(s.candles)),
-    data: { spot, target, minsLeft, sigma1m },
-  });
+    `P(touch target before close) ${(touchP * 100).toFixed(1)}%, P(final avg flips side) ${(flipP * 100).toFixed(1)}%, ${minsLeft.toFixed(1)}m to flip`);
 
   // 7 Liquidity vacuum / stop-hunt: depth thinness above vs below
-  const vacuumInput = { receivedAt: Math.max(legDone("cbBook"), spotReceivedAt), sourceAt: spotSourceAt, data: { spot, target, book: s.book ? { bids: s.book.bids, asks: s.book.asks } : null } };
   if (s.book) {
     const depthBand = (lo: number, hi: number, side: [number, number][]) =>
       side.filter(([p]) => p >= lo && p <= hi).reduce((a, [, q]) => a + q, 0);
@@ -1292,9 +1348,9 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     const belowThin = depthBand(spot - 100, spot, s.book.bids);
     const vacuum = aboveThin + belowThin > 0 ? (belowThin - aboveThin) / (belowThin + aboveThin) : 0;
     const hunt = clamp(-dist / 120) * 0.3; // stops cluster beyond target
-    set(7, clamp(vacuum * 1.2 + hunt), "LIVE",
-      `Depth next $100: above ${aboveThin.toFixed(2)} / below ${belowThin.toFixed(2)} BTC — ${vacuum > 0.1 ? "vacuum above, path up is thin" : vacuum < -0.1 ? "vacuum below, path down is thin" : "balanced shelves"}`, vacuumInput);
-  } else unavail(7, "Book unavailable for vacuum map", vacuumInput);
+    set(7, clamp(vacuum * 1.2 + hunt), bookCrossed ? "PARTIAL" : "LIVE",
+      `Depth next $100: above ${aboveThin.toFixed(2)} / below ${belowThin.toFixed(2)} BTC — ${vacuum > 0.1 ? "vacuum above, path up is thin" : vacuum < -0.1 ? "vacuum below, path down is thin" : "balanced shelves"}${bookWarn}`);
+  } else unavail(7, "Book unavailable for vacuum map");
 
   // 8 Ask replenishment + cancel ratio — snapshot-diff proxy: repeated
   // Coinbase public book snapshots (near-touch depth within $50 of spot).
@@ -1307,11 +1363,6 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   const spanSec = pts.length >= 2 ? ((pts[pts.length - 1]?.t ?? 0) - (pts[0]?.t ?? 0)) / 1000 : 0;
   const firstPt = pts[0];
   const lastPt = pts[pts.length - 1];
-  const snapDiffInput = {
-    receivedAt: legDone("cbBook"),
-    sourceAt: srcMax(...pts.map((pt) => pt.t)),
-    data: { points: pts.map((p) => [p.t, p.spot, p.askNear, p.bidNear]) },
-  };
   if (pts.length >= 3 && spanSec >= 50 && firstPt && lastPt) {
     const first = firstPt, last = lastPt;
     const askMin = Math.min(...pts.map((p) => p.askNear));
@@ -1329,49 +1380,65 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
       0.65 * tanh(askCancel * 2.2) - 0.65 * tanh(askRepl)
       + 0.35 * tanh(bidRepl) - 0.35 * tanh(bidCancel * 2.2),
     ), "LIVE",
-      `Snapshot-diff proxy (Coinbase book, not a true L3 cancel feed): ${pts.length} snapshots over ${(spanSec / 60).toFixed(1)}m; ask depth ≤$50 from spot ${first.askNear.toFixed(2)}→${last.askNear.toFixed(2)} BTC (min ${askMin.toFixed(2)}), cancel proxy ${(askCancel * 100).toFixed(0)}%, replenishment ${(Math.min(askRepl, 9.99) * 100).toFixed(0)}%; bid depth ${first.bidNear.toFixed(2)}→${last.bidNear.toFixed(2)} BTC. Asks pulled = less resistance (+); sellers refilling = resistance (−)`, snapDiffInput);
+      `Snapshot-diff proxy (Coinbase book, not a true L3 cancel feed): ${pts.length} snapshots over ${(spanSec / 60).toFixed(1)}m; ask depth ≤$50 from spot ${first.askNear.toFixed(2)}→${last.askNear.toFixed(2)} BTC (min ${askMin.toFixed(2)}), cancel proxy ${(askCancel * 100).toFixed(0)}%, replenishment ${(Math.min(askRepl, 9.99) * 100).toFixed(0)}%; bid depth ${first.bidNear.toFixed(2)}→${last.bidNear.toFixed(2)} BTC. Asks pulled = less resistance (+); sellers refilling = resistance (−)`);
   } else {
     set(8, null, "UNAVAILABLE",
-      `Snapshot-diff proxy arming: ${pts.length} book snapshot${pts.length === 1 ? "" : "s"} spanning ${spanSec.toFixed(0)}s; needs ≥3 over ≥50s (1-minute capture running). Not a true L3 cancel feed. Weight 0 until armed, never invented.`, snapDiffInput);
+      `Snapshot-diff proxy arming: ${pts.length} book snapshot${pts.length === 1 ? "" : "s"} spanning ${spanSec.toFixed(0)}s; needs ≥3 over ≥50s (1-minute capture running). Not a true L3 cancel feed. Weight 0 until armed, never invented.`);
   }
 
-  // 9 Feed latency / stale detector (quality gate, score 0 = pure dilution)
+  // 9 Feed latency / stale detector (quality gate, score 0 = pure dilution).
+  // Frozen definition/threshold unchanged (known age >30s = stale, 0.7
+  // pull below); K-BUG-04 only makes every constituent's age visible —
+  // Kraken now age-bound via last trade, Gemini unknown-age excluded
+  // from the median and labeled here (unknown alone never fires the
+  // pull, or it would fire permanently).
   const ages = s.spots.map((x) => x.ageSec).filter((a): a is number => a != null);
   const maxAge = ages.length ? Math.max(...ages) : null;
   const stale = maxAge != null && maxAge > 30;
+  const ageList = s.spots.map((x) => `${x.name} ${x.ageSec != null ? `${Math.floor(x.ageSec)}s` : "age unknown"}${x.included ? "" : " (excluded)"}`).join(" · ");
   set(9, 0, stale ? "STALE" : "LIVE",
-    maxAge != null ? `Freshest constituent ages checked; oldest ${maxAge.toFixed(0)}s${stale ? " — STALE, confidence diluted" : " — feeds fresh"}` : "Constituent timestamps partial; gate neutral", {
-    ...spotStamp,
-    data: { maxAge, spots: s.spots.map((x) => [x.name, x.price, x.ageSec, x.sourceAt, x.receivedAt]) },
-  });
+    `${ageList}${stale ? " — STALE constituent excluded from median, confidence diluted" : " — included constituents fresh"}`);
 
   let hmmChopPct: number | null = null;
   let hmmUnderflow = false;
-  // 10 Regime-switch HMM (3-state Gaussian forward filter on 1m returns).
-  // M8: likelihood underflow => posterior UNKNOWN (chop null, factor
-  // UNAVAILABLE weight 0) and Quiet fail-closed WAIT — never chop 0%.
-  {
-    const hmm = hmmPosterior(rets, sigma1m);
-    if (hmm.ok) {
-      hmmChopPct = hmm.chopPct;
-      set(10, clamp(hmm.pUp - hmm.pDown), "LIVE",
-        `HMM posterior — trend-up ${(hmm.pUp * 100).toFixed(0)}%, chop ${(hmm.pChop * 100).toFixed(0)}%, trend-down ${(hmm.pDown * 100).toFixed(0)}%`, {
-        receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
-        data: { returns: rets.slice(-90) },
-      });
-    } else if (hmm.reason === "underflow" || hmm.reason === "non-finite") {
-      hmmUnderflow = hmm.reason === "underflow";
-      unavail(10, hmmUnderflow
-        ? "HMM underflow: jump return vs floored sigma made every regime likelihood underflow to 0 — posterior unknown (chop null, not 0%), weight 0, Quiet fail-closed WAIT."
-        : "HMM inputs non-finite — posterior unknown, weight 0.", {
-        receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
-        data: { returns: rets.slice(-90), hmmReason: hmm.reason },
-      });
-    } else unavail(10, "Not enough 1m returns for regime filter", {
-      receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
-      data: { returns: rets.slice(-60) },
-    });
-  }
+  // 10 Regime-switch HMM (3-state Gaussian forward filter on 1m returns)
+  if (rets.length >= 60) {
+    const mu = Math.max(stdev(rets60) * 0.55, 0.0002);
+    const states = [
+      { mean: -mu, sd: sigma1m * 1.25 },
+      { mean: 0, sd: sigma1m * 0.7 },
+      { mean: mu, sd: sigma1m * 1.25 },
+    ];
+    let post = [1 / 3, 1 / 3, 1 / 3];
+    const trans = [[0.92, 0.06, 0.02], [0.05, 0.9, 0.05], [0.02, 0.06, 0.92]];
+    for (const r of rets.slice(-90)) {
+      const prior = [0, 1, 2].map((j) => post.reduce((a, p, i) => a + p * (trans[i]?.[j] ?? 0), 0));
+      const like = states.map((st) => Math.exp(-((r - st.mean) ** 2) / (2 * st.sd ** 2)) / st.sd);
+      const un = prior.map((p, j) => p * (like[j] ?? 0));
+      const sum = un.reduce((a, b) => a + b, 0);
+      // M8 fail-closed (Methodology A): a jump return can underflow
+      // every Gaussian likelihood to ~0. The old `sum || 1` fallback
+      // produced an all-zero posterior read as chop 0% (no chop)
+      // exactly when a jump happened — fail-open. Now underflow (or
+      // any non-finite/zero normalization) makes factor 10
+      // UNAVAILABLE weight 0, chop null, and Quiet fail-closed WAIT.
+      if (!isFinite(sum) || sum <= 0 || un.some((v) => !isFinite(v))) {
+        hmmUnderflow = true;
+        break;
+      }
+      post = un.map((v) => v / sum);
+    }
+    if (hmmUnderflow || post.some((v) => !isFinite(v))) {
+      hmmUnderflow = true;
+      hmmChopPct = null;
+      unavail(10, "Regime HMM likelihood underflow on a jump return — posterior unavailable, chop null (never read as 0% no-chop); Quiet fail-closed WAIT (M8). Weight 0, renormalized, never invented.");
+    } else {
+      const [pDown = 0, pChop = 0, pUp = 0] = post;
+      hmmChopPct = pChop * 100;
+      set(10, clamp(pUp - pDown), "LIVE",
+        `HMM posterior — trend-up ${(pUp * 100).toFixed(0)}%, chop ${(pChop * 100).toFixed(0)}%, trend-down ${(pDown * 100).toFixed(0)}%`);
+    }
+  } else unavail(10, "Not enough 1m returns for regime filter");
 
   // 11 Liquidation cascade — OKX public liquidation orders (keyless,
   // BTC-USDT swap only = partial coverage, labeled). Long liquidations are
@@ -1379,97 +1446,84 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   // scales with total notional so a quiet tape reads near-neutral, and a
   // stale newest print decays the score. Fetch failure → weight 0.
   const liq = slow?.liq ?? null;
-  const liqAgeTxt = liq ? (isFinite(liq.newestAgeMin) ? `${liq.newestAgeMin.toFixed(0)}m ago` : "none in the latest batch") : "";
-  const liqInput = {
-    receivedAt: liq?.fetchedAt ?? null, sourceAt: liq?.newestAt ?? null,
-    data: liq ? {
-      fetchedAt: liq.fetchedAt, longUsd: liq.longUsd, shortUsd: liq.shortUsd, count: liq.count,
-      newestAt: liq.newestAt, newestAgeMin: liq.newestAgeMin, spanMin: liq.spanMin,
-    } : { liquidations: null },
-  };
   if (liq && liq.newestAgeMin > 75) {
     // Batch feed too stale to speak for the last-60m window — weight 0
     // rather than presenting old liquidations as a current cascade.
-    unavail(11, `OKX liquidation feed stale: newest print: ${liqAgeTxt}, outside the last-60m score window. Weight 0 until it refreshes, never invented.`, liqInput);
+    unavail(11, `OKX liquidation feed stale: newest print ${liq.newestAgeMin.toFixed(0)}m ago, outside the last-60m score window. Weight 0 until it refreshes, never invented.`);
   } else if (liq) {
     const total = liq.longUsd + liq.shortUsd;
     const imb = total > 0 ? (liq.shortUsd - liq.longUsd) / total : 0;
     const ageDecay = liq.newestAgeMin > 30 ? 0.7 : 1;
+    // Batch 2 slow-leg age honesty (detail only, score unchanged):
+    // ages are aged forward from the leg's fetch instant to the
+    // brain as-of, never frozen at fetch time after a cache gap.
+    const liqDataAgeMin = Math.max(0, (now - liq.fetchedAt) / 60_000);
+    const liqNewestEffMin = liq.newestAgeMin + liqDataAgeMin;
     set(11, clamp(imb * 1.3) * tanh(total / 800_000) * ageDecay, "LIVE",
-      `OKX-only liquidation orders, last 60m (partial coverage, other venues not included): long $${(liq.longUsd / 1000).toFixed(0)}k vs short $${(liq.shortUsd / 1000).toFixed(0)}k liquidated, ${liq.count} orders in window, newest: ${liqAgeTxt} (batch feed, fetched ${Math.max(0, (now - liq.fetchedAt) / 60_000).toFixed(0)}m ago${now - liq.fetchedAt > 4 * 60_000 ? ", retained last-good" : ""}). Long liqs = forced selling (−), short liqs = forced buying (+); quiet tape scales toward 0`, liqInput);
+      `OKX-only liquidation orders, last 60m (partial coverage, other venues not included): long $${(liq.longUsd / 1000).toFixed(0)}k vs short $${(liq.shortUsd / 1000).toFixed(0)}k liquidated, ${liq.count} orders in window, newest ${isFinite(liqNewestEffMin) ? liqNewestEffMin.toFixed(0) + "m ago" : "n/a"} at read time (leg fetched ${liqDataAgeMin.toFixed(0)}m ago; batch feed, refreshed ~3m). Long liqs = forced selling (−), short liqs = forced buying (+); quiet tape scales toward 0`);
   } else {
-    unavail(11, "OKX public liquidation-orders fetch failed this refresh. Weight 0, never invented.", liqInput);
+    unavail(11, "OKX public liquidation-orders fetch failed this refresh. Weight 0, never invented.");
   }
 
   // 12 Perp basis divergence
-  const perpInput = { receivedAt: Math.max(legDone("okxTick"), spotReceivedAt), sourceAt: srcMax(s.perpSourceAt, spotSourceAt), data: { perp: s.perp, spot } };
   if (s.perp) {
     const basisBps = ((s.perp - spot) / spot) * 10000;
     set(12, clamp(tanh(basisBps / 6) * 0.85), "LIVE",
-      `OKX perp ${fmt$(s.perp)} vs spot median ${fmt$(spot)} — basis ${basisBps >= 0 ? "+" : ""}${basisBps.toFixed(1)}bp`, perpInput);
-  } else unavail(12, "OKX perp unavailable", perpInput);
+      `OKX perp ${fmt$(s.perp)} vs spot median ${fmt$(spot)} — basis ${basisBps >= 0 ? "+" : ""}${basisBps.toFixed(1)}bp`);
+  } else unavail(12, "OKX perp unavailable");
 
   // 13 CVD / footprint / absorption
-  const cvdInput = {
-    receivedAt: recv("cbTrades", "cbCand"),
-    sourceAt: srcMax(tradeSourceAt(), candleSourceAt(s.candles)),
-    data: { trades: coinbaseTape, candles: s.candles.slice(-6).map((c) => [c.t, c.close]), sigma1m },
-  };
   if (s.trades.length >= 50 && s.candles.length > 6) {
     const pxMove = Math.log(spot / (s.candles[s.candles.length - 6]?.close ?? spot));
     const absorption = Math.abs(flowImb) > 0.25 && Math.abs(pxMove) < sigma1m * 0.7
       ? -Math.sign(flowImb) * 0.45 : 0;
+    correctedScores.set(13, clamp(-flowImb * 1.1 - absorption + tanh(pxMove / (sigma1m * 2)) * 0.3));
     set(13, clamp(flowImb * 1.1 + absorption + tanh(pxMove / (sigma1m * 2)) * 0.3), "LIVE",
-      `CVD imbalance ${(flowImb * 100).toFixed(1)}% vs 5m price move ${(pxMove * 100).toFixed(3)}%${absorption ? " — absorption: heavy flow, no progress, fade it" : ""}`, cvdInput);
-  } else unavail(13, "Trade tape unavailable", cvdInput);
+      `CVD imbalance ${(flowImb * 100).toFixed(1)}% vs 5m price move ${(pxMove * 100).toFixed(3)}%${absorption ? " — absorption: heavy flow, no progress, fade it" : ""}`);
+  } else unavail(13, "Trade tape unavailable");
 
   let vol5m: number | null = null;
   // 14 Vol term structure + jump risk
-  const volInput = {
-    receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
-    data: { rets60, rets15: rets.slice(-15), trend15 },
-  };
   if (rets.length >= 60) {
     const v5 = stdev(rets.slice(-5)), v15 = stdev(rets.slice(-15)), v60 = sigma1m;
     vol5m = v5;
     const jump = Math.max(...rets.slice(-15).map(Math.abs)) / Math.max(v60, 1e-6);
     const expansion = v5 / Math.max(v60, 1e-6) - 1;
     set(14, clamp(Math.sign(trend15) * tanh(expansion) * 0.7 + (jump > 3.5 ? -Math.sign(rets[rets.length - 1] ?? 0) * 0.3 : 0)), "LIVE",
-      `Realized vol 5m ${(v5 * 100).toFixed(3)}% / 15m ${(v15 * 100).toFixed(3)}% / 60m ${(v60 * 100).toFixed(3)}% per min; jump ratio ${jump.toFixed(1)}×${jump > 3.5 ? " — jump risk live" : ""}`, volInput);
-  } else unavail(14, "Not enough returns for vol term", volInput);
+      `Realized vol 5m ${(v5 * 100).toFixed(3)}% / 15m ${(v15 * 100).toFixed(3)}% / 60m ${(v60 * 100).toFixed(3)}% per min; jump ratio ${jump.toFixed(1)}×${jump > 3.5 ? " — jump risk live" : ""}`);
+  } else unavail(14, "Not enough returns for vol term");
 
-  // 15 Final-minute pressure — arms at T-60s only
-  const finalMinuteInput = {
-    receivedAt: recv("cbTrades", "cbBook"), sourceAt: tradeSourceAt(100),
-    data: { minsLeft, imbalance, trades: s.trades.slice(0, 100).map((t) => [t.side, t.size, t.time]) },
-  };
-  if (minsLeft <= 1.0 && s.book && s.trades.length >= 30) {
+  // 15 Final-minute pressure — arms at T-90s (minsLeft <= 1.5).
+  // Label corrected to match the frozen threshold (K-BUG-21,
+  // label-only half; changing the threshold itself is gated and
+  // would move live probabilities — not done without evidence +
+  // owner approval). Minute-5 recorded call unaffected either way.
+  if (minsLeft <= 1.5 && s.book && s.trades.length >= 30) {
     const recent = s.trades.slice(0, 100);
     let b = 0, sl = 0;
     for (const t of recent) { if (t.side === "buy") b += t.size; else sl += t.size; }
     const pImb = b + sl > 0 ? (b - sl) / (b + sl) : 0;
-    set(15, clamp(pImb * 1.3 + (imbalance ?? 0) * 0.6), "LIVE",
-      `Final-minute tape imbalance ${(pImb * 100).toFixed(1)}% into settlement average`, finalMinuteInput);
+    correctedScores.set(15, clamp(-pImb * 1.3 + (imbalance ?? 0) * 0.6));
+    set(15, clamp(pImb * 1.3 + (imbalance ?? 0) * 0.6), tapeWarn || bookCrossed ? "PARTIAL" : "LIVE",
+      `Final-minute tape imbalance ${(pImb * 100).toFixed(1)}% into settlement average${tapeAgeSec != null ? ` (newest print ${tapeAgeSec.toFixed(0)}s old)` : ""}${tapeWarn}${bookWarn}`);
   } else {
-    set(15, null, "NOT YET", `Arms at T-60s (${minsLeft.toFixed(1)}m left). Weight 0 until the settlement minute — at minute 5 this factor is honestly silent.`, finalMinuteInput);
+    set(15, null, "NOT YET", `Arms at T-90s (${minsLeft.toFixed(1)}m left). Weight 0 until then — at minute 5 this factor is honestly silent.`);
   }
 
-  // 16 Prediction-market gap: Kalshi implied vs settlement-path fair
-  const quotes16 = kalshiQuotesOf(m);
-  const yesAsk = quotes16.yesAsk, yesBid = quotes16.yesBid;
-  const marketGapInput = {
-    receivedAt: Math.max(legDone("kalshiOpen"), spotReceivedAt, legDone("cbCand")),
-    sourceAt: srcMax(spotSourceAt, candleSourceAt(s.candles)),
-    data: { yesAsk: m.yes_ask_dollars, yesBid: m.yes_bid_dollars, spot, target, sigma1m, minsLeft },
-  };
-  if (quotes16.crossed) {
-    unavail(16, `Kalshi quotes crossed/locked (${quotes16.reason}) — rejected, weight 0, never averaged into a gap.`, marketGapInput);
-  } else if (yesAsk != null) {
-    const implied = yesBid != null ? (yesAsk + yesBid) / 2 : yesAsk;
+  // 16 Prediction-market gap: Kalshi implied vs settlement-path fair.
+  // Crossed-quote honesty (K-BUG-22 + Batch 2): bid >= ask is
+  // labeled in the detail; making the factor UNAVAILABLE on crossed
+  // quotes would move live probabilities, so Batch 2 gates the
+  // paper verdict instead. (The shadow Brier comparator already
+  // rejects crossed quotes.)
+  const yesAsk = posOrNull(m.yes_ask_dollars), yesBid = posOrNull(m.yes_bid_dollars);
+  if (yesAsk != null && yesAsk < 1) {
+    const implied = yesBid != null && yesBid < 1 ? (yesAsk + yesBid) / 2 : yesAsk;
     const gap = implied - pSettle;
-    set(16, clamp(gap * 3.2), "LIVE",
-      `Kalshi implied UP ${(implied * 100).toFixed(1)}% (bid ${yesBid != null ? (yesBid * 100).toFixed(1) : "—"} / ask ${(yesAsk * 100).toFixed(1)}) vs settlement-path fair ${(pSettle * 100).toFixed(1)}% — gap ${gap >= 0 ? "+" : ""}${(gap * 100).toFixed(1)}pts`, marketGapInput);
-  } else unavail(16, "Kalshi quote unavailable", marketGapInput);
+    const crossed = yesBid != null && yesBid >= yesAsk;
+    set(16, clamp(gap * 3.2), crossed ? "PARTIAL" : "LIVE",
+      `Imports Kalshi market price (not market-blind): Kalshi implied UP ${(implied * 100).toFixed(1)}% (bid ${yesBid != null ? (yesBid * 100).toFixed(1) : "n/a"} / ask ${(yesAsk * 100).toFixed(1)}) vs settlement-path fair ${(pSettle * 100).toFixed(1)}% — gap ${gap >= 0 ? "+" : ""}${(gap * 100).toFixed(1)}pts${crossed ? " — CROSSED QUOTE (bid ≥ ask): implied is unreliable; factor score unchanged (brain preserved), paper verdict gated NO TRADE by the Batch 2 freshness gate" : ""}`);
+  } else unavail(16, "Kalshi quote unavailable — this factor imports the Kalshi market price, so without a quote it is weight 0 (brain is not market-blind when it is live)");
 
   // 17 Taker ratio by exchange
   const ratios: { name: string; buyPct: number }[] = [];
@@ -1480,27 +1534,16 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   const okB = s.okxTrades.filter((t) => t.side === "buy").reduce((a, t) => a + t.size, 0);
   const okS = s.okxTrades.filter((t) => t.side === "sell").reduce((a, t) => a + t.size, 0);
   if (okB + okS > 0) ratios.push({ name: "OKX perp", buyPct: okB / (okB + okS) });
-  const takerInput = {
-    receivedAt: recv("cbTrades", "krTrades", "okxTrades"),
-    sourceAt: srcMax(tradeSourceAt(), srcMax(...s.krakenTrades.map((t) => t.time)), srcMax(...s.okxTrades.map((t) => t.time))),
-    data: {
-      coinbase: coinbaseTape,
-      kraken: s.krakenTrades.map((t) => [t.side, t.size]),
-      okx: s.okxTrades.map((t) => [t.side, t.size]),
-    },
-  };
   if (ratios.length) {
     const avgBuy = mean(ratios.map((r) => r.buyPct));
+    const correctedRatios = ratios.map((r) =>
+      r.name === "Coinbase" ? { ...r, buyPct: 1 - r.buyPct } : r);
+    correctedScores.set(17, clamp((mean(correctedRatios.map((r) => r.buyPct)) - 0.5) * 2.4));
     set(17, clamp((avgBuy - 0.5) * 2.4), "LIVE",
-      ratios.map((r) => `${r.name} taker-buy ${(r.buyPct * 100).toFixed(1)}%`).join(" · "), takerInput);
-  } else unavail(17, "No taker tape available", takerInput);
+      ratios.map((r) => `${r.name} taker-buy ${(r.buyPct * 100).toFixed(1)}%`).join(" · "));
+  } else unavail(17, "No taker tape available");
 
   // 18 Volume profile migration
-  const volumeInput = {
-    receivedAt: Math.max(legDone("cbCand"), spotReceivedAt),
-    sourceAt: srcMax(candleSourceAt(s.candles), spotSourceAt),
-    data: { candles: s.candles.slice(-240).map((c) => [c.t, c.close, c.vol]), spot },
-  };
   if (s.candles.length >= 180) {
     const poc = (cs: Candle[]) => {
       const buckets = new Map<number, number>();
@@ -1516,23 +1559,18 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     const pocPrior = poc(s.candles.slice(-240, -60));
     const mig = pocRecent - pocPrior;
     set(18, clamp(tanh(mig / 150) * 0.8 + tanh((spot - pocRecent) / 200) * 0.3), "LIVE",
-      `POC migrated ${fmt$(pocPrior)} → ${fmt$(pocRecent)} (${mig >= 0 ? "+" : ""}${fmt$(mig)}); spot ${spot >= pocRecent ? "above" : "below"} value`, volumeInput);
-  } else unavail(18, "Not enough candles for volume profile", volumeInput);
+      `POC migrated ${fmt$(pocPrior)} → ${fmt$(pocRecent)} (${mig >= 0 ? "+" : ""}${fmt$(mig)}); spot ${spot >= pocRecent ? "above" : "below"} value`);
+  } else unavail(18, "Not enough candles for volume profile");
 
   // 19 Anchored VWAP deviation (anchored at window open; session fallback)
   const windowCandles = s.candles.filter((c) => c.t >= openMs - 60_000);
   const anchorSet = windowCandles.length >= 2 ? windowCandles : s.candles.slice(-60);
-  const vwapInput = {
-    receivedAt: Math.max(legDone("cbCand"), spotReceivedAt),
-    sourceAt: srcMax(candleSourceAt(anchorSet), spotSourceAt),
-    data: { openMs, windowCount: windowCandles.length, anchor: anchorSet.map((c) => [c.t, c.close, c.vol]), spot },
-  };
   if (anchorSet.length >= 2) {
     const vwap = anchorSet.reduce((a, c) => a + c.close * c.vol, 0) / Math.max(anchorSet.reduce((a, c) => a + c.vol, 0), 1e-9);
     const devBps = ((spot - vwap) / vwap) * 10000;
     set(19, clamp(tanh(devBps / 18) * 0.75), "LIVE",
-      `Anchored VWAP ${fmt$(vwap)} (${windowCandles.length >= 2 ? "window anchor" : "60m anchor"}), spot deviation ${devBps >= 0 ? "+" : ""}${devBps.toFixed(1)}bp`, vwapInput);
-  } else unavail(19, "VWAP anchor unavailable", vwapInput);
+      `Anchored VWAP ${fmt$(vwap)} (${windowCandles.length >= 2 ? "window anchor" : "60m anchor"}), spot deviation ${devBps >= 0 ? "+" : ""}${devBps.toFixed(1)}bp`);
+  } else unavail(19, "VWAP anchor unavailable");
 
   // 20 Correlation break (BTC vs ETH 1m)
   const ethByT = new Map(s.ethCandles.map((c) => [c.t, c.close]));
@@ -1543,32 +1581,27 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     const e0 = ethByT.get(c0.t), e1 = ethByT.get(c1.t);
     if (e0 && e1) { alignedA.push(Math.log(c1.close / c0.close)); alignedB.push(Math.log(e1 / e0)); }
   }
-  const correlationInput = {
-    receivedAt: recv("cbCand", "ethCand"),
-    sourceAt: srcMax(candleSourceAt(s.candles), candleSourceAt(s.ethCandles)),
-    data: {
-      btc: s.candles.slice(-61).map((c) => [c.t, c.close]),
-      eth: s.ethCandles.slice(-61).map((c) => [c.t, c.close]),
-      trend15, sigma1m,
-    },
-  };
   if (alignedA.length >= 60) {
     const a = alignedA.slice(-60), b = alignedB.slice(-60);
     const ma = mean(a), mb = mean(b);
     const cov = mean(a.map((v, i) => (v - ma) * ((b[i] ?? 0) - mb)));
     const corr = cov / Math.max(stdev(a) * stdev(b), 1e-12);
     set(20, clamp(Math.sign(trend15) * (1 - Math.abs(corr)) * 0.8 + tanh(trend15 / (sigma1m * 4)) * Math.abs(corr) * 0.3), "LIVE",
-      `BTC–ETH 60m correlation ${corr.toFixed(2)}${Math.abs(corr) < 0.45 ? " — correlation break, BTC moving on its own flow" : " — moving with the complex"}`, correlationInput);
-  } else unavail(20, "ETH candles unavailable", correlationInput);
+      `BTC–ETH 60m correlation ${corr.toFixed(2)}${Math.abs(corr) < 0.45 ? " — correlation break, BTC moving on its own flow" : " — moving with the complex"}`);
+  } else unavail(20, "ETH candles unavailable");
 
-  // 21 Funding / OI / long-short (borrow unavailable subpart)
-  const positioningInput = { receivedAt: recv("okxFund", "okxOi", "okxLs"), sourceAt: srcMax(s.fundingSourceAt, s.oiSourceAt, s.longShortSourceAt), data: { funding: s.funding, longShort: s.longShort, oiUsd: s.oiUsd } };
+  // 21 Funding / OI / long-short (borrow unavailable subpart).
+  // Partial-leg honesty (K-BUG-20): one leg missing scores the other
+  // at full renormalized weight — labeled PARTIAL, score/weight
+  // unchanged; proportional-weight or unavailable-on-partial is a
+  // live-probability change gated on shadow evidence + approval.
   if (s.funding != null || s.longShort != null) {
     const fundScore = s.funding != null ? -tanh(s.funding / 0.0003) * 0.5 : 0;
     const lsScore = s.longShort != null ? -tanh((s.longShort - 1.15) / 0.45) * 0.6 : 0;
-    set(21, clamp(fundScore + lsScore), "LIVE",
-      `OKX funding ${s.funding != null ? (s.funding * 100).toFixed(4) + "%" : "n/a"}, long/short ${s.longShort?.toFixed(2) ?? "n/a"}, OI ${s.oiUsd ? "$" + (s.oiUsd / 1e9).toFixed(2) + "B" : "n/a"}; borrow rate unavailable (subpart weight 0)`, positioningInput);
-  } else unavail(21, "OKX positioning unavailable", positioningInput);
+    const partial21 = s.funding == null || s.longShort == null;
+    set(21, clamp(fundScore + lsScore), partial21 ? "PARTIAL" : "LIVE",
+      `OKX funding ${s.funding != null ? (s.funding * 100).toFixed(4) + "%" : "n/a"}, long/short ${s.longShort?.toFixed(2) ?? "n/a"}, OI ${s.oiUsd ? "$" + (s.oiUsd / 1e9).toFixed(2) + "B" : "n/a"}; borrow rate unavailable (subpart weight 0)${partial21 ? " — PARTIAL: one leg missing, surviving leg runs at full renormalized weight (K-BUG-20; proportional weight gated pending evidence + approval)" : ""}`);
+  } else unavail(21, "OKX positioning unavailable");
 
   // 22 Whale / stablecoin flows — two honestly-labeled keyless legs.
   // Directional leg: DeFiLlama total USD-stablecoin supply change (mint/
@@ -1577,45 +1610,34 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   // direction unlabeled) scales magnitude only, never sign. Either leg
   // alone runs labeled partial; both down → weight 0.
   const whale = slow?.whale ?? null;
-  const whaleInput = {
-    receivedAt: whale?.fetchedAt ?? null, sourceAt: null,
-    data: whale ? {
-      fetchedAt: whale.fetchedAt, stableTotalUsd: whale.stableTotalUsd,
-      stableChg1dPct: whale.stableChg1dPct, stableChg7dPct: whale.stableChg7dPct,
-      whaleCount: whale.whaleCount, whaleLargestBtc: whale.whaleLargestBtc,
-      whaleSampleMin: whale.whaleSampleMin, stableAt: whale.stableAt,
-      whaleLastOkAt: whale.whaleLastOkAt,
-    } : { whale: null },
-  };
-  // M7: whale-only data has no sign (magnitude scaler only) and zero data
-  // is not a LIVE 0 — both are UNAVAILABLE weight 0 (standing rule).
-  if (whale && whaleFactorAvailable(whale)) {
+  if (whale && (whale.stableChg1dPct != null || whale.whaleCount != null)) {
     const whaleBoost = whale.whaleCount != null
       ? clamp(0.8 + Math.min(whale.whaleCount, 8) * 0.05, 0.8, 1.2)
       : 1;
     const stableScore = whale.stableChg1dPct != null
       ? tanh(whale.stableChg1dPct / 0.2) * 0.7 + tanh((whale.stableChg7dPct ?? 0) / 0.5) * 0.3
       : 0;
-    const stableAgeMin = whale.stableAt != null ? Math.max(0, (now - whale.stableAt) / 60_000) : null;
+    // Batch 2 per-leg ages at read time (detail only, score unchanged).
+    const stableAgeMin = whale.stableFetchedAt != null ? Math.max(0, (now - whale.stableFetchedAt) / 60_000) : null;
+    const whaleSampleAgeMin = whale.whaleSampledAt != null ? Math.max(0, (now - whale.whaleSampledAt) / 60_000) : null;
     const stablePart = whale.stableTotalUsd != null
-      ? `Stablecoin supply (DeFiLlama, all USD-pegged, fetched ${stableAgeMin?.toFixed(0) ?? "?"}m ago${stableAgeMin != null && stableAgeMin > 15 ? ", retained last-good" : ""}) $${(whale.stableTotalUsd / 1e9).toFixed(1)}B, ${(whale.stableChg1dPct ?? 0) >= 0 ? "+" : ""}${(whale.stableChg1dPct ?? 0).toFixed(2)}% 1d / ${(whale.stableChg7dPct ?? 0) >= 0 ? "+" : ""}${(whale.stableChg7dPct ?? 0).toFixed(2)}% 7d — mint/burn dry-powder proxy (up = +)`
+      ? `Stablecoin supply (DeFiLlama, all USD-pegged, leg fetched ${stableAgeMin != null ? stableAgeMin.toFixed(0) + "m ago" : "age unknown"}) $${(whale.stableTotalUsd / 1e9).toFixed(1)}B, ${(whale.stableChg1dPct ?? 0) >= 0 ? "+" : ""}${(whale.stableChg1dPct ?? 0).toFixed(2)}% 1d / ${(whale.stableChg7dPct ?? 0) >= 0 ? "+" : ""}${(whale.stableChg7dPct ?? 0).toFixed(2)}% 7d — mint/burn dry-powder proxy (up = +)`
       : "Stablecoin leg unavailable this refresh (partial)";
     const whalePart = whale.whaleCount != null
-      ? `whale proxy (mempool.space sampled ~${whale.whaleSampleMin.toFixed(0)}m, last sample ${whale.whaleLastOkAt != null ? Math.max(0, (now - whale.whaleLastOkAt) / 60_000).toFixed(0) : "?"}m ago, txs pruned >90m): ${whale.whaleCount} tx ≥10 BTC${whale.whaleLargestBtc ? `, largest ${whale.whaleLargestBtc.toFixed(1)} BTC` : ""}; outputs include change and direction is unlabeled, so this leg scales magnitude only, never sign`
-      : "whale leg unavailable/stale this refresh (partial)";
-    set(22, clamp(stableScore * whaleBoost), "LIVE", `${stablePart}; ${whalePart}`, whaleInput);
+      ? `whale proxy (mempool.space sampled ~${whale.whaleSampleMin.toFixed(0)}m, last sample ${whaleSampleAgeMin != null ? whaleSampleAgeMin.toFixed(0) + "m ago" : "age unknown"}): ${whale.whaleCount} tx ≥10 BTC${whale.whaleLargestBtc ? `, largest ${whale.whaleLargestBtc.toFixed(1)} BTC` : ""}; outputs include change and direction is unlabeled, so this leg scales magnitude only, never sign`
+      : "whale leg unavailable this refresh (partial)";
+    // Partial-leg honesty (K-BUG-20): whale-only scores exactly 0
+    // (directional leg missing) yet carries full renormalized
+    // weight as neutral — labeled PARTIAL, score/weight unchanged;
+    // the weight fix is gated on shadow evidence + approval.
+    const partial22 = whale.stableChg1dPct == null || whale.whaleCount == null;
+    set(22, clamp(stableScore * whaleBoost), partial22 ? "PARTIAL" : "LIVE",
+      `${stablePart}; ${whalePart}${partial22 ? ` — PARTIAL: ${whale.stableChg1dPct == null ? "directional (stablecoin) leg missing, score is exactly 0 neutral" : "whale leg missing"} at full renormalized weight (K-BUG-20; proportional weight gated pending evidence + approval)` : ""}`);
   } else {
-    unavail(22, whale?.whaleCount != null
-      ? "Stablecoin directional leg unavailable; whale sample alone has no sign (magnitude only), so factor 22 is UNAVAILABLE weight 0 — not a LIVE 0."
-      : "mempool.space and DeFiLlama fetches both failed/stale this refresh. Weight 0, never invented.", whaleInput);
+    unavail(22, "mempool.space and DeFiLlama fetches both failed this refresh. Weight 0, never invented.");
   }
 
   // 23 Options gamma / IV gap
-  const optionsInput = {
-    receivedAt: Math.max(recv("deribitOpts", "deribitDvol"), spotReceivedAt),
-    sourceAt: srcMax(s.dvolSourceAt, spotSourceAt),
-    data: { options: s.options.map((o) => [o.strike, o.oi, o.iv]), dvol: s.dvol, spot, sigma1m, trend15 },
-  };
   if (s.options.length > 20) {
     const byStrike = new Map<number, number>();
     for (const o of s.options) byStrike.set(o.strike, (byStrike.get(o.strike) ?? 0) + o.oi);
@@ -1625,8 +1647,8 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     const realizedAnn = sigma1m * Math.sqrt(60 * 24 * 365) * 100;
     const ivGap = s.dvol != null ? s.dvol - realizedAnn : 0;
     set(23, clamp(magnet * 0.7 - Math.sign(trend15) * tanh(ivGap / 25) * 0.25), "LIVE",
-      `Max OI strike ${fmt$(maxPain)} (${maxOi.toFixed(0)} contracts) magnet; DVOL ${s.dvol?.toFixed(1) ?? "n/a"} vs realized ${realizedAnn.toFixed(1)} IV gap ${ivGap >= 0 ? "+" : ""}${ivGap.toFixed(1)}`, optionsInput);
-  } else unavail(23, "Deribit options unavailable", optionsInput);
+      `Max OI strike ${fmt$(maxPain)} (${maxOi.toFixed(0)} contracts) magnet; DVOL ${s.dvol?.toFixed(1) ?? "n/a"} vs realized ${realizedAnn.toFixed(1)} IV gap ${ivGap >= 0 ? "+" : ""}${ivGap.toFixed(1)}`);
+  } else unavail(23, "Deribit options unavailable");
 
   // 24 Macro / ETF / news velocity — news-velocity/tone proxy only. ETF
   // flows themselves have no keyless source and are NOT included, ever.
@@ -1635,61 +1657,57 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   // keyword tone. Velocity amplifies tone; it never sets direction alone.
   // Both legs down → weight 0.
   const news = slow?.news ?? null;
-  const newsInput = {
-    receivedAt: srcMax(news?.gdeltAt, news?.rssAt), sourceAt: srcMax(news?.gdeltAt, news?.rssAt),
-    data: news ? {
-      fetchedAt: news.fetchedAt, gdeltTone: news.gdeltTone, gdeltAgeMin: news.gdeltAgeMin,
-      gdeltAt: news.gdeltAt, gdeltFetchedAt: news.gdeltFetchedAt,
-      gdeltSourceKnown: news.gdeltSourceKnown,
-      rssTone: news.rssTone, rssCount3h: news.rssCount3h,
-      rssCountPrior9h: news.rssCountPrior9h, rssFeeds: news.rssFeeds, rssAt: news.rssAt,
-    } : { news: null },
-  };
-  // M7: zero headlines / zero tone data is UNAVAILABLE weight 0, not LIVE 0.
-  if (news && newsFactorAvailable(news)) {
+  if (news && (news.gdeltTone != null || news.rssTone != null)) {
     const legs: number[] = [];
-    if (news.gdeltTone != null && Number.isFinite(news.gdeltTone)) legs.push(tanh(news.gdeltTone / 2.5));
-    if (news.rssTone != null && Number.isFinite(news.rssTone) && news.rssCount3h > 0) legs.push(tanh(news.rssTone * 2));
+    if (news.gdeltTone != null) legs.push(tanh(news.gdeltTone / 2.5));
+    if (news.rssTone != null) legs.push(tanh(news.rssTone * 2));
     const rateRatio = news.rssCountPrior9h > 0
       ? (news.rssCount3h / 3) / (news.rssCountPrior9h / 9)
       : 1;
     const velBoost = clamp(0.7 + 0.3 * tanh(Math.log(Math.max(rateRatio, 0.05))), 0.5, 1.3);
+    // Batch 2 per-leg ages aged forward to read time (detail only).
+    const gdeltEffAgeMin = news.gdeltAgeMin != null
+      ? news.gdeltAgeMin + Math.max(0, (now - news.fetchedAt) / 60_000) : null;
+    const rssAgeMin = news.rssFetchedAt != null ? Math.max(0, (now - news.rssFetchedAt) / 60_000) : null;
     const gdeltPart = news.gdeltTone != null
-      ? `GDELT avg tone ${news.gdeltTone >= 0 ? "+" : ""}${news.gdeltTone.toFixed(1)} (15m-resolution, source point ${news.gdeltAgeMin?.toFixed(0) ?? "?"}m old${news.gdeltSourceKnown ? "" : ", source time unknown — aged fetch+15m"}, retained ≤6h — shared egress is rate-limited)`
+      ? `GDELT avg tone ${news.gdeltTone >= 0 ? "+" : ""}${news.gdeltTone.toFixed(1)} (15m-resolution, fetched ${gdeltEffAgeMin?.toFixed(0) ?? "?"}m ago at read time, cached — shared egress is rate-limited)`
       : "GDELT leg unavailable/rate-limited this refresh (partial)";
-    const rssAgeMin = news.rssAt != null ? Math.max(0, (now - news.rssAt) / 60_000) : null;
-    const rssPart = news.rssTone != null && news.rssCount3h > 0
-      ? `RSS ${news.rssFeeds} (fetched ${rssAgeMin?.toFixed(0) ?? "?"}m ago${rssAgeMin != null && rssAgeMin > 10 ? ", retained last-good" : ""}): ${news.rssCount3h} BTC/macro headlines last 3h vs ${news.rssCountPrior9h} prior 9h (velocity ${rateRatio.toFixed(1)}×), keyword tone ${news.rssTone >= 0 ? "+" : ""}${news.rssTone.toFixed(2)} (transparent word list)`
-      : "RSS leg unavailable or zero BTC/macro headlines last 3h this refresh (partial)";
-    set(24, clamp(mean(legs) * velBoost), "LIVE",
-      `News-velocity/tone proxy only — ETF flows have no keyless source and are NOT included. ${gdeltPart}; ${rssPart}. Velocity amplifies tone, never sets direction alone`, newsInput);
+    const rssPart = news.rssTone != null
+      ? `RSS ${news.rssFeeds} (leg fetched ${rssAgeMin != null ? rssAgeMin.toFixed(0) + "m ago" : "age unknown"}): ${news.rssCount3h} BTC/macro headlines last 3h vs ${news.rssCountPrior9h} prior 9h (velocity ${rateRatio.toFixed(1)}×), keyword tone ${news.rssTone >= 0 ? "+" : ""}${news.rssTone.toFixed(2)} (transparent word list)`
+      : "RSS leg unavailable this refresh (partial)";
+    // Partial-leg honesty (K-BUG-20): a missing leg, or an RSS leg
+    // with zero relevant headlines (tone exactly 0), still carries
+    // full renormalized weight — labeled PARTIAL, score/weight
+    // unchanged; the weight fix is gated on evidence + approval.
+    const partial24 = news.gdeltTone == null || news.rssTone == null || news.rssCount3h === 0;
+    const correctedLegs: number[] = [];
+    if (news.gdeltTone != null) correctedLegs.push(tanh(news.gdeltTone / 2.5));
+    if (news.rssToneCorrected != null) correctedLegs.push(tanh(news.rssToneCorrected * 2));
+    else if (news.rssTone != null) correctedLegs.push(tanh(news.rssTone * 2));
+    correctedScores.set(24, correctedLegs.length ? clamp(mean(correctedLegs) * velBoost) : null);
+    set(24, clamp(mean(legs) * velBoost), partial24 ? "PARTIAL" : "LIVE",
+      `News-velocity/tone proxy only — ETF flows have no keyless source and are NOT included. ${gdeltPart}; ${rssPart}. Velocity amplifies tone, never sets direction alone${partial24 ? ` — PARTIAL: ${news.rssTone != null && news.rssCount3h === 0 ? "RSS leg has zero relevant headlines (tone exactly 0 neutral)" : "one leg missing"} at full renormalized weight (K-BUG-20; proportional weight gated pending evidence + approval)` : ""}`);
   } else {
-    unavail(24, "No GDELT tone and no RSS BTC/macro headlines last 3h (zero data is weight 0, not a LIVE 0). ETF flows have no keyless source and are never invented.", newsInput);
+    unavail(24, "GDELT and RSS news fetches both failed/rate-limited this refresh. ETF flows have no keyless source and are never invented. Weight 0.");
   }
 
   // 25 Session / seasonality / weekend
-  const et = new Date(now).toLocaleString("en-US", { timeZone: "America/New_York", hour12: false, weekday: "short", hour: "numeric" });
-  const weekend = /Sat|Sun/.test(et);
-  const hourEt = Number(new Date(now).toLocaleString("en-US", { timeZone: "America/New_York", hour12: false, hour: "numeric" })) % 24;
+  // Weekend/session via formatToParts with explicit hourCycle
+  // (K-BUG-48): no locale-string parsing, no ICU hour-"24" midnight
+  // edge flipping weekday/weekend. Same ET definitions as before.
+  const etParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", weekday: "short", hour: "numeric", hourCycle: "h23",
+  }).formatToParts(new Date(now));
+  const etWeekday = etParts.find((p) => p.type === "weekday")?.value ?? "";
+  const weekend = etWeekday === "Sat" || etWeekday === "Sun";
+  const hourEt = Number(etParts.find((p) => p.type === "hour")?.value ?? 0) % 24;
   const session = hourEt >= 8 && hourEt < 16 ? "NY" : hourEt >= 3 && hourEt < 8 ? "London" : "Asia";
-  const trailingCandle = s.candles.length > 60 ? s.candles[s.candles.length - 61] : null;
-  const sessionRet = trailingCandle
-    ? Math.log(spot / (trailingCandle.close ?? spot)) : 0;
+  const sessionRet = s.candles.length > 60
+    ? Math.log(spot / (s.candles[s.candles.length - 61]?.close ?? spot)) : 0;
   set(25, clamp(tanh(sessionRet / (sigma1m * 8)) * (weekend ? 0.35 : 0.7)), "LIVE",
-    `${session} session${weekend ? ", weekend liquidity discount applied" : ""}; trailing 60m drift ${(sessionRet * 100).toFixed(3)}%`, {
-      receivedAt: Math.max(legDone("cbCand"), spotReceivedAt),
-      sourceAt: srcMax(candleSourceAt(s.candles), spotSourceAt),
-      data: {
-        now, hourEt, session, weekend, spot, sigma1m,
-        trailingCandle: trailingCandle ? [trailingCandle.t, trailingCandle.close] : null,
-      },
-    });
+    `${session} session${weekend ? ", weekend liquidity discount applied" : ""}; trailing 60m drift ${(sessionRet * 100).toFixed(3)}%`);
 
   // 26 Mean-reversion half-life / trend exhaustion
-  const meanReversionInput = {
-    receivedAt: legDone("cbCand"), sourceAt: candleSourceAt(s.candles),
-    data: { closes: s.candles.slice(-90).map((c) => [c.t, c.close]), sigma1m, trend15 },
-  };
   if (s.candles.length >= 90) {
     const closes = s.candles.slice(-90).map((c) => Math.log(c.close));
     const m90 = mean(closes);
@@ -1697,22 +1715,15 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     let num = 0, den = 0;
     for (let i = 1; i < dev.length; i++) { num += (dev[i] ?? 0) * (dev[i - 1] ?? 0); den += (dev[i - 1] ?? 0) ** 2; }
     const phiAr = den > 0 ? clamp(num / den, -0.99, 0.999) : 0;
-    // Half-life uses |φ|: negative AR coefficients oscillate but still mean-revert.
-    const absPhi = Math.abs(phiAr);
-    const halfLife = absPhi > 0.01 && absPhi < 1 ? Math.log(0.5) / Math.log(absPhi) : (absPhi <= 0.01 ? 0 : Infinity);
+    const halfLife = phiAr > 0.01 && phiAr < 1 ? Math.log(0.5) / Math.log(phiAr) : Infinity;
     const lastDev = dev[dev.length - 1] ?? 0;
     const reversion = isFinite(halfLife) && halfLife < 45 ? -tanh(lastDev / (sigma1m * 6)) * 0.7 : 0;
     const exhaustion = Math.abs(trend15) > sigma1m * 6 ? -Math.sign(trend15) * 0.35 : 0;
     set(26, clamp(reversion + exhaustion), "LIVE",
-      `AR(1) φ ${phiAr.toFixed(2)}, half-life ${isFinite(halfLife) ? halfLife.toFixed(0) + "m" : "∞ (trending)"}; deviation from 90m mean ${(lastDev * 100).toFixed(3)}%`, meanReversionInput);
-  } else unavail(26, "Not enough candles for half-life", meanReversionInput);
+      `AR(1) φ ${phiAr.toFixed(2)}, half-life ${isFinite(halfLife) ? halfLife.toFixed(0) + "m" : "∞ (trending)"}; deviation from 90m mean ${(lastDev * 100).toFixed(3)}%`);
+  } else unavail(26, "Not enough candles for half-life");
 
   // 27 Market structure / sweep / Wyckoff
-  const structureInput = {
-    receivedAt: Math.max(legDone("cbCand"), spotReceivedAt),
-    sourceAt: srcMax(candleSourceAt(s.candles), spotSourceAt),
-    data: { candles: s.candles.slice(-60).map((c) => [c.t, c.high, c.low, c.close]), spot },
-  };
   if (s.candles.length >= 60) {
     const prior = s.candles.slice(-60, -10);
     const swingHi = Math.max(...prior.map((c) => c.high));
@@ -1722,34 +1733,21 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     const sweptLo = recent.some((c) => c.low < swingLo) && spot > swingLo;
     const bos = spot > swingHi ? 0.6 : spot < swingLo ? -0.6 : tanh((spot - (swingHi + swingLo) / 2) / Math.max(swingHi - swingLo, 1)) * 0.4;
     set(27, clamp(bos + (sweptLo ? 0.45 : 0) - (sweptHi ? 0.45 : 0)), "LIVE",
-      `60m structure ${fmt$(swingLo)}–${fmt$(swingHi)}${sweptLo ? "; downside sweep + reclaim (Wyckoff spring)" : sweptHi ? "; upside sweep + rejection (upthrust)" : spot > swingHi ? "; break of structure up" : spot < swingLo ? "; break of structure down" : "; inside range"}`, structureInput);
-  } else unavail(27, "Not enough candles for structure", structureInput);
+      `60m structure ${fmt$(swingLo)}–${fmt$(swingHi)}${sweptLo ? "; downside sweep + reclaim (Wyckoff spring)" : sweptHi ? "; upside sweep + rejection (upthrust)" : spot > swingHi ? "; break of structure up" : spot < swingLo ? "; break of structure down" : "; inside range"}`);
+  } else unavail(27, "Not enough candles for structure");
 
   // 28 Round-number / prior-window
   const round500 = Math.round(spot / 500) * 500;
   const magnetScore = tanh((round500 - spot) / 160) * 0.55;
   const priorResults = s.settled
-    .filter((x) => (x.result === "yes" || x.result === "no")
-      && Number.isFinite(new Date(x.close_time).getTime()))
+    .filter((x) => (x.result === "yes" || x.result === "no") && isFinite(new Date(x.close_time).getTime()))
     .sort((a, b) => new Date(b.close_time).getTime() - new Date(a.close_time).getTime())
     .slice(0, 4);
   const streak = priorResults.reduce((acc, x) => acc + (x.result === "yes" ? 1 : -1), 0);
   set(28, clamp(magnetScore - streak * 0.12), "LIVE",
-    `Nearest round ${fmt$(round500)} (${fmt$(Math.abs(round500 - spot))} away) magnet; prior windows ${priorResults.map((x) => (x.result === "yes" ? "UP" : "DOWN")).join(", ") || "n/a"} carryover fade`, {
-      receivedAt: Math.max(legDone("kalshiSettled"), spotReceivedAt),
-      sourceAt: srcMax(spotSourceAt, ...priorResults.map((x) => new Date(x.close_time).getTime())),
-      data: {
-        spot, round500,
-        prior: priorResults.map((x) => [x.ticker ?? null, x.result ?? null, x.close_time ?? null]),
-      },
-    });
+    `Nearest round ${fmt$(round500)} (${fmt$(Math.abs(round500 - spot))} away) magnet; prior windows ${priorResults.map((x) => (x.result === "yes" ? "UP" : "DOWN")).join(", ") || "n/a"} carryover fade`);
 
   // 29 Fib (tiny) — harmonics/Elliott/miner unavailable subparts
-  const fibInput = {
-    receivedAt: Math.max(legDone("cbCand"), spotReceivedAt),
-    sourceAt: srcMax(candleSourceAt(s.candles), spotSourceAt),
-    data: { candles: s.candles.slice(-120).map((c) => [c.t, c.high, c.low, c.close]), spot },
-  };
   if (s.candles.length >= 120) {
     const seg = s.candles.slice(-120);
     const hi = Math.max(...seg.map((c) => c.high));
@@ -1759,38 +1757,41 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     const fibLevels = [0.382, 0.5, 0.618];
     const nearest = fibLevels.reduce((best, f) => (Math.abs(pos - f) < Math.abs(pos - best) ? f : best), 0.5);
     set(29, clamp(tanh((nearest - pos) * 4) * 0.6), "LIVE",
-      `120m range ${fmt$(lo)}–${fmt$(hi)}, spot at ${(pos * 100).toFixed(0)}% (nearest fib ${(nearest * 100).toFixed(1)}%); harmonics/Elliott/miner subparts unavailable, weight ~0`, fibInput);
-  } else unavail(29, "Not enough candles for fib range", fibInput);
+      `120m range ${fmt$(lo)}–${fmt$(hi)}, spot at ${(pos * 100).toFixed(0)}% (nearest fib ${(nearest * 100).toFixed(1)}%); harmonics/Elliott/miner subparts unavailable, weight ~0`);
+  } else unavail(29, "Not enough candles for fib range");
 
   // ---- renormalize over available, weighted score → probability ----
   const availBase = FACTORS.reduce((a, [rank, , , w]) => a + (raw.get(rank)?.score != null ? w : 0), 0);
   let weighted = 0;
-  let rawW1 = 0; // exact (unrounded) factor-1 weight as a fraction, for adjScore
   const factors: FactorOut[] = FACTORS.map(([rank, tier, name, baseWeight]) => {
     const f = raw.get(rank) ?? { score: null, status: "UNAVAILABLE", detail: "Not computed" };
     const weight = f.score != null && availBase > 0 ? (baseWeight / availBase) * 100 : 0;
     if (f.score != null) weighted += (weight / 100) * f.score;
-    if (rank === 1 && f.score != null) rawW1 = weight / 100;
     return { rank, tier, name, baseWeight, weight: r1(weight), score: f.score, status: f.status, detail: f.detail };
   });
   // Settlement path (factor 1) is the base probability in logit space; the
   // other 28 factors adjust it. All 29 determine the call, but neutral
   // factors cannot dilute a near-locked settlement path toward a coin flip.
   const f1 = factors[0];
-  const w1 = f1 && f1.score != null ? rawW1 : 0;
+  const w1 = f1 && f1.score != null ? f1.weight / 100 : 0;
   const adjScore = w1 < 1 ? (weighted - w1 * (f1?.score ?? 0)) / (1 - w1) : 0;
   const baseLogit = Math.log(clamp(pSettle, 0.01, 0.99) / (1 - clamp(pSettle, 0.01, 0.99)));
   let probUp = 1 / (1 + Math.exp(-(baseLogit * 0.85 + adjScore * 1.6)));
   if (stale) probUp = 0.5 + (probUp - 0.5) * 0.7;
-  if (!Number.isFinite(probUp) || !Number.isFinite(weighted)) return null;
   probUp = clamp(probUp * 100, 1.0, 99.0);
-  // L1: direction from the EXACT probability; display half-up. Exact
-  // 49.96% records DOWN displaying 50.0 — rounding never flips direction.
-  const exact = directionFromExact(probUp);
-  const uncappedProbUp = exact.probUpDisplay;
-  const direction = exact.direction;
-  const uncappedProbDir = exact.probDirDisplay;
-  const uncappedProbDirExact = exact.probDirExact;
+  // Final finite guard (K-BUG-01): a non-finite probability means no
+  // brain at all — never a NaN direction defaulting DOWN, never an
+  // insert, never a wholesale getState failure.
+  if (!isFinite(probUp) || !isFinite(weighted) || !isFinite(sigma1m)) return null;
+  // L1 exact-compare direction (Methodology A): direction from the
+  // exact unrounded probability; one-decimal values are half-up
+  // display only. Raw 49.96% records DOWN with probDir displayed
+  // 50.0 — rounding can never flip the call. Prospective era only;
+  // historical rows keep their recorded direction/probability.
+  const direction = exactDirection(probUp);
+  const uncappedProbUp = displayHalfUp1(probUp);
+  const uncappedProbDirExact = direction === "UP" ? probUp : 100 - probUp;
+  const uncappedProbDir = displayHalfUp1(uncappedProbDirExact);
 
   // ---- Quiet Zone (state layer over the 29 factors; no factor changes) ----
   // Near target: |spot-target| <= 5bp of target OR <= 0.35 sigma of the
@@ -1806,665 +1807,1215 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
   const nearTarget = distBps <= 5 || distSigma <= 0.35;
   const chop = hmmChopPct == null ? null : hmmChopPct >= 45;
   const lowVol = vol5m == null ? null : sigma1m < 0.00035 && vol5m <= sigma1m * 1.05;
-  const qAsk = decisionAsk(m, direction, s.askLevels);
+  const qAskRaw = posOrNull(direction === "UP" ? m.yes_ask_dollars : m.no_ask_dollars);
+  const qAsk = qAskRaw != null && qAskRaw < 1 ? qAskRaw : null;
   const quiet = buildQuiet({
     spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol,
-    hmmChopPct, hmmUnderflow, sigma1m, direction, uncappedProbDir, askDir: qAsk,
+    hmmChopPct, sigma1m, direction, uncappedProbDir, askDir: qAsk,
+    // M8 fail-closed: chop unavailable (underflow or filter could
+    // not run) forces QUIET/WAIT, cap 58 unchanged.
+    failClosed: hmmChopPct == null,
   });
-  // ---- Coverage/freshness gate (C5/H1): WAIT + cap, never a confident
-  // call/trade on one spot print or a floored sigma. ----
-  const totalBase = FACTORS.reduce((a, [, , , w]) => a + w, 0);
-  const availableCount = factors.filter((f) => f.score != null).length;
-  const availableWeightPct = totalBase > 0 ? Math.round((availBase / totalBase) * 1000) / 10 : 0;
-  const coverageReasons: string[] = [];
-  if (freshSpots < 2) coverageReasons.push(`only ${freshSpots} fresh spot constituent(s), need ≥2`);
-  if (candleStale) coverageReasons.push("1m candles stale (>180s since last candle end)");
-  if (s.candles.length < 25 || rets.length < 20) {
-    coverageReasons.push(`only ${s.candles.length} fresh 1m candles (${rets.length} returns), need ≥25/≥20`);
-  }
-  if (!sigmaKnown) coverageReasons.push("sigma unknown/degenerate — floor cannot manufacture confidence");
-  if (availableCount < 8) coverageReasons.push(`only ${availableCount}/29 factors available, need ≥8`);
-  if (availableWeightPct < 40) coverageReasons.push(`available factor weight ${availableWeightPct}% < 40%`);
-  if (!s.book && s.trades.length < 50) coverageReasons.push("order book and trade tape both missing/stale");
-  if (qAsk == null) coverageReasons.push("no live Kalshi ask for the called side");
-  const coverage: CoverageGate = {
-    ok: coverageReasons.length === 0,
-    state: coverageReasons.length === 0 ? "OK" : "WAIT",
-    reasons: coverageReasons,
-    availableCount,
-    availableWeightPct,
-    freshSpots,
-    candleCount: s.candles.length,
-    sigmaKnown,
-    gateVersion: GATE_VERSION,
+  const probDir = quiet.active ? Math.min(uncappedProbDir, QUIET_CAP) : uncappedProbDir;
+  const cappedProbUp = direction === "UP" ? probDir : r1(100 - probDir);
+
+  // ---- K-BUG-05 coverage-scaled adjScore SHADOW (weight 0) ----
+  // Live adjScore renormalizes over available non-factor-1 weight, so
+  // thinner coverage can carry full-strength adjustment. The shadow
+  // variant scales adjScore by the available non-factor-1 base weight
+  // fraction (availableNonF1 / 96.5) and is otherwise the identical
+  // equation on identical inputs: same baseLogit x0.85, same x1.6,
+  // same stale pull, same 1-99 clamp, same one-decimal rounding, same
+  // Quiet cap for the capped secondary series. Computed after the
+  // live probability is final; nothing here feeds back into it.
+  const availableNonF1Weight = factors.reduce(
+    (a, f) => a + (f.rank !== 1 && f.score != null ? f.baseWeight : 0), 0);
+  const coverage = TOTAL_NON_F1_WEIGHT > 0 ? availableNonF1Weight / TOTAL_NON_F1_WEIGHT : 0;
+  const scaledAdjScore = adjScore * coverage;
+  let shadowProbUpRaw = 1 / (1 + Math.exp(-(baseLogit * 0.85 + scaledAdjScore * 1.6)));
+  if (stale) shadowProbUpRaw = 0.5 + (shadowProbUpRaw - 0.5) * 0.7;
+  shadowProbUpRaw = clamp(shadowProbUpRaw * 100, 1.0, 99.0);
+  // Weight-0 boundary: a non-finite shadow value degrades ONLY the
+  // shadow read (null, labeled unavailable, no shadow row logged);
+  // it can never null or alter the live brain above.
+  const coverageShadow: CoverageShadow | null =
+    isFinite(shadowProbUpRaw) && isFinite(coverage) && isFinite(scaledAdjScore)
+      ? (() => {
+          const shadowProbUp = displayHalfUp1(shadowProbUpRaw);
+          const shadowDirection = exactDirection(shadowProbUpRaw);
+          const shadowProbDir = displayHalfUp1(shadowDirection === "UP" ? shadowProbUpRaw : 100 - shadowProbUpRaw);
+          const shadowCappedProbDir = quiet.active ? Math.min(shadowProbDir, QUIET_CAP) : shadowProbDir;
+          return {
+            probUp: shadowProbUp,
+            cappedProbUp: shadowDirection === "UP" ? shadowCappedProbDir : r1(100 - shadowCappedProbDir),
+            direction: shadowDirection,
+            probDir: shadowProbDir,
+            coverage,
+            availableNonF1Weight: Math.round(availableNonF1Weight * 10) / 10,
+            totalNonF1Weight: Math.round(TOTAL_NON_F1_WEIGHT * 10) / 10,
+            adjScore,
+            scaledAdjScore,
+          };
+        })()
+      : null;
+
+  // ---- Batch 4 shadows 3a/3b (weight 0) ----
+  // Both reuse the identical equation tail as live/K-BUG-05: same
+  // baseLogit x0.85, same adjScore x1.6, same stale pull, same 1-99
+  // clamp, same one-decimal rounding, and the LIVE Quiet state/cap
+  // 58 for the capped series (Quiet is never recomputed from a
+  // shadow direction/edge). Computed after the live probability is
+  // final; a shadow failure degrades only that shadow (unavailable
+  // + reason), never the live brain above.
+  const shadowProb = (shadowAdj: number) => {
+    let rawP = 1 / (1 + Math.exp(-(baseLogit * 0.85 + shadowAdj * 1.6)));
+    if (stale) rawP = 0.5 + (rawP - 0.5) * 0.7;
+    rawP = clamp(rawP * 100, 1.0, 99.0);
+    if (!isFinite(rawP)) return null;
+    const probUpS = displayHalfUp1(rawP);
+    const dirS = exactDirection(rawP);
+    const probDirS = displayHalfUp1(dirS === "UP" ? rawP : 100 - rawP);
+    const cappedDirS = quiet.active ? Math.min(probDirS, QUIET_CAP) : probDirS;
+    return {
+      probUp: probUpS,
+      cappedProbUp: dirS === "UP" ? cappedDirS : r1(100 - cappedDirS),
+      direction: dirS, probDir: probDirS,
+    };
   };
-  // Cap applies to the exact confidence, then half-up display (L1).
-  const cappedProbDirExact = quiet.active || !coverage.ok
-    ? Math.min(uncappedProbDirExact, QUIET_CAP) : uncappedProbDirExact;
-  const probDir = r1(cappedProbDirExact);
-  const cappedProbUp = r1(direction === "UP" ? cappedProbDirExact : 100 - cappedProbDirExact);
+  const nonF1Sum = (excludeRank: number, override?: { rank: number; score: number | null }) =>
+    factors.reduce((a, f) => {
+      if (f.rank === 1 || f.rank === excludeRank) return a;
+      const score = override && f.rank === override.rank ? override.score : f.score;
+      return score != null ? a + f.baseWeight * score : a;
+    }, 0);
+  // 3a factor-16 market-free: factor 16 unavailable (weight 0), the
+  // adjustment renormalizes over the remaining available
+  // non-factor-1 weight — exactly live semantics for an unavailable
+  // factor. Coverage reported is the live coverage, identical by
+  // construction, so the live-vs-shadow difference attributes to
+  // factor 16 alone. If factor 16 was already unavailable live, the
+  // shadow equals live.
+  const f16 = factors.find((f) => f.rank === 16);
+  const f16BaseWeight = f16?.baseWeight ?? 0;
+  const f16Available = f16?.score != null;
+  const availNonF1Excl16 = availableNonF1Weight - (f16Available ? f16BaseWeight : 0);
+  const factor16Shadow: Factor16Shadow = (() => {
+    const base = {
+      coverage,
+      availableNonF1Weight: Math.round(availableNonF1Weight * 10) / 10,
+      totalNonF1Weight: Math.round(TOTAL_NON_F1_WEIGHT * 10) / 10,
+      adjScore,
+      factor16Score: f16?.score ?? null,
+      factor16Available: f16Available,
+    };
+    if (!(availNonF1Excl16 > 0)) {
+      return { ...base, available: false, shadowAdjScore: null,
+        unavailableReason: "no available non-factor-1/16 weight to renormalize over",
+        probUp: null, cappedProbUp: null, direction: null, probDir: null };
+    }
+    const shadowAdj = nonF1Sum(16) / availNonF1Excl16;
+    const prob = isFinite(shadowAdj) ? shadowProb(shadowAdj) : null;
+    if (!prob) {
+      return { ...base, available: false, shadowAdjScore: null,
+        unavailableReason: "non-finite shadow adjustment/probability from malformed inputs",
+        probUp: null, cappedProbUp: null, direction: null, probDir: null };
+    }
+    return { ...base, available: true, unavailableReason: null,
+      shadowAdjScore: shadowAdj, ...prob };
+  })();
+  // 3b factor-4 genuinely-prior + no-renormalization coverage.
+  // Prior validity is re-checked here (not trusted from the store):
+  // distinct snapshot identity from any row stored for this same
+  // snapshot, age 45-300s at the brain as-of, finite imbalance.
+  // Anything else -> shadow factor 4 unavailable (weight 0), never a
+  // self/near-self decay and never invented. The shadow adjScore
+  // divides by total non-factor-1 weight 96.5 (no renormalization);
+  // unavailable factors contribute 0. Factor 16 score/availability
+  // and Quiet are identical to live.
+  const f4 = factors.find((f) => f.rank === 4);
+  const f4BaseWeight = f4?.baseWeight ?? 0;
+  const prior = hist.shadowPrior;
+  const priorValid = prior != null
+    && isFinite(prior.imbalance) && isFinite(prior.ageSec)
+    && prior.ageSec >= FACTOR4_PRIOR_MIN_AGE_SEC
+    && prior.ageSec <= FACTOR4_PRIOR_MAX_AGE_SEC
+    && (hist.currentSnapshotId == null || prior.id !== hist.currentSnapshotId);
+  const factor4ShadowScore = imbalance != null && priorValid && prior
+    ? clamp(imbalance * 1.4 + (imbalance - prior.imbalance) * 1.2)
+    : null;
+  const factor4Available = factor4ShadowScore != null && isFinite(factor4ShadowScore);
+  const shadowAvailNonF1 = availableNonF1Weight
+    - (f4?.score != null ? f4BaseWeight : 0)
+    + (factor4Available ? f4BaseWeight : 0);
+  const shadowAvailableBaseWeight = availBase
+    - (f4?.score != null ? f4BaseWeight : 0)
+    + (factor4Available ? f4BaseWeight : 0);
+  const coverage3b = TOTAL_NON_F1_WEIGHT > 0 ? shadowAvailNonF1 / TOTAL_NON_F1_WEIGHT : 0;
+  const factor4CoverageShadow: Factor4CoverageShadow = (() => {
+    const base = {
+      coverage: coverage3b,
+      availableNonF1Weight: Math.round(shadowAvailNonF1 * 10) / 10,
+      totalNonF1Weight: Math.round(TOTAL_NON_F1_WEIGHT * 10) / 10,
+      adjScore,
+      factor4LiveScore: f4?.score ?? null,
+      factor4ShadowScore: factor4Available ? factor4ShadowScore : null,
+      factor4Available,
+      currentImbalance: imbalance,
+      priorSnapshotId: priorValid && prior ? prior.id : null,
+      priorSnapshotTakenAtMs: priorValid && prior ? prior.takenAtMs : null,
+      priorSnapshotAgeSec: priorValid && prior ? Math.round(prior.ageSec * 10) / 10 : null,
+      priorImbalance: priorValid && prior ? prior.imbalance : null,
+      shadowAvailableBaseWeight: Math.round(shadowAvailableBaseWeight * 10) / 10,
+      coverageFloor: FACTOR4_COVERAGE_FLOOR,
+    };
+    if (shadowAvailableBaseWeight < FACTOR4_COVERAGE_FLOOR) {
+      return { ...base, available: false, shadowAdjScore: null,
+        unavailableReason: `shadow available base weight ${shadowAvailableBaseWeight.toFixed(1)} below stated floor ${FACTOR4_COVERAGE_FLOOR} of ${TOTAL_BASE_WEIGHT.toFixed(1)} (no renormalization; unavailable weight 0)`,
+        probUp: null, cappedProbUp: null, direction: null, probDir: null };
+    }
+    // No renormalization: denominator is the total, not the
+    // available weight. (AdjScore x coverage given identical
+    // scores, up to live adjScore's rounded factor-1 weight
+    // ~1e-4 — the K-BUG-05 reconciliation; the substantive
+    // difference here is the genuine-prior factor-4 term.)
+    const shadowAdj = nonF1Sum(-1, { rank: 4, score: factor4Available ? factor4ShadowScore : null })
+      / TOTAL_NON_F1_WEIGHT;
+    const prob = isFinite(shadowAdj) ? shadowProb(shadowAdj) : null;
+    if (!prob) {
+      return { ...base, available: false, shadowAdjScore: null,
+        unavailableReason: "non-finite shadow adjustment/probability from malformed inputs",
+        probUp: null, cappedProbUp: null, direction: null, probDir: null };
+    }
+    return { ...base, available: true, unavailableReason: null,
+      shadowAdjScore: shadowAdj, ...prob };
+  })();
+
+  // ---- Methodology A M9 settlement-shaped SHADOW (weight 0) ----
+  // Standalone final-60s settlement-average probability: exact
+  // Brownian average variance (tau_eff: Var = sigma1m^2*(T-40)/60
+  // before the final minute, sigma1m^2*h^3/(3*60^2) inside it),
+  // drift-adjusted forecast average (3m velocity, clamped), final-
+  // minute locked prints as a LABELED estimate (locked avg = current
+  // constituent median; observed 1s BRTI prints unavailable, never
+  // presented as observed), plus constituent half-spread uncertainty
+  // in the variance. Separate identity/storage/aggregates/display;
+  // paired Brier vs live brain + market decides promotion, never
+  // automatic. Computed after the live probability is final.
+  const settlementShadow: Brain["settlementShadow"] = (() => {
+    const base = {
+      coverage,
+      availableNonF1Weight: Math.round(availableNonF1Weight * 10) / 10,
+      totalNonF1Weight: Math.round(TOTAL_NON_F1_WEIGHT * 10) / 10,
+      adjScore, shadowAdjScore: null as number | null,
+    };
+    const closes = s.candles.map((c) => c.close).filter((c) => isFinite(c) && c > 0);
+    const ret3 = closes.length > 3 ? Math.log(spot / (closes[closes.length - 4] ?? spot)) : null;
+    const velPerMin = ret3 != null && isFinite(ret3) ? ret3 / 3 : 0;
+    const drift = clamp(velPerMin, -sigma1m * 1.5, sigma1m * 1.5);
+    const secsLeft = Math.max(0, (closeMs - now) / 1000);
+    const tauEffSec = secsLeft > 60 ? secsLeft - 40 : (secsLeft ** 3) / (3 * 60 ** 2);
+    const spreadUsd = freshSpots.length >= 2
+      ? Math.max(...freshSpots.map((x) => x.price)) - Math.min(...freshSpots.map((x) => x.price))
+      : null;
+    const spreadVar = spreadUsd != null && spot > 0 ? ((spreadUsd / 2) / spot) ** 2 : 0;
+    const sigmaAvg = Math.sqrt(Math.max(sigma1m ** 2 * (tauEffSec / 60) + spreadVar, 1e-12));
+    let forecastAvg: number;
+    let lockedPrintsEst: number | null = null;
+    let lockedAvgEst: number | null = null;
+    if (secsLeft <= 60) {
+      lockedPrintsEst = Math.round(clamp(60 - secsLeft, 0, 60));
+      lockedAvgEst = spot;
+      const remaining = Math.max(60 - lockedPrintsEst, 0);
+      const remainingForecast = spot * Math.exp(drift * (remaining / 120));
+      forecastAvg = (lockedAvgEst * lockedPrintsEst + remainingForecast * remaining) / 60;
+    } else {
+      forecastAvg = spot * Math.exp(drift * Math.max(minsLeft - 0.5, 0));
+    }
+    const rawP = forecastAvg > 0 && target > 0 && isFinite(sigmaAvg) && sigmaAvg > 0
+      ? clamp(phi(Math.log(forecastAvg / target) / sigmaAvg) * 100, 1.0, 99.0)
+      : NaN;
+    const detail = {
+      forecastAvg: isFinite(forecastAvg) ? Math.round(forecastAvg * 100) / 100 : null,
+      tauEffSec: Math.round(tauEffSec * 100) / 100,
+      sigmaAvgPct: isFinite(sigmaAvg) ? Math.round(sigmaAvg * 100 * 10000) / 10000 : null,
+      driftPctMin: Math.round(drift * 100 * 10000) / 10000,
+      lockedPrintsEst, lockedAvgEst,
+      spreadUsd: spreadUsd != null ? Math.round(spreadUsd * 100) / 100 : null,
+    };
+    if (!isFinite(rawP)) {
+      return { ...base, ...detail, available: false,
+        unavailableReason: "non-finite settlement-shaped probability from malformed inputs",
+        probUp: null, cappedProbUp: null, direction: null, probDir: null };
+    }
+    const probUpS = displayHalfUp1(rawP);
+    const dirS = exactDirection(rawP);
+    const probDirS = displayHalfUp1(dirS === "UP" ? rawP : 100 - rawP);
+    const cappedDirS = quiet.active ? Math.min(probDirS, QUIET_CAP) : probDirS;
+    return { ...base, ...detail, available: true, unavailableReason: null,
+      probUp: probUpS,
+      cappedProbUp: dirS === "UP" ? cappedDirS : displayHalfUp1(100 - cappedDirS),
+      direction: dirS, probDir: probDirS };
+  })();
+
+  // ---- Methodology A M10 sign-correction SHADOW (weight 0) ----
+  // Identical equation/inputs/weights/renormalization/Quiet cap as
+  // live, with only the verified corrections: Coinbase maker-side
+  // signs flipped in factors 5/13/15 + Coinbase leg of 17 (+ buyers%),
+  // word-boundary RSS tone in factor 24. Kraken/OKX taker sides and
+  // factor 16 unchanged here (16 double-count = separate 3a shadow;
+  // correlated-factor overconfidence is not corrected by fiat — it
+  // is what paired Brier evidence must show). Live brain unchanged.
+  const signcheckShadow: Brain["signcheckShadow"] = (() => {
+    const corrections = [5, 13, 15, 17, 24].map((rank) => ({
+      rank,
+      liveScore: factors.find((f) => f.rank === rank)?.score ?? null,
+      correctedScore: correctedScores.has(rank) ? correctedScores.get(rank) ?? null : null,
+    }));
+    const correctedBuyers = ratios.length
+      ? r1(mean(ratios.map((r) => r.name === "Coinbase" ? 1 - r.buyPct : r.buyPct)) * 100)
+      : null;
+    const base = {
+      coverage,
+      availableNonF1Weight: Math.round(availableNonF1Weight * 10) / 10,
+      totalNonF1Weight: Math.round(TOTAL_NON_F1_WEIGHT * 10) / 10,
+      adjScore,
+      liveBuyersPct: ratios.length ? r1(mean(ratios.map((r) => r.buyPct)) * 100) : null,
+      correctedBuyersPct: correctedBuyers,
+      corrections,
+      rssToneLive: slow?.news?.rssTone ?? null,
+      rssToneCorrected: slow?.news?.rssToneCorrected ?? null,
+    };
+    let numerator = 0;
+    let denominator = 0;
+    for (const f of factors) {
+      if (f.rank === 1) continue;
+      const score = correctedScores.has(f.rank) ? correctedScores.get(f.rank) ?? null : f.score;
+      if (score != null && isFinite(score)) {
+        numerator += f.baseWeight * score;
+        denominator += f.baseWeight;
+      }
+    }
+    if (!(denominator > 0)) {
+      return { ...base, available: false, shadowAdjScore: null,
+        unavailableReason: "no available non-factor-1 weight for sign-correction shadow",
+        probUp: null, cappedProbUp: null, direction: null, probDir: null };
+    }
+    const shadowAdj = numerator / denominator;
+    const prob = isFinite(shadowAdj) ? shadowProb(shadowAdj) : null;
+    if (!prob) {
+      return { ...base, available: false, shadowAdjScore: null,
+        unavailableReason: "non-finite sign-correction shadow probability from malformed inputs",
+        probUp: null, cappedProbUp: null, direction: null, probDir: null };
+    }
+    return { ...base, available: true, unavailableReason: null,
+      shadowAdjScore: shadowAdj, ...prob };
+  })();
 
   const buyersPct = ratios.length ? r1(mean(ratios.map((r) => r.buyPct)) * 100) : null;
-
-  // ---- Methodology A shadows (M9/M10, weight 0, never move the call) ----
-  const shadowProb = (baseP: number, adj: number) => {
-    const logit = Math.log(clamp(baseP, 0.01, 0.99) / (1 - clamp(baseP, 0.01, 0.99)));
-    let p = 1 / (1 + Math.exp(-(logit * 0.85 + adj * 1.6)));
-    if (stale) p = 0.5 + (p - 0.5) * 0.7;
-    return clamp(p * 100, 1.0, 99.0);
-  };
-  // M9 settlement-shaped: locked final-minute prints enter the average at
-  // their locked weight (Coinbase-print proxy, coverage-gated); before the
-  // final minute it is the exact final-60s-average variance shape.
-  const locked = lockedAvgFromPrints(s.trades, closeMs - 60_000, now);
-  const settleShadow = settlementShadowProb({
-    spot, target, sigma1m, minsLeft,
-    lockedAvgEst: locked.lockedAvgEst,
-    lockedSecs: locked.lockedSecs,
-    lockedCoverage: locked.lockedCoverage,
-  });
-  const settlementShadow: MethodologyShadows["settlement"] = settleShadow ? (() => {
-    const pExact = shadowProb(settleShadow.pUp, adjScore);
-    const d = directionFromExact(pExact);
-    return {
-      version: SETTLEMENT_SHADOW_VERSION, weight: 0 as const,
-      probUp: d.probUpDisplay, direction: d.direction,
-      stratum: settleShadow.stratum,
-      lockedSecs: Math.round(settleShadow.lockedSecs * 10) / 10,
-      lockedCoverage: settleShadow.lockedCoverage,
-      forecastAvg: Math.round(settleShadow.forecastAvg * 100) / 100,
-      detail: `Settlement-shaped shadow (weight 0): P(final-60s avg >= target) with locked prints at locked weight`
-        + (settleShadow.lockedSecs > 0
-          ? `; ~${settleShadow.lockedSecs.toFixed(0)}s locked, Coinbase-print proxy coverage ${((settleShadow.lockedCoverage ?? 0) * 100).toFixed(0)}%. ${LOCKED_PRINT_PROXY_LABEL}`
-          : "; pre-final-minute exact average variance shape")
-        + `. Brain/call unchanged.`,
-    };
-  })() : null;
-  // M10 corrected-signs bundled shadow: Coinbase maker-side flip (5/13/15/17
-  // + buyers%), factor 16 excluded (market double-count), timestamp-aligned
-  // lead-lag (3) / taker window (17) / correlation pairs (20), RSS
-  // word-boundary + no-future tone (24). Bundled: attribution to a single
-  // correction is not claimed. Kraken/OKX side = taker (see METHODOLOGY-A.md).
-  const signsShadow: MethodologyShadows["signs"] = (() => {
-    const cbFlow = signedFlowImbalance(s.trades, coinbaseTakerSide);
-    const flowCorr = cbFlow.imbalance;
-    const modified = new Map<number, number | null>();
-    if (flowCorr != null && s.trades.length >= 50) {
-      modified.set(5, clamp(flowCorr * (0.6 + Math.abs(flowCorr))));
-      if (s.candles.length > 6) {
-        const pxMove = Math.log(spot / (s.candles[s.candles.length - 6]?.close ?? spot));
-        const absorption = Math.abs(flowCorr) > 0.25 && Math.abs(pxMove) < sigma1m * 0.7
-          ? -Math.sign(flowCorr) * 0.45 : 0;
-        modified.set(13, clamp(flowCorr * 1.1 + absorption + tanh(pxMove / (sigma1m * 2)) * 0.3));
-      }
-    }
-    if (minsLeft <= 1.0 && s.book && s.trades.length >= 30) {
-      const recent = signedFlowImbalance(s.trades.slice(0, 100), coinbaseTakerSide);
-      if (recent.imbalance != null) {
-        modified.set(15, clamp(recent.imbalance * 1.3 + (imbalance ?? 0) * 0.6));
-      }
-    }
-    // Aligned taker window: common last-5-minutes across venues.
-    const windowStart = now - 5 * 60_000;
-    const inWindow = <T extends { time: number | null }>(rows: T[]) =>
-      rows.filter((t) => t.time != null && t.time >= windowStart && t.time <= now);
-    const cbWin = signedFlowImbalance(inWindow(s.trades), coinbaseTakerSide);
-    const krWin = signedFlowImbalance(inWindow(s.krakenTrades),
-      (side) => side === "b" ? "buy" : side === "s" ? "sell" : null);
-    const okWin = signedFlowImbalance(inWindow(s.okxTrades),
-      (side) => side === "buy" || side === "sell" ? side : null);
-    const buyPcts = [cbWin.buyPct, krWin.buyPct, okWin.buyPct]
-      .filter((v): v is number => v != null);
-    let buyersPctCorrected: number | null = null;
-    if (buyPcts.length) {
-      buyersPctCorrected = r1(mean(buyPcts) * 100);
-      modified.set(17, clamp((mean(buyPcts) - 0.5) * 2.4));
-    }
-    // Timestamp-aligned lead-lag (consecutive minutes present on both).
-    {
-      const krByT = new Map(s.krakenCandles.map((c) => [c.t, c.close]));
-      const pairs: Array<{ cb: number; kr: number }> = [];
-      for (let i = 1; i < s.candles.length; i++) {
-        const c0 = s.candles[i - 1], c1 = s.candles[i];
-        if (!c0 || !c1 || c1.t - c0.t !== 60_000) continue;
-        const k0 = krByT.get(c0.t), k1 = krByT.get(c1.t);
-        if (k0 && k1) pairs.push({ cb: Math.log(c1.close / c0.close), kr: Math.log(k1 / k0) });
-      }
-      if (pairs.length > 20) {
-        const last = pairs[pairs.length - 1]!;
-        const lead = (last.cb - last.kr)
-          + (mean(pairs.slice(-5).map((x) => x.cb)) - mean(pairs.slice(-5).map((x) => x.kr))) * 2;
-        modified.set(3, tanh(lead / (sigma1m * 2.5)));
-      }
-    }
-    // Correlation on consecutive aligned pairs only (no gap-spanning pairs).
-    {
-      const ethByT2 = new Map(s.ethCandles.map((c) => [c.t, c.close]));
-      const a: number[] = [], b: number[] = [];
-      for (let i = 1; i < s.candles.length; i++) {
-        const c0 = s.candles[i - 1], c1 = s.candles[i];
-        if (!c0 || !c1 || c1.t - c0.t !== 60_000) continue;
-        const e0 = ethByT2.get(c0.t), e1 = ethByT2.get(c1.t);
-        if (e0 && e1) { a.push(Math.log(c1.close / c0.close)); b.push(Math.log(e1 / e0)); }
-      }
-      if (a.length >= 60) {
-        const aa = a.slice(-60), bb = b.slice(-60);
-        const ma = mean(aa), mb = mean(bb);
-        const cov = mean(aa.map((v, i) => (v - ma) * ((bb[i] ?? 0) - mb)));
-        const corr = cov / Math.max(stdev(aa) * stdev(bb), 1e-12);
-        modified.set(20, clamp(Math.sign(trend15) * (1 - Math.abs(corr)) * 0.8
-          + tanh(trend15 / (sigma1m * 4)) * Math.abs(corr) * 0.3));
-      }
-    }
-    // RSS corrected tone (24).
-    if (news && (news.gdeltTone != null || news.rssCount3hCorrected > 0)) {
-      const legs: number[] = [];
-      if (news.gdeltTone != null && Number.isFinite(news.gdeltTone)) legs.push(tanh(news.gdeltTone / 2.5));
-      if (news.rssToneCorrected != null && news.rssCount3hCorrected > 0) {
-        legs.push(tanh(news.rssToneCorrected * 2));
-      }
-      if (legs.length) {
-        const rateRatio = news.rssCountPrior9hCorrected > 0
-          ? (news.rssCount3hCorrected / 3) / (news.rssCountPrior9hCorrected / 9) : 1;
-        const velBoost = clamp(0.7 + 0.3 * tanh(Math.log(Math.max(rateRatio, 0.05))), 0.5, 1.3);
-        modified.set(24, clamp(mean(legs) * velBoost));
-      }
-    }
-    modified.set(16, null); // market-gap excluded: no double-count
-    let availShadow = 0;
-    for (const [rank, , , w] of FACTORS) {
-      const score = modified.has(rank) ? modified.get(rank) : raw.get(rank)?.score;
-      if (score != null) availShadow += w;
-    }
-    if (!(availShadow > 0)) return null;
-    let weightedShadow = 0;
-    let w1Shadow = 0;
-    for (const [rank, , , w] of FACTORS) {
-      const score = modified.has(rank) ? modified.get(rank) : raw.get(rank)?.score;
-      if (score == null) continue;
-      weightedShadow += (w / availShadow) * score;
-      if (rank === 1) w1Shadow = w / availShadow;
-    }
-    const f1Score = raw.get(1)?.score ?? 0;
-    const adjShadow = w1Shadow < 1
-      ? (weightedShadow - w1Shadow * f1Score) / (1 - w1Shadow) : 0;
-    const pExact = shadowProb(pSettle, adjShadow);
-    const d = directionFromExact(pExact);
-    return {
-      version: SIGN_SHADOW_VERSION, weight: 0 as const,
-      probUp: d.probUpDisplay, direction: d.direction,
-      buyersPctCorrected,
-      detail: "Corrected-signs shadow (weight 0, bundled): Coinbase maker-side flip, factor 16 excluded, aligned lead-lag/taker/correlation windows, RSS word-boundary/no-future tone. Brain/call unchanged; bundled corrections cannot be attributed individually.",
-    };
-  })();
-  const shadows: MethodologyShadows = { settlement: settlementShadow, signs: signsShadow };
-  for (const [rank] of FACTORS) {
-    if (!inputProbes.has(rank)) noteInput(rank, { receivedAt: null, sourceAt: null, data: { rank, missing: true } });
+  // Recording data-quality floor (K-BUG-03): evaluated on every read so
+  // the UI can label a degraded display; maybeRecord enforces it.
+  const lastCandle = s.candles[s.candles.length - 1];
+  const candleAgeSec = lastCandle ? Math.max(0, (now - lastCandle.t) / 1000) : null;
+  const qualityReasons: string[] = [];
+  if (freshSpots.length < RECORDING_FLOOR.minFreshConstituents) {
+    qualityReasons.push(`only ${freshSpots.length} fresh constituent(s) in spot median (floor ≥${RECORDING_FLOOR.minFreshConstituents} with known age ≤${RECORDING_FLOOR.maxConstituentAgeSec}s)`);
   }
+  if (s.candles.length < RECORDING_FLOOR.minCandles) {
+    qualityReasons.push(`only ${s.candles.length} 1m candles (floor ≥${RECORDING_FLOOR.minCandles})`);
+  }
+  if (candleAgeSec == null || candleAgeSec > RECORDING_FLOOR.maxCandleAgeSec) {
+    qualityReasons.push(`last 1m candle ${candleAgeSec == null ? "missing" : `${Math.floor(candleAgeSec)}s old`} (floor ≤${RECORDING_FLOOR.maxCandleAgeSec}s)`);
+  }
+  if (rets60.length < RECORDING_FLOOR.minReturns60) {
+    qualityReasons.push(`only ${rets60.length} returns in last 60m (floor ≥${RECORDING_FLOOR.minReturns60}; sigma would rest on the floor)`);
+  }
+  // Sigma validation (K-BUG-19): implausible sigma or a stale last
+  // complete candle marks sigma degraded — below floor, nothing
+  // permanent records on it; the value is never clamped/invented.
+  if (sigma1m > SIGMA1M_MAX) {
+    qualityReasons.push(`sigma1m ${(sigma1m * 100).toFixed(3)}%/min exceeds sanity bound ${(SIGMA1M_MAX * 100).toFixed(1)}%/min — bad print or corrupt candles suspected, sigma degraded`);
+  }
+  // Candle recency stays governed by the K-BUG-03 floor above
+  // (last candle ≤360s): the Coinbase endpoint intermittently serves
+  // a ~5m-stale cached response on a healthy feed (observed
+  // 306–311s), so a tighter sigma-freshness bound would block
+  // recording on normal lag. K-BUG-19 recency validation is that
+  // floor plus partial-candle exclusion in returns().
+  if (availBase < RECORDING_FLOOR.minAvailableBaseWeight) {
+    qualityReasons.push(`available base weight ${availBase.toFixed(1)} of ${TOTAL_BASE_WEIGHT.toFixed(1)} (floor ≥${RECORDING_FLOOR.minAvailableBaseWeight})`);
+  }
+  const quality: DataQuality = {
+    ok: qualityReasons.length === 0,
+    reasons: qualityReasons,
+    freshConstituents: freshSpots.length,
+    candleCount: s.candles.length,
+    candleAgeSec: candleAgeSec != null ? Math.round(candleAgeSec) : null,
+    returns60: rets60.length,
+    availableBaseWeight: Math.round(availBase * 10) / 10,
+    totalBaseWeight: Math.round(TOTAL_BASE_WEIGHT * 10) / 10,
+  };
   return {
     factors,
-    inputProbes: [...inputProbes.values()].sort((a, b) => a.rank - b.rank),
     version: BRAIN_VERSION, versionLabel: BRAIN_VERSION_LABEL,
     probUp: cappedProbUp, direction, probDir,
-    flipRisk: r1(100 - probDir),
-    uncappedProbUp, uncappedProbDir, uncappedFlipRisk: r1(100 - uncappedProbDir),
+    flipRisk: displayHalfUp1(100 - probDir),
+    uncappedProbUp, uncappedProbDir,
+    uncappedFlipRisk: displayHalfUp1(100 - uncappedProbDirExact),
     quiet,
-    wait: {
-      active: quiet.active || !coverage.ok,
-      plainReason: plainWaitReason({
-        quietActive: quiet.active, hmmUnderflow: quiet.hmmUnderflow,
-        nearTarget: quiet.nearTarget, chop: quiet.chop, lowVol: quiet.lowVol,
-        lowEdge: quiet.lowEdge, coverageOk: coverage.ok, cap: QUIET_CAP,
-      }),
-      shadowWouldCall: shadowWouldCall(direction, uncappedProbDir),
-    },
-    shadows,
     sigma1m,
     buyersPct,
     sellersPct: buyersPct != null ? r1(100 - buyersPct) : null,
     weightedScore: weighted,
-    availableCount,
-    staleWarning: [
-      stale ? "A constituent feed is stale — probability pulled toward 50." : null,
-      !coverage.ok ? `WAIT — coverage/freshness gate: ${coverageReasons.join("; ")}. Confidence capped at ${QUIET_CAP}, NO TRADE.` : null,
-    ].filter(Boolean).join(" ") || null,
-    coverage,
+    availableCount: factors.filter((f) => f.score != null).length,
+    staleWarning: stale ? "A constituent feed is stale (>30s) and excluded from the spot median — probability pulled toward 50." : null,
+    quality,
+    coverageShadow,
+    factor16Shadow,
+    factor4CoverageShadow,
+    settlementShadow,
+    signcheckShadow,
+    hmmUnderflow,
+  };
+}
+
+// ---------- Batch 2 freshness gate (verdict only) ----------
+// Fail-closed paper verdict on stale/crossed inputs WITHOUT touching
+// the brain: factor scores/weights/equation/direction/Quiet cap are
+// computed exactly as before (rejecting these inputs inside factors
+// would move live probabilities — a methodology change, not done).
+// The gate only forces the $5 paper decision to WAIT / NO TRADE, in
+// display and in the recorded trade/stake. Thresholds reuse the
+// existing labeled bounds where they exist (client STALE >45s, tape
+// warn >120s, candle floor 360s, liquidation validity 75m, GDELT
+// cache drop 6h); slow-leg bounds are ~3-5x each leg's refresh TTL
+// so normal cache lag never gates, only a leg still scoring long
+// after it stopped refreshing. A missing leg is already weight 0 /
+// labeled partial and does not gate; a present-but-stale leg does.
+export const FRESHNESS_GATE = {
+  maxSnapshotAgeSec: 45,
+  maxTapeAgeSec: 120,
+  maxCandleAgeSec: RECORDING_FLOOR.maxCandleAgeSec,
+  maxLiqDataAgeMin: 15,
+  maxLiqNewestAgeMin: 75,
+  maxStableAgeMin: 30,
+  maxWhaleSampleAgeMin: 15,
+  maxRssAgeMin: 20,
+  maxGdeltAgeMin: 360,
+} as const;
+export type FreshnessGate = {
+  active: boolean; reasons: string[];
+  snapshotAgeSec: number; tapeAgeSec: number | null;
+  candleAgeSec: number | null;
+  bookCrossed: boolean; kalshiCrossed: boolean;
+  slowAgesMin: {
+    liqData: number | null; liqNewest: number | null;
+    stable: number | null; whaleSample: number | null;
+    rss: number | null; gdelt: number | null;
+  };
+};
+function freshnessGate(
+  snap: Snapshot, slow: SlowData | null, brain: Brain | null, nowMs: number,
+): FreshnessGate {
+  const reasons: string[] = [];
+  const snapshotAgeSec = Math.max(0, (nowMs - snap.at) / 1000);
+  if (snapshotAgeSec > FRESHNESS_GATE.maxSnapshotAgeSec) {
+    reasons.push(`snapshot ${Math.floor(snapshotAgeSec)}s old at verdict/receipt (>${FRESHNESS_GATE.maxSnapshotAgeSec}s)`);
+  }
+  const bestBid = snap.book?.bids[0]?.[0] ?? null;
+  const bestAsk = snap.book?.asks[0]?.[0] ?? null;
+  const bookCrossed = bestBid != null && bestAsk != null && bestBid >= bestAsk;
+  if (bookCrossed) {
+    reasons.push(`crossed Coinbase book (best bid ${fmt$(bestBid ?? 0)} ≥ best ask ${fmt$(bestAsk ?? 0)})`);
+  }
+  const m = snap.market;
+  const crossedSide = (bidV: unknown, askV: unknown) => {
+    const bid = posOrNull(bidV), ask = posOrNull(askV);
+    return bid != null && ask != null && bid >= ask;
+  };
+  const yesCrossed = crossedSide(m?.yes_bid_dollars, m?.yes_ask_dollars);
+  const noCrossed = crossedSide(m?.no_bid_dollars, m?.no_ask_dollars);
+  const kalshiCrossed = yesCrossed || noCrossed;
+  if (kalshiCrossed) {
+    reasons.push(`crossed Kalshi quote (${yesCrossed ? "YES" : "NO"} bid ≥ ask)`);
+  }
+  const tapeNewest = snap.trades.length ? Math.max(...snap.trades.map((t) => t.time)) : null;
+  const tapeAgeSec = tapeNewest != null ? Math.max(0, (snap.at - tapeNewest) / 1000) : null;
+  if (tapeAgeSec != null && tapeAgeSec > FRESHNESS_GATE.maxTapeAgeSec) {
+    reasons.push(`stale Coinbase tape (newest print ${Math.floor(tapeAgeSec)}s old, >${FRESHNESS_GATE.maxTapeAgeSec}s)`);
+  }
+  const lastCandle = snap.candles[snap.candles.length - 1];
+  const candleAgeSec = lastCandle ? Math.max(0, (snap.at - lastCandle.t) / 1000) : null;
+  // Coinbase candle recency + the rest of the floor ride quality
+  // (below floor already blocks recording; Batch 2 also blocks the
+  // displayed/recorded paper verdict instead of showing PAPER TRADE
+  // on a degraded read).
+  if (brain && !brain.quality.ok) {
+    reasons.push(`below data-quality floor (${brain.quality.reasons.join("; ")})`);
+  }
+  // Kraken/ETH candle legs still scoring on stale candles (factors
+  // 3/20): present-but-stale gates the verdict; missing is weight 0.
+  const legCandleAge = (cs: Candle[]) => {
+    const last = cs[cs.length - 1];
+    return last ? Math.max(0, (snap.at - last.t) / 1000) : null;
+  };
+  const krAge = legCandleAge(snap.krakenCandles);
+  if (brain?.factors[2]?.score != null && krAge != null && krAge > FRESHNESS_GATE.maxCandleAgeSec) {
+    reasons.push(`stale Kraken candles feeding factor 3 (last ${Math.floor(krAge)}s old, >${FRESHNESS_GATE.maxCandleAgeSec}s)`);
+  }
+  const ethAge = legCandleAge(snap.ethCandles);
+  if (brain?.factors[19]?.score != null && ethAge != null && ethAge > FRESHNESS_GATE.maxCandleAgeSec) {
+    reasons.push(`stale ETH candles feeding factor 20 (last ${Math.floor(ethAge)}s old, >${FRESHNESS_GATE.maxCandleAgeSec}s)`);
+  }
+  // Slow legs: ages at use time (nowMs), from each leg's own fetch
+  // instant — never the assembled slow-cache timestamp.
+  const ageMin = (at: number | null | undefined) =>
+    at != null && isFinite(at) ? Math.max(0, (nowMs - at) / 60_000) : null;
+  const liq = slow?.liq ?? null;
+  const liqDataAge = liq ? ageMin(liq.fetchedAt) : null;
+  const liqNewestAge = liq && liqDataAge != null && isFinite(liq.newestAgeMin)
+    ? liq.newestAgeMin + liqDataAge : null;
+  if (liq && liqDataAge != null && liqDataAge > FRESHNESS_GATE.maxLiqDataAgeMin) {
+    reasons.push(`stale liquidation leg (fetched ${liqDataAge.toFixed(0)}m ago, >${FRESHNESS_GATE.maxLiqDataAgeMin}m)`);
+  } else if (liq && liqNewestAge != null && liqNewestAge > FRESHNESS_GATE.maxLiqNewestAgeMin
+    && liq.newestAgeMin <= FRESHNESS_GATE.maxLiqNewestAgeMin) {
+    // Frozen-at-fetch age still scores in factor 11; effective age
+    // has left the last-60m validity window since.
+    reasons.push(`liquidation newest print ${liqNewestAge.toFixed(0)}m old at verdict (>${FRESHNESS_GATE.maxLiqNewestAgeMin}m validity)`);
+  }
+  const whale = slow?.whale ?? null;
+  const stableAge = whale?.stableChg1dPct != null ? ageMin(whale.stableFetchedAt) : null;
+  if (whale?.stableChg1dPct != null && (stableAge == null || stableAge > FRESHNESS_GATE.maxStableAgeMin)) {
+    reasons.push(`stale stablecoin leg (${stableAge == null ? "fetch age unknown" : `fetched ${stableAge.toFixed(0)}m ago`}, >${FRESHNESS_GATE.maxStableAgeMin}m)`);
+  }
+  const whaleSampleAge = whale?.whaleCount != null ? ageMin(whale.whaleSampledAt) : null;
+  if (whale?.whaleCount != null && (whaleSampleAge == null || whaleSampleAge > FRESHNESS_GATE.maxWhaleSampleAgeMin)) {
+    reasons.push(`stale whale sample (${whaleSampleAge == null ? "sample age unknown" : `last sample ${whaleSampleAge.toFixed(0)}m ago`}, >${FRESHNESS_GATE.maxWhaleSampleAgeMin}m)`);
+  }
+  const news = slow?.news ?? null;
+  const rssAge = news?.rssTone != null ? ageMin(news.rssFetchedAt) : null;
+  if (news?.rssTone != null && (rssAge == null || rssAge > FRESHNESS_GATE.maxRssAgeMin)) {
+    reasons.push(`stale RSS news leg (${rssAge == null ? "fetch age unknown" : `fetched ${rssAge.toFixed(0)}m ago`}, >${FRESHNESS_GATE.maxRssAgeMin}m)`);
+  }
+  const gdeltAge = news?.gdeltTone != null && news.gdeltAgeMin != null
+    ? news.gdeltAgeMin + Math.max(0, (nowMs - news.fetchedAt) / 60_000) : null;
+  if (gdeltAge != null && gdeltAge > FRESHNESS_GATE.maxGdeltAgeMin) {
+    reasons.push(`stale GDELT tone (${gdeltAge.toFixed(0)}m old, >${FRESHNESS_GATE.maxGdeltAgeMin}m)`);
+  }
+  const r1n = (v: number | null) => v == null ? null : Math.round(v * 10) / 10;
+  return {
+    active: reasons.length > 0, reasons,
+    snapshotAgeSec: Math.round(snapshotAgeSec * 10) / 10,
+    tapeAgeSec: tapeAgeSec != null ? Math.round(tapeAgeSec) : null,
+    candleAgeSec: candleAgeSec != null ? Math.round(candleAgeSec) : null,
+    bookCrossed, kalshiCrossed,
+    slowAgesMin: {
+      liqData: r1n(liqDataAge), liqNewest: r1n(liqNewestAge),
+      stable: r1n(stableAge), whaleSample: r1n(whaleSampleAge),
+      rss: r1n(rssAge), gdelt: r1n(gdeltAge),
+    },
   };
 }
 
 // ---------- paper book discipline ----------
-function paperDecision(
-  probDir: number, askDir: number | null, quiet?: QuietZone, coverage?: CoverageGate,
-) {
-  const base = {
-    trade: false, edge: null as number | null, netEdge: null as number | null,
-    stake: 0, contracts: null as number | null, fee: null as number | null,
-    cost: null as number | null, gateVersion: GATE_VERSION,
+// Paper-book execution honesty (K-BUG-30, owner-approved Batch C
+// 2026-12-27): the edge gate is NET of the Kalshi taker fee per
+// contract, contracts are integer, and stake/fee/PnL are exactly
+// executable: max integer contracts C with C*ask + fee(C) <= $5,
+// fee(C) = ceil(0.07*C*ask*(1-ask) to the cent), stake = actual
+// spend (<= $5). Stored `edge` is net edge from this change on;
+// historical rows keep their recorded gross edge, never rewritten.
+// Quiet Zone low-edge trigger remains gross (labeled as such) —
+// changing Quiet activation is a separate gated decision.
+export type BookLevel = { price: number; size: number };
+export type PaperFill = {
+  contracts: number; fee: number; stake: number;
+  avgAsk: number | null; levelsUsed: number; walked: boolean;
+};
+// L2 (Methodology A): integer contracts only, walked through the
+// real Kalshi book levels cheapest-first, taker fee rounded UP to
+// the cent PER LEVEL (fee_i = ceil(0.07*c_i*p_i*(1-p_i) to cent)),
+// total spend incl. fees <= $5. A single VWAP fee understates the
+// executable cost when the fill walks levels; per-level rounding
+// is the honest executable book. Prospective era only.
+function paperFillLevels(levels: BookLevel[], budget = 5): PaperFill {
+  const sorted = levels
+    .filter((l) => isFinite(l.price) && l.price > 0 && l.price < 1 && isFinite(l.size) && Math.floor(l.size) >= 1)
+    .map((l) => ({ price: l.price, size: Math.floor(l.size) }))
+    .sort((a, b) => a.price - b.price);
+  let remaining = budget;
+  let contracts = 0;
+  let cost = 0;
+  let fee = 0;
+  let levelsUsed = 0;
+  for (const level of sorted) {
+    if (remaining <= 0) break;
+    const feeFor = (c: number) => Math.ceil(0.07 * c * level.price * (1 - level.price) * 100) / 100;
+    let c = Math.min(level.size, Math.floor(remaining / level.price));
+    while (c > 0 && c * level.price + feeFor(c) > remaining + 1e-9) c--;
+    if (c < 1) break;
+    const levelFee = feeFor(c);
+    contracts += c;
+    cost += c * level.price;
+    fee += levelFee;
+    remaining -= c * level.price + levelFee;
+    levelsUsed++;
+  }
+  fee = Math.round(fee * 100) / 100;
+  return {
+    contracts, fee,
+    stake: Math.round((cost + fee) * 100) / 100,
+    avgAsk: contracts > 0 ? cost / contracts : null,
+    levelsUsed, walked: levelsUsed > 1,
   };
-  if (coverage && !coverage.ok) {
-    const gate = evaluatePaperGate(probDir, askDir);
+}
+function paperFill(askDir: number): PaperFill {
+  // Single-level fallback (book unavailable): same integer/per-level
+  // math on the best ask alone, labeled as such in the reason —
+  // depth is never invented.
+  return paperFillLevels([{ price: askDir, size: Number.MAX_SAFE_INTEGER }]);
+}
+const askLevelsFor = (snap: Snapshot, direction: "UP" | "DOWN"): BookLevel[] | null => {
+  const levels = direction === "UP" ? snap.kalshiAskLevels?.yes : snap.kalshiAskLevels?.no;
+  return levels && levels.length ? levels : null;
+};
+function paperDecision(
+  probDir: number, askDir: number | null, quiet?: QuietZone,
+  gate?: FreshnessGate | null, levels?: BookLevel[] | null,
+) {
+  const fill = levels && levels.length
+    ? paperFillLevels(levels)
+    : askDir != null && askDir > 0 && askDir < 1 ? paperFill(askDir) : null;
+  // L2 consistency: quote ask and orderbook are fetched at different
+  // instants and can disagree by several cents in a fast window.
+  // When book levels exist, the executable ask IS the cheapest
+  // level — displayed/stored askDir must match the fill the edge
+  // was computed on, never the older quote.
+  const execAsk = levels && levels.length
+    ? Math.min(...levels.map((l) => l.price))
+    : (askDir ?? null);
+  const avgAsk = fill?.avgAsk ?? null;
+  const netEdge = fill && avgAsk != null && fill.contracts > 0
+    ? probDir / 100 - avgAsk - fill.fee / fill.contracts : null;
+  const fillLabel = fill && fill.contracts > 0
+    ? fill.walked
+      ? `walked ${fill.levelsUsed} book levels, avg ask ${(avgAsk! * 100).toFixed(1)}¢, fees rounded up per level`
+      : levels && levels.length
+        ? `filled at best book level ${(avgAsk! * 100).toFixed(1)}¢, fee rounded up per level`
+        : `single-ask fallback ${(avgAsk! * 100).toFixed(1)}¢ (Kalshi book depth unavailable, never invented), fee rounded up`
+    : "no fill";
+  // Batch 2 freshness gate first: stale/crossed inputs force WAIT /
+  // NO TRADE whatever the edge or Quiet state. Edge stays shown for
+  // honesty; brain probability/direction/Quiet cap are untouched.
+  if (gate?.active) {
     return {
-      ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
-      reason: `${plainWaitReason({ quietActive: quiet?.active ?? false, hmmUnderflow: quiet?.hmmUnderflow ?? false, nearTarget: quiet?.nearTarget ?? false, chop: quiet?.chop ?? null, lowVol: quiet?.lowVol ?? null, lowEdge: quiet?.lowEdge ?? null, coverageOk: false, cap: QUIET_CAP })} (Detail: coverage/freshness gate — ${coverage.reasons.join("; ")}.)`,
+      trade: false, edge: netEdge,
+      edgeBasis: quiet?.active ? "capped" as const : "uncapped" as const,
+      stake: 0, contracts: null as number | null, fee: null as number | null,
+      avgAsk, levelsUsed: fill?.levelsUsed ?? 0, fillLabel, askDir: execAsk,
+      reason: `STALE — WAIT / NO TRADE (freshness gate, Batch 2): ${gate.reasons.join("; ")}. Brain probability, direction, and Quiet cap 58.0 unchanged — verdict gated only, never a rewritten call.${quiet?.active ? " Quiet Zone is also active (WAIT)." : ""} ${netEdge != null ? `Net edge ${(netEdge * 100).toFixed(2)}pts after fee shown for honesty, not traded.` : "Net edge unavailable — no live ask."}`,
     };
   }
+  // Probability basis of the edge, labeled everywhere it is shown
+  // (EDGE NET tile fix, owner-approved 2026-12-27): quiet decisions
+  // price off the capped displayed probability, all others off the
+  // uncapped brain read. The fee adjustment is identical either way.
+  const edgeBasis = quiet?.active ? "capped" as const : "uncapped" as const;
+  const basisLabel = `${edgeBasis} ${probDir.toFixed(1)} basis`;
   if (quiet?.active) {
-    const gate = evaluatePaperGate(probDir, askDir);
     return {
-      ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
-      reason: `${plainWaitReason({ quietActive: true, hmmUnderflow: quiet.hmmUnderflow, nearTarget: quiet.nearTarget, chop: quiet.chop, lowVol: quiet.lowVol, lowEdge: quiet.lowEdge, coverageOk: true, cap: quiet.cap })} (Detail: ${quiet.reasons.join("; ")}.)`,
+      trade: false, edge: netEdge, edgeBasis, stake: 0, contracts: null as number | null, fee: null as number | null,
+      avgAsk, levelsUsed: fill?.levelsUsed ?? 0, fillLabel, askDir: execAsk,
+      reason: `QUIET ZONE — WAIT. ${quiet.reasons.join("; ")}. Confidence capped at ${quiet.cap.toFixed(1)} (uncapped shown in shadow log) — NO TRADE forced. ${netEdge != null ? `Net edge ${(netEdge * 100).toFixed(2)}pts after fee on ${basisLabel}` : "Net edge unavailable — no live ask"}`,
     };
   }
-  if (askDir == null || askDir <= 0 || askDir >= 1) {
-    return { ...base, reason: "No live ask — NO TRADE" };
+  if (execAsk == null || execAsk <= 0 || execAsk >= 1 || !fill || fill.contracts < 1 || netEdge == null) {
+    return { trade: false, edge: null as number | null, edgeBasis, stake: 0, contracts: null as number | null, fee: null as number | null, avgAsk, levelsUsed: 0, fillLabel, askDir: execAsk, reason: "No live ask — NO TRADE" };
   }
-  // H8/L2: gate on NET edge after fees; integer contracts; $5 budget,
-  // stake = entry cost. Zero whole contracts affordable = NO TRADE.
-  const { contracts, fee, cost } = paperSize(askDir, 5);
-  if (contracts < 1) {
-    const gate = evaluatePaperGate(probDir, askDir, contracts);
-    return { ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
-      reason: "No whole contract fits the $5 budget at this ask after fees — NO TRADE" };
-  }
-  const gate = evaluatePaperGate(probDir, askDir, contracts);
-  if (!gate.ok) {
+  const edge = netEdge;
+  const trade = edge >= 0.04 && (avgAsk ?? execAsk) >= 0.05 && (avgAsk ?? execAsk) <= 0.92 && probDir >= 55;
+  if (!trade) {
     return {
-      ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
-      reason: `${gate.reasons.join("; ")} — NO TRADE, price not worth it`,
+      trade: false, edge, edgeBasis, stake: 0, contracts: null, fee: null,
+      avgAsk, levelsUsed: fill.levelsUsed, fillLabel, askDir: execAsk,
+      reason: probDir < 55 ? `Lean too weak (${probDir.toFixed(1)} < 55.0) — NO TRADE. Net edge ${(edge * 100).toFixed(2)}pts after fee on ${basisLabel}`
+        : edge < 0.04 ? `Net edge ${(edge * 100).toFixed(2)}pts (after fee, ${basisLabel}) < 4.0 required — NO TRADE, price not worth it`
+        : `Ask outside 5¢–92¢ discipline band — NO TRADE. Net edge ${(edge * 100).toFixed(2)}pts after fee on ${basisLabel}`,
     };
   }
   return {
-    trade: true, edge: gate.grossEdge, netEdge: gate.netEdge,
-    stake: cost, contracts, fee, cost, gateVersion: GATE_VERSION,
-    reason: `Net edge ${((gate.netEdge ?? 0) * 100).toFixed(1)}pts after fees at ${(askDir * 100).toFixed(1)}¢ — $${cost.toFixed(2)} paper trade ($5 budget)`,
+    trade: true, edge, edgeBasis, stake: fill.stake, contracts: fill.contracts, fee: fill.fee,
+    avgAsk, levelsUsed: fill.levelsUsed, fillLabel, askDir: execAsk,
+    reason: `Net edge ${(edge * 100).toFixed(2)}pts after per-level fees on ${basisLabel} — $5 paper trade (${fill.contracts} integer contracts, ${fillLabel}, $${fill.stake.toFixed(2)} incl. $${fill.fee.toFixed(2)} fees)`,
   };
 }
 
-// ---------- feed health (migration 0014) ----------
-const FEED_STALE_MS = 10 * 60_000;
-
-function slowFeedProbes(slow: SlowData | null): FeedProbe[] {
-  return [
-    { key: "slow_liquidations", name: "OKX liquidations (shadow)", critical: false, ok: slow?.liq != null,
-      zeroReason: "OKX liquidation proxy did not answer; factor 11 is UNAVAILABLE weight 0." },
-    { key: "slow_whale_stablecoin", name: "Whale / stablecoin supply", critical: false, ok: slow?.whale != null,
-      zeroReason: "Whale/stablecoin proxy did not answer; factor 22 is UNAVAILABLE weight 0." },
-    { key: "slow_news", name: "News / GDELT / RSS", critical: false, ok: slow?.news != null,
-      zeroReason: "News tone/velocity did not answer; factor 24 is UNAVAILABLE weight 0." },
-  ];
-}
-
-// M6: one atomic upsert per probe (counters incremented in SQL, no
-// read-modify-write lost updates), issued in parallel, and throttled to
-// once a minute per database so poll frequency cannot inflate checks or
-// write-amplify. First call always writes.
-const feedHealthLastWrite = new WeakMap<object, number>();
-async function recordFeedHealth(ctx: Ctx, probes: FeedProbe[]): Promise<void> {
-  if (!probes.length) return;
-  const db = ctx.db<typeof schema>();
-  const nowMs = Date.now();
-  if (nowMs - (feedHealthLastWrite.get(db) ?? 0) < 55_000) return;
-  feedHealthLastWrite.set(db, nowMs);
-  const now = new Date(nowMs);
-  const fh = schema.feedHealth;
-  await Promise.all(probes.map((p) => db.insert(fh).values({
-    key: p.key, name: p.name, critical: p.critical ? 1 : 0,
-    lastOkAt: p.ok ? now : null,
-    failingSince: p.ok ? null : now,
-    lastErrorAt: p.ok ? null : now,
-    lastError: p.ok ? null : (p.error ?? "No response"),
-    lastZeroReason: p.ok ? null : p.zeroReason,
-    consecutiveFailures: p.ok ? 0 : 1,
-    checks: 1,
-    failures: p.ok ? 0 : 1,
-    updatedAt: now,
-  }).onConflictDoUpdate({
-    target: fh.key,
-    set: {
-      name: p.name,
-      critical: p.critical ? 1 : 0,
-      lastOkAt: p.ok ? now : sql`${fh.lastOkAt}`,
-      failingSince: p.ok ? null : sql`coalesce(${fh.failingSince}, ${nowMs})`,
-      lastErrorAt: p.ok ? sql`${fh.lastErrorAt}` : now,
-      lastError: p.ok ? sql`${fh.lastError}` : (p.error ?? "No response"),
-      lastZeroReason: p.ok ? sql`${fh.lastZeroReason}` : p.zeroReason,
-      consecutiveFailures: p.ok ? 0 : sql`${fh.consecutiveFailures} + 1`,
-      checks: sql`${fh.checks} + 1`,
-      failures: sql`${fh.failures} + ${p.ok ? 0 : 1}`,
-      updatedAt: now,
-    },
-  })));
-}
-
-async function syncFeedHealth(ctx: Ctx, snap: Snapshot, slow: SlowData | null, dispatchAlerts = true): Promise<void> {
-  if (!snap.feedsRecorded) {
-    await recordFeedHealth(ctx, [...snap.feeds, ...slowFeedProbes(slow)]);
-    snap.feedsRecorded = true;
-  }
-  if (dispatchAlerts) {
-    await dispatchFeedHealthAlerts(ctx);
-    await retryFailedSettlementAlerts(ctx).catch(() => undefined);
-  }
-}
-
 // ---------- record + grade ----------
-async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Promise<{ graded: number; voided: number }> {
-  const dispatchAlerts = opts?.dispatchAlerts !== false;
-  const db = ctx.db<typeof schema>();
-  // H5: bounded oldest-first batch, bounded concurrency — a backlog can
-  // never serially blow past the next minute-5 lock.
-  const pending = await db.select().from(schema.windows)
-    .where(and(eq(schema.windows.status, "pending"), lt(schema.windows.closeTime, new Date())))
-    .orderBy(asc(schema.windows.closeTime)).limit(50);
-  let graded = 0;
-  let voided = 0;
-  await mapPool(pending, 5, async (w) => {
-    const data = await getJson(
-      `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
-    const mkt = data?.market;
-    if (!mkt) return;
-    // H6: grade only settled/determined/finalized WITH an explicit result,
-    // ticker/strike validated. Determined-no-result stays pending.
-    const parsed = parseSettlement(mkt, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") return;
-    if (parsed.kind === "void") {
-      const updated = await db.update(schema.windows)
-        .set({
-          status: "void", result: null, expirationValue: parsed.expirationValue,
-          correct: null, pnl: null, gradedAt: new Date(),
-          settlementResultRaw: null, settlementValue: null,
-          settlementStatus: typeof mkt.status === "string" ? mkt.status : parsed.status,
-          settlementTs: typeof mkt.settlement_ts === "string" ? mkt.settlement_ts : null,
-        })
-        .where(and(eq(schema.windows.id, w.id), eq(schema.windows.status, "pending")))
-        .returning({ id: schema.windows.id });
-      if (updated.length) voided++;
-      return;
+// Grader bounds (K-BUG-08 safe part): pending-only + already-closed rows,
+// oldest first, capped per pass so a settlement lag/outage can never make
+// a poll re-fetch every stuck row. The same ticker is fetched once per
+// short window across all five graders (dedupe cache), fetches run with a
+// small concurrency cap, and a ticker that fails or is not settled yet
+// backs off instead of being refetched every ~10s poll.
+// K-BUG-07 (owner-approved 2026-12-27): grading is official-result-only
+// in all five graders — Kalshi result exactly "yes" -> UP or "no" ->
+// DOWN. The expiration_value fallback is removed; expiration value is
+// metadata recorded only alongside an official result, never a grading
+// input. No official result = row stays pending. Already-graded rows
+// are never regraded or rewritten.
+const GRADE_BATCH = 24;
+// `at` is the fetch COMPLETION instant (Batch 3): the 15s TTL runs
+// from when the response landed, not from when the request started,
+// so a slow fetch cannot expire its own cache entry on arrival.
+const gradeMarketCache = new Map<string, { at: number; mkt: any | null }>();
+const gradeBackoffUntil = new Map<string, number>();
+const gradeInFlight = new Map<string, Promise<any | null>>();
+
+async function fetchGradeMarket(ticker: string): Promise<any | null> {
+  const now = Date.now();
+  const cached = gradeMarketCache.get(ticker);
+  if (cached && now - cached.at < 15_000) return cached.mkt;
+  if ((gradeBackoffUntil.get(ticker) ?? 0) > now) return null;
+  // Single-flight per ticker (Batch 3): the five graders plus a
+  // concurrent poll/cron share one Kalshi fetch for the same window.
+  return coalesce(gradeInFlight, ticker, async () => {
+    const data = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${ticker}`);
+    const completedAt = Date.now();
+    const mkt = data?.market && typeof data.market === "object" ? data.market : null;
+    // Retention (Batch 3): evict oldest entries past 200 instead of
+    // clearing the whole cache (which forced a refetch burst).
+    while (gradeMarketCache.size >= 200) {
+      const oldest = gradeMarketCache.keys().next().value;
+      if (oldest == null) break;
+      gradeMarketCache.delete(oldest);
     }
-    const result = parsed.result;
+    gradeMarketCache.set(ticker, { at: completedAt, mkt });
+    if (!mkt) {
+      gradeBackoffUntil.set(ticker, completedAt + 60_000);
+    } else if (mkt.result !== "yes" && mkt.result !== "no") {
+      // No official result yet (an expiration value alone never settles
+      // a row, K-BUG-07) — recheck in 30s, not on every poll.
+      gradeBackoffUntil.set(ticker, completedAt + 30_000);
+    } else {
+      gradeBackoffUntil.delete(ticker);
+    }
+    return mkt;
+  });
+}
+
+async function settledOutcome(
+  ticker: string,
+): Promise<{ result: "UP" | "DOWN"; expVal: number | null } | null> {
+  const mkt = await fetchGradeMarket(ticker);
+  if (!mkt) return null;
+  // Batch 1: the returned market must be the market asked for. A
+  // mismatched ticker is never graded against this row; back off and
+  // leave the row pending rather than settling it on another window.
+  if (mkt.ticker !== ticker) {
+    logErr("grade ticker mismatch", new Error(`requested ${ticker}, Kalshi returned ${String(mkt.ticker)}`));
+    gradeBackoffUntil.set(ticker, Date.now() + 60_000);
+    return null;
+  }
+  // Official result only (K-BUG-07): anything other than exactly
+  // "yes"/"no" leaves the row pending, whatever expiration_value,
+  // spot, or BRTI approximation says.
+  if (mkt.result !== "yes" && mkt.result !== "no") return null;
+  const rawExp = mkt.expiration_value !== "" && mkt.expiration_value != null
+    ? Number(mkt.expiration_value) : null;
+  const expVal = rawExp != null && isFinite(rawExp) ? rawExp : null;
+  return { result: mkt.result === "yes" ? "UP" : "DOWN", expVal };
+}
+
+// Run fn over items with at most 4 in flight; returns how many returned true.
+async function gradeBatch<T>(items: T[], fn: (item: T) => Promise<boolean>): Promise<number> {
+  let graded = 0;
+  for (let i = 0; i < items.length; i += 4) {
+    const outcomes = await Promise.all(items.slice(i, i + 4).map((item) => fn(item)));
+    graded += outcomes.filter(Boolean).length;
+  }
+  return graded;
+}
+
+async function gradePending(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const w = schema.windows;
+  const pending = await db.select({
+    id: w.id, ticker: w.ticker, direction: w.direction,
+    trade: w.trade, contracts: w.contracts, stake: w.stake,
+  }).from(w)
+    .where(and(eq(w.status, "pending"), lt(w.closeTime, new Date())))
+    .orderBy(asc(w.closeTime))
+    .limit(GRADE_BATCH);
+  return gradeBatch(pending, async (w) => {
+    const outcome = await settledOutcome(w.ticker);
+    if (!outcome) return false;
+    const { result, expVal } = outcome;
     const correct = w.direction === result ? 1 : 0;
     let pnl: number | null = null;
-    if (w.trade && w.contracts != null) {
-      // H9: prospective cohort win = contracts - cost, loss = -cost;
-      // legacy rows keep stake basis as recorded.
-      const basis = w.gateVersion ? (w.entryCost ?? w.stake) : w.stake;
-      const rawPnl = correct ? w.contracts - basis : -basis;
-      pnl = Number.isFinite(rawPnl) ? rawPnl : null;
-    }
-    const settlementValueNum = mkt.settlement_value_dollars != null && mkt.settlement_value_dollars !== ""
-      ? Number(mkt.settlement_value_dollars) : null;
-    const settlementValue = settlementValueNum != null && isFinite(settlementValueNum) ? settlementValueNum : null;
+    if (w.trade && w.contracts != null) pnl = correct ? w.contracts - w.stake : -w.stake;
+    // Batch 1 grade guard: only a still-pending, result-IS-NULL row
+    // may transition, and the update must return this exact ticker —
+    // a concurrent pass that graded first (or any mismatch) counts
+    // as not graded here and never overwrites the stored grade.
     const updated = await db.update(schema.windows)
-      .set({
-        status: "graded", result, expirationValue: parsed.expirationValue, correct, pnl,
-        gradedAt: new Date(),
-        settlementResultRaw: parsed.rawResult, settlementValue,
-        settlementStatus: typeof mkt.status === "string" ? mkt.status : parsed.status,
-        settlementTs: typeof mkt.settlement_ts === "string" ? mkt.settlement_ts : null,
-      })
-      .where(and(eq(schema.windows.id, w.id), eq(schema.windows.status, "pending")))
-      .returning({ id: schema.windows.id });
-    if (!updated.length) return;
-    graded++;
-    if (dispatchAlerts && w.trade === 1 && pnl != null) {
-      await dispatchPaperSettlementAlert(ctx, {
-        ticker: w.ticker, direction: w.direction, pnl, result, correct,
-      }).catch(() => undefined);
-    }
+      .set({ status: "graded", result, expirationValue: expVal, correct, pnl, gradedAt: new Date() })
+      .where(and(
+        eq(schema.windows.id, w.id),
+        eq(schema.windows.ticker, w.ticker),
+        eq(schema.windows.status, "pending"),
+        isNull(schema.windows.result),
+      ))
+      .returning({ ticker: schema.windows.ticker });
+    return updated.length === 1 && updated[0]?.ticker === w.ticker;
   });
-  return { graded, voided };
 }
 
-async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: number | null = null): Promise<string> {
-  const m = snap.market;
-  const window = marketWindowOf(m);
-  if (!m || !window) return "no-market";
-  if (!Number.isFinite(snap.spot) || snap.spot <= 0
-    || !Number.isFinite(brain.probUp) || !Number.isFinite(brain.probDir)) return "invalid-inputs";
-  const db = ctx.db<typeof schema>();
-  const openMs = window.openMs;
-  const closeMs = window.closeMs;
-  const elapsedMin = (Date.now() - openMs) / 60_000;
-  const existing = await db.select().from(schema.windows).where(eq(schema.windows.ticker, m.ticker));
-  if (existing.length) return "already-recorded";
-  if (elapsedMin < 5) return "before-minute-5";
-  if (Date.now() > closeMs - 20_000) return "too-late-to-call";
-  const askDir = decisionAsk(m, brain.direction, snap.askLevels);
-  const dec = paperDecision(brain.probDir, askDir, brain.quiet, brain.coverage);
-  const lockedAt = new Date();
-  // Actual lock delay from the scheduled minute-5 time, and the data fetch
-  // duration passed in by the caller. These let production check the grace.
-  const lockDelayMs = Math.max(0, lockedAt.getTime() - (openMs + MINUTE_5_LOCK_OFFSET_MS));
-  // Check inputs against the scheduled minute-5 lock time plus the fetch
-  // grace, not the later actual record time of a late lock. Store the grace
-  // used for this row so later grace changes do not re-audit old rows.
-  const graceMs = MINUTE_5_FETCH_GRACE_MS;
-  const scheduledLockAtMs = minute5InputCutoffMs(openMs, graceMs);
-  const pointInTime = buildFactorInputReceipt(brain.inputProbes, lockedAt.getTime(), scheduledLockAtMs);
-  // A factor input after the minute-5 lock time is look-ahead data. Block the
-  // new paper trade: the call is still recorded, but trade stays 0 with no
-  // paper terms. Old rows are untouched.
-  const inputAfterLock = !pointInTime.ok;
-  // Paper fill check against the ask ladder (L2 integer contracts,
-  // per-level fees). Missing book = UNKNOWN / NO TRADE; a thin book is
-  // NO TRADE; a partial fill keeps only affordable whole contracts and
-  // stores the real entry cost as stake. Old rows are untouched.
-  let trade = dec.trade && !inputAfterLock;
-  let stake = inputAfterLock ? 0 : dec.stake;
-  let contracts = inputAfterLock ? null : dec.contracts;
-  let fee = inputAfterLock ? null : dec.fee;
-  let cost = inputAfterLock ? null : dec.cost;
-  let entryAsk = askDir;
-  let edge = dec.edge;
-  let fillStatus: string | null = null;
-  let fillAskDepth: number | null = null;
-  let fillPlannedContracts: number | null = null;
-  if (!inputAfterLock && dec.trade && askDir != null) {
-    const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
-    const plan = planPaperFill(askDir, levels, 5, brain.probDir);
-    fillStatus = plan.status;
-    fillAskDepth = plan.depthAtAsk;
-    fillPlannedContracts = plan.plannedContracts;
-    trade = plan.trade;
-    stake = plan.stake;
-    contracts = plan.contracts;
-    fee = plan.fee;
-    cost = plan.cost;
-    if (plan.ask != null) {
-      entryAsk = plan.ask;
-      edge = brain.probDir / 100 - plan.ask;
-    }
+// Missed-row persistence (K-BUG-03 + Batch 1 denominator): a missed
+// row is written only for a Kalshi market actually observed (the
+// current window at eligibility end, or a settled market returned by
+// Kalshi after close) and only when no row exists for that ticker —
+// windows and reasons are never invented. Inside the window the row
+// is written only once recording eligibility has ended (close-20s),
+// so a transient floor failure that recovers can still record (late
+// cohort rules unchanged). Batch 1 closes the old final-20-seconds
+// hole: if no pass ran in [close-20s, close), the settled-market list
+// in the next snapshot reconciles the window as missed, so the
+// denominator stays complete. Missed rows never grade and are
+// excluded from record cohorts; no call is ever backfilled.
+const observedMissedReasons = new Map<string, { reason: string; at: number }>();
+function rememberMissedReason(ticker: string, reason: string): void {
+  const now = Date.now();
+  for (const [k, v] of observedMissedReasons) {
+    if (now - v.at > 2 * 3600_000) observedMissedReasons.delete(k);
   }
+  if (observedMissedReasons.size > 50) observedMissedReasons.clear();
+  observedMissedReasons.set(ticker, { reason: reason.slice(0, 500), at: now });
+}
+
+// A Kalshi market object is usable for a missed row only with the
+// exact series/ticker shape, finite floor_strike > 0, and a sane
+// 15-minute open<close span — every stored field comes from Kalshi.
+function observedMarket(m: any): { ticker: string; openMs: number; closeMs: number; floorStrike: number } | null {
+  if (!m || typeof m !== "object") return null;
+  if (typeof m.ticker !== "string" || !m.ticker.startsWith("KXBTC15M-")) return null;
+  if (m.event_ticker != null && !(typeof m.event_ticker === "string" && m.event_ticker.startsWith("KXBTC15M-"))) return null;
+  if (m.series_ticker != null && m.series_ticker !== "KXBTC15M") return null;
+  const floorStrike = posOrNull(m.floor_strike);
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  if (floorStrike == null || !isFinite(openMs) || !isFinite(closeMs)) return null;
+  const spanMs = closeMs - openMs;
+  if (spanMs < 10 * 60_000 || spanMs > 20 * 60_000) return null;
+  return { ticker: m.ticker, openMs, closeMs, floorStrike };
+}
+
+async function insertMissedRow(
+  ctx: Ctx,
+  mkt: { ticker: string; openMs: number; closeMs: number; floorStrike: number },
+  reason: string,
+  spot: number | null,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select({ id: schema.windows.id }).from(schema.windows)
+    .where(eq(schema.windows.ticker, mkt.ticker)).limit(1);
+  if (existing.length) {
+    observedMissedReasons.delete(mkt.ticker);
+    return false;
+  }
+  const inserted = await db.insert(schema.windows).values({
+    ticker: mkt.ticker,
+    openTime: new Date(mkt.openMs),
+    closeTime: new Date(mkt.closeMs),
+    floorStrike: mkt.floorStrike,
+    status: "missed",
+    direction: null, probUp: null, probDir: null, flipRisk: null,
+    askDir: null, edge: null, trade: 0, stake: 0, contracts: null, fee: null,
+    spot,
+    buyersPct: null, sellersPct: null,
+    recordedAt: null, recordMinute: null, late: 0,
+    factorsJson: null, brainVersion: BRAIN_VERSION, extremeJson: null,
+    missedReason: reason.slice(0, 500),
+  }).onConflictDoNothing().returning({ id: schema.windows.id });
+  if (inserted.length) observedMissedReasons.delete(mkt.ticker);
+  return inserted.length > 0;
+}
+
+async function ensureMissedRow(ctx: Ctx, snap: Snapshot, reason: string): Promise<boolean> {
+  const mkt = observedMarket(snap.market);
+  if (!mkt) return false;
+  // Remember the contemporaneous reason even before eligibility ends,
+  // so post-close reconciliation stores what was actually observed
+  // instead of a generic reason (same process only; after a restart
+  // the generic reconciled reason is used — never invented detail).
+  rememberMissedReason(mkt.ticker, reason);
+  if (!isCurrentMarket(snap.market, Date.now())) return false;
+  const elapsedMin = (Date.now() - mkt.openMs) / 60_000;
+  if (elapsedMin < 5 || Date.now() <= mkt.closeMs - 20_000) return false;
+  return insertMissedRow(ctx, mkt, reason,
+    isFinite(snap.spot) && snap.spot > 0 ? snap.spot : null);
+}
+
+// Batch 1 missed reconciliation: every settled KXBTC15M market Kalshi
+// returns in this snapshot that closed with no windows row is a
+// missed window (no call was recorded before eligibility ended) and
+// is recorded as missed so the denominator is complete. Bounded to
+// the record era: only windows opening at/after the earliest existing
+// row — pre-record windows are never retroactively added, and with no
+// rows at all nothing is reconciled. Spot/reason detail from the time
+// is not invented: spot stays null and the reason is the observed
+// contemporaneous reason when this process saw one, else an explicit
+// reconciled-after-close label.
+async function reconcileMissedWindows(ctx: Ctx, snap: Snapshot): Promise<number> {
+  const now = Date.now();
+  const seen = new Set<string>();
+  const candidates: { ticker: string; openMs: number; closeMs: number; floorStrike: number }[] = [];
+  for (const m of snap.settled) {
+    const mkt = observedMarket(m);
+    if (!mkt || mkt.closeMs > now || seen.has(mkt.ticker)) continue;
+    seen.add(mkt.ticker);
+    candidates.push(mkt);
+  }
+  if (!candidates.length) return 0;
+  const db = ctx.db<typeof schema>();
+  const earliest = await db.select({ openTime: schema.windows.openTime })
+    .from(schema.windows).orderBy(asc(schema.windows.openTime)).limit(1);
+  const anchorOpenMs = earliest[0]?.openTime.getTime();
+  if (anchorOpenMs == null) return 0;
+  let wrote = 0;
+  for (const mkt of candidates) {
+    if (mkt.openMs < anchorOpenMs) continue;
+    const reason = observedMissedReasons.get(mkt.ticker)?.reason
+      ?? "Recording unavailable: no call recorded before eligibility ended (close-20s); window reconciled as missed from Kalshi's settled-market list after close — contemporaneous reason unavailable, no call backfilled";
+    if (await insertMissedRow(ctx, mkt, reason, null)) wrote++;
+  }
+  return wrote;
+}
+
+async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, slow: SlowData | null): Promise<string> {
+  const m = snap.market;
+  if (!m) return "no-current-market";
+  if (!isCurrentMarket(m, Date.now())) return "no-current-market";
+  const db = ctx.db<typeof schema>();
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  // As-of boundary (K-BUG-18): eligibility, recordMinute, and the
+  // late flag come from the brain's as-of instant (snap.at), not
+  // the later write time — a brain computed before minute 5 is
+  // never recorded as the minute-5 call; the next fresh snapshot
+  // records instead. Wall clock still bounds the far side below
+  // (never write after close-20s).
+  const elapsedMin = (snap.at - openMs) / 60_000;
+  const existing = await db.select({ id: schema.windows.id }).from(schema.windows)
+    .where(eq(schema.windows.ticker, m.ticker)).limit(1);
+  if (existing.length) return "already-recorded";
+  if (elapsedMin < 5) {
+    // Batch 1: a pre-minute-5 brain read that only lands after the
+    // recording cutoff means no eligible read existed in time — the
+    // window is missed (reason observed now), never recorded late
+    // from a stale as-of and never dropped from the denominator.
+    if (Date.now() > closeMs - 20_000) {
+      const reason = "Recording unavailable: no brain read at/after minute 5 landed before the recording cutoff (close-20s) — no call recorded";
+      const wrote = await ensureMissedRow(ctx, snap, reason);
+      return wrote ? `missed-${reason}` : "too-late-to-call";
+    }
+    return "before-minute-5";
+  }
+  // Data-quality floor (K-BUG-03): below floor nothing is recorded into
+  // the permanent record. Display continues labeled degraded; if the
+  // feed recovers before close-20s the call records then (late rules
+  // unchanged), otherwise a missed row carries the reason.
+  if (!brain.quality.ok) {
+    const reason = `below data-quality floor — ${brain.quality.reasons.join("; ")}`;
+    rememberMissedReason(m.ticker, `Recording unavailable: ${reason}`);
+    if (Date.now() > closeMs - 20_000) {
+      await ensureMissedRow(ctx, snap, `Recording unavailable: ${reason}`);
+      return `missed-${reason}`;
+    }
+    return `recording-blocked-${reason}`;
+  }
+  if (Date.now() > closeMs - 20_000) {
+    // Batch 1: healthy read, but first seen after the recording
+    // cutoff (app closed / cron gap). No call may be recorded now;
+    // the window is recorded as missed so the denominator is whole.
+    const reason = "Recording unavailable: first eligible read arrived after the recording cutoff (close-20s) — no call recorded";
+    const wrote = await ensureMissedRow(ctx, snap, reason);
+    return wrote ? `missed-${reason}` : "too-late-to-call";
+  }
+  const floorStrike = posOrNull(m.floor_strike);
+  if (floorStrike == null) return "no-current-market";
+  const askDir = posOrNull(brain.direction === "UP" ? m.yes_ask_dollars : m.no_ask_dollars);
+  // Batch 2: freshness gate at the recording verdict instant. A
+  // gated window still records direction/probability (quality floor
+  // already passed) with trade=0/stake=0 — NO TRADE, never no call,
+  // and never a paper trade on stale/crossed inputs.
+  const gate = freshnessGate(snap, slow, brain, Date.now());
+  const dec = paperDecision(brain.probDir, askDir != null && askDir < 1 ? askDir : null, brain.quiet, gate, askLevelsFor(snap, brain.direction));
+  const recordedAt = new Date();
   const inserted = await db.insert(schema.windows).values({
     ticker: m.ticker,
     openTime: new Date(openMs),
     closeTime: new Date(closeMs),
-    floorStrike: window.floorStrike,
+    floorStrike,
     status: "pending",
     direction: brain.direction,
     probUp: brain.probUp,
     probDir: brain.probDir,
     flipRisk: brain.flipRisk,
-    askDir: entryAsk,
-    edge,
-    trade: trade ? 1 : 0,
-    stake,
-    contracts,
-    fee,
+    askDir: dec.askDir != null && dec.askDir < 1 ? dec.askDir : null,
+    edge: dec.edge,
+    trade: dec.trade ? 1 : 0,
+    stake: dec.stake,
+    contracts: dec.contracts,
+    fee: dec.fee,
     spot: snap.spot,
     buyersPct: brain.buyersPct,
     sellersPct: brain.sellersPct,
-    recordedAt: lockedAt,
-    lockedAt,
-    entryCost: trade ? cost : null,
-    fillStatus,
-    fillAskDepth,
-    fillPlannedContracts,
+    recordedAt,
     recordMinute: Math.round(elapsedMin * 10) / 10,
     late: elapsedMin > 6.5 ? 1 : 0,
-    fetchMs,
-    lockDelayMs,
-    graceMs,
-    lockReceiptSource: "captured",
-    gateVersion: GATE_VERSION,
     factorsJson: JSON.stringify(brain.factors),
-    factorInputsJson: JSON.stringify(pointInTime),
-    quiet: brain.quiet.active ? 1 : 0,
-    uncappedProbDir: brain.uncappedProbDir,
     brainVersion: brain.version,
     // extremeJson stays null on 29-factor rows; only the preserved
     // extreme-v2-era rows carry a stored component breakdown.
     extremeJson: null,
   }).onConflictDoNothing().returning({ id: schema.windows.id });
-  // The standalone timer and a client poll can race at minute 5; only the
-  // caller that inserted the row reports the recording.
-  if (!inserted.length) return "already-recorded";
-  return elapsedMin > 6.5 ? "recorded-late" : "recorded-minute-5";
-}
-
-// ---------- server lock scheduler + missed windows (migration 0011) ----------
-const DEFAULT_SCHEDULER_INTERVAL_MS = 60_000;
-const MIN_SCHEDULER_INTERVAL_MS = 5_000;
-const LOCK_WARN_WINDOW_MS = 24 * 3600_000;
-
-async function ensureSchedulerState(ctx: Ctx): Promise<typeof schema.schedulerState.$inferSelect> {
-  const db = ctx.db<typeof schema>();
-  const existing = (await db.select().from(schema.schedulerState).where(eq(schema.schedulerState.id, 1)))[0];
-  if (existing) return existing;
-  // H7: a restored DB without scheduler_state must not reset the
-  // no-backfill boundary to "now" and silently skip the gap. Anchor the
-  // boundary at the latest existing window close so windows after it are
-  // still marked missed; a truly fresh DB anchors at now (no backfill).
-  const latest = (await db.select({ closeTime: schema.windows.closeTime })
-    .from(schema.windows).orderBy(desc(schema.windows.closeTime)).limit(1)
-    .catch(() => [] as Array<{ closeTime: Date }>))[0];
-  const now = latest?.closeTime ?? new Date();
-  await db.insert(schema.schedulerState).values({
-    id: 1, firstStartedAt: now, intervalMs: DEFAULT_SCHEDULER_INTERVAL_MS,
-    tickCount: 0, updatedAt: now,
-  }).onConflictDoNothing();
-  const row = (await db.select().from(schema.schedulerState).where(eq(schema.schedulerState.id, 1)))[0];
-  if (!row) throw new Error("scheduler_state row unavailable");
-  return row;
-}
-
-// Any settled window (and any closed live market) that has no row and closed
-// after this server first started is marked missed. Windows before first start
-// are never backfilled, so a fresh database keeps an empty history.
-let lastMissedDeepScanAt = 0;
-async function fetchSettledPage(cursor: string | null): Promise<{ markets: any[]; cursor: string | null }> {
-  const url = "https://api.elections.kalshi.com/trade-api/v2/markets"
-    + `?series_ticker=KXBTC15M&status=settled&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-  const data = await getJson(url);
-  return {
-    markets: Array.isArray(data?.markets) ? data.markets : [],
-    cursor: typeof data?.cursor === "string" && data.cursor ? data.cursor : null,
-  };
-}
-
-async function markMissedWindows(ctx: Ctx, snap: Snapshot): Promise<number> {
-  const db = ctx.db<typeof schema>();
-  const state = await ensureSchedulerState(ctx);
-  const startedMs = state.firstStartedAt.getTime();
-  const now = Date.now();
-  const candidates: any[] = [...(snap.settled ?? []), ...(snap.market ? [snap.market] : [])];
-  // H7: downtime beyond the first settled page (~25h at limit=100, was
-  // ~90min at limit=6) must not leave a silent gap. When the oldest
-  // settled market on hand still closed after the no-backfill boundary,
-  // paginate settled markets (throttled, bounded) until the boundary.
-  const settledCloses = (snap.settled ?? [])
-    .map((m) => new Date(m.close_time).getTime()).filter((t) => Number.isFinite(t));
-  const oldestSettled = settledCloses.length ? Math.min(...settledCloses) : null;
-  if (oldestSettled != null && oldestSettled > startedMs
-    && (snap.settled?.length ?? 0) >= 100
-    && now - lastMissedDeepScanAt > 10 * 60_000) {
-    lastMissedDeepScanAt = now;
-    let cursor: string | null = null;
-    for (let page = 0; page < 20; page++) {
-      const res: { markets: any[]; cursor: string | null } = await fetchSettledPage(cursor)
-        .catch(() => ({ markets: [] as any[], cursor: null }));
-      if (!res.markets.length) break;
-      candidates.push(...res.markets);
-      const closes = res.markets.map((m: any) => new Date(m.close_time).getTime())
-        .filter((t: number) => Number.isFinite(t));
-      if (!res.cursor || (closes.length && Math.min(...closes) <= startedMs)) break;
-      cursor = res.cursor;
+  // Shadow logs (K-BUG-05 coverage-scaled + Batch 4 3a factor16 +
+  // 3b factor4/coverage, all weight 0): each logged only when this
+  // pass actually recorded the window, from the identical brain
+  // read, so every paired comparison is same-instant by
+  // construction. Below the floor nothing records and no shadow row
+  // exists. Each shadow writes independently: a failure or an
+  // unavailable shadow never un-records/blocks the live call or the
+  // other shadows — it is logged and named in the return note.
+  // Batch 4 unavailable shadows still store their row (status +
+  // reason, null probabilities) so stale/missing inputs are
+  // recorded as unavailable, never invented or silently skipped.
+  const shadowNotes: string[] = [];
+  if (inserted.length) {
+    const common = {
+      ticker: m.ticker,
+      openTime: new Date(openMs),
+      closeTime: new Date(closeMs),
+      floorStrike,
+      recordedAt,
+      recordMinute: Math.round(elapsedMin * 10) / 10,
+      late: elapsedMin > 6.5 ? 1 : 0,
+      direction: brain.direction,
+      quiet: brain.quiet.active ? 1 : 0,
+      liveUncappedProbUp: brain.uncappedProbUp,
+      liveCappedProbUp: brain.probUp,
+      marketMidUp: marketMidUp(m),
+    };
+    // Gate E2 (2026-12-28): both stored executable asks (percent)
+    // from this same market read/instant, persisted on every
+    // shadow row written in this pass (coverage/factor16/factor4/
+    // settlement/signcheck) so DOWN shadow calls price from a
+    // stored NO ask, never derived (100 - UP ask forbidden).
+    // Null when a side has no valid quote — that row is unpriced
+    // for that side, counted, never invented. No new fetch.
+    const { marketAskUp, marketAskDown } = marketAsks(m);
+    if (!brain.coverageShadow) {
+      shadowNotes.push("coverage-shadow-unavailable");
+    } else {
+      try {
+        const sh = brain.coverageShadow;
+        await db.insert(schema.coverageShadowLog).values({
+          ...common,
+          shadowDirection: sh.direction,
+          shadowUncappedProbUp: sh.probUp,
+          shadowCappedProbUp: sh.cappedProbUp,
+          marketAskUp,
+          marketAskDown,
+          coverage: sh.coverage,
+          availableNonF1Weight: sh.availableNonF1Weight,
+          totalNonF1Weight: sh.totalNonF1Weight,
+          availableBaseWeight: brain.quality.availableBaseWeight,
+          adjScore: sh.adjScore,
+          scaledAdjScore: sh.scaledAdjScore,
+          shadowVersion: COVERAGE_SHADOW_VERSION,
+        }).onConflictDoNothing();
+      } catch (err) {
+        logErr("coverage shadow log write", err);
+        shadowNotes.push("coverage-shadow-failed");
+      }
+    }
+    try {
+      const sh = brain.factor16Shadow;
+      await db.insert(schema.factor16ShadowLog).values({
+        ...common,
+        status: sh.available ? "available" as const : "unavailable" as const,
+        unavailableReason: sh.unavailableReason,
+        shadowDirection: sh.direction,
+        shadowUncappedProbUp: sh.probUp,
+        shadowCappedProbUp: sh.cappedProbUp,
+        marketAskUp,
+        marketAskDown,
+        coverage: sh.coverage,
+        availableNonF1Weight: sh.availableNonF1Weight,
+        totalNonF1Weight: sh.totalNonF1Weight,
+        availableBaseWeight: brain.quality.availableBaseWeight,
+        adjScore: sh.adjScore,
+        shadowAdjScore: sh.shadowAdjScore,
+        factor16Score: sh.factor16Score,
+        factor16Available: sh.factor16Available ? 1 : 0,
+        shadowVersion: FACTOR16_SHADOW_VERSION,
+      }).onConflictDoNothing();
+      if (!sh.available) shadowNotes.push("factor16-shadow-unavailable");
+    } catch (err) {
+      logErr("factor16 shadow log write", err);
+      shadowNotes.push("factor16-shadow-failed");
+    }
+    try {
+      const sh = brain.factor4CoverageShadow;
+      await db.insert(schema.factor4CoverageShadowLog).values({
+        ...common,
+        status: sh.available ? "available" as const : "unavailable" as const,
+        unavailableReason: sh.unavailableReason,
+        shadowDirection: sh.direction,
+        shadowUncappedProbUp: sh.probUp,
+        shadowCappedProbUp: sh.cappedProbUp,
+        marketAskUp,
+        marketAskDown,
+        coverage: sh.coverage,
+        availableNonF1Weight: sh.availableNonF1Weight,
+        totalNonF1Weight: sh.totalNonF1Weight,
+        availableBaseWeight: brain.quality.availableBaseWeight,
+        shadowAvailableBaseWeight: sh.shadowAvailableBaseWeight,
+        coverageFloor: sh.coverageFloor,
+        adjScore: sh.adjScore,
+        shadowAdjScore: sh.shadowAdjScore,
+        factor4LiveScore: sh.factor4LiveScore,
+        factor4ShadowScore: sh.factor4ShadowScore,
+        factor4Available: sh.factor4Available ? 1 : 0,
+        currentImbalance: sh.currentImbalance,
+        priorSnapshotId: sh.priorSnapshotId,
+        priorSnapshotTakenAt: sh.priorSnapshotTakenAtMs != null
+          ? new Date(sh.priorSnapshotTakenAtMs) : null,
+        priorSnapshotAgeSec: sh.priorSnapshotAgeSec,
+        priorImbalance: sh.priorImbalance,
+        shadowVersion: FACTOR4_COVERAGE_SHADOW_VERSION,
+      }).onConflictDoNothing();
+      if (!sh.available) shadowNotes.push("factor4-coverage-shadow-unavailable");
+    } catch (err) {
+      logErr("factor4 coverage shadow log write", err);
+      shadowNotes.push("factor4-coverage-shadow-failed");
+    }
+    try {
+      const sh = brain.settlementShadow;
+      await db.insert(schema.settlementShadowLog).values({
+        ...common,
+        status: sh.available ? "available" as const : "unavailable" as const,
+        unavailableReason: sh.unavailableReason,
+        shadowDirection: sh.direction,
+        shadowUncappedProbUp: sh.probUp,
+        shadowCappedProbUp: sh.cappedProbUp,
+        marketAskUp,
+        marketAskDown,
+        coverage: sh.coverage,
+        availableNonF1Weight: sh.availableNonF1Weight,
+        totalNonF1Weight: sh.totalNonF1Weight,
+        availableBaseWeight: brain.quality.availableBaseWeight,
+        adjScore: sh.adjScore,
+        shadowAdjScore: sh.shadowAdjScore,
+        forecastAvg: sh.forecastAvg,
+        tauEffSec: sh.tauEffSec,
+        sigmaAvgPct: sh.sigmaAvgPct,
+        driftPctMin: sh.driftPctMin,
+        lockedPrintsEst: sh.lockedPrintsEst,
+        lockedAvgEst: sh.lockedAvgEst,
+        spreadUsd: sh.spreadUsd,
+        shadowVersion: SETTLEMENT_SHADOW_VERSION,
+      }).onConflictDoNothing();
+      if (!sh.available) shadowNotes.push("settlement-shadow-unavailable");
+    } catch (err) {
+      logErr("settlement shadow log write", err);
+      shadowNotes.push("settlement-shadow-failed");
+    }
+    try {
+      const sh = brain.signcheckShadow;
+      await db.insert(schema.signcheckShadowLog).values({
+        ...common,
+        status: sh.available ? "available" as const : "unavailable" as const,
+        unavailableReason: sh.unavailableReason,
+        shadowDirection: sh.direction,
+        shadowUncappedProbUp: sh.probUp,
+        shadowCappedProbUp: sh.cappedProbUp,
+        marketAskUp,
+        marketAskDown,
+        coverage: sh.coverage,
+        availableNonF1Weight: sh.availableNonF1Weight,
+        totalNonF1Weight: sh.totalNonF1Weight,
+        availableBaseWeight: brain.quality.availableBaseWeight,
+        adjScore: sh.adjScore,
+        shadowAdjScore: sh.shadowAdjScore,
+        liveBuyersPct: sh.liveBuyersPct,
+        correctedBuyersPct: sh.correctedBuyersPct,
+        correctionsJson: JSON.stringify(sh.corrections),
+        rssToneLive: sh.rssToneLive,
+        rssToneCorrected: sh.rssToneCorrected,
+        shadowVersion: SIGNCHECK_SHADOW_VERSION,
+      }).onConflictDoNothing();
+      if (!sh.available) shadowNotes.push("signcheck-shadow-unavailable");
+    } catch (err) {
+      logErr("signcheck shadow log write", err);
+      shadowNotes.push("signcheck-shadow-failed");
     }
   }
-  const seen = new Set<string>();
-  let missed = 0;
-  for (const m of candidates) {
-    const ticker = String(m?.ticker ?? "");
-    if (!ticker || seen.has(ticker)) continue;
-    seen.add(ticker);
-    const missedWindow = marketWindowOf(m);
-    if (!missedWindow) continue;
-    const closeMs = missedWindow.closeMs;
-    if (closeMs > now || closeMs <= startedMs) continue;
-    const floor = missedWindow.floorStrike;
-    const existing = await db.select({ id: schema.windows.id }).from(schema.windows)
-      .where(eq(schema.windows.ticker, ticker)).limit(1);
-    if (existing.length) continue;
-    const openMs = missedWindow.openMs;
-    const inserted = await db.insert(schema.windows).values({
-      ticker, openTime: new Date(openMs), closeTime: new Date(closeMs), floorStrike: floor,
-      status: "missed", trade: 0, stake: 0, late: 0,
-    }).onConflictDoNothing().returning({ id: schema.windows.id });
-    if (inserted.length) missed++;
-  }
-  return missed;
-}
-
-async function noteSchedulerTick(ctx: Ctx, tick: {
-  ok: boolean; note?: string | null; ticker?: string | null; intervalMs?: number | null; error?: string | null;
-}): Promise<void> {
-  const state = await ensureSchedulerState(ctx);
-  const db = ctx.db<typeof schema>();
-  const now = new Date();
-  const interval = tick.intervalMs != null && Number.isFinite(tick.intervalMs)
-    ? Math.max(MIN_SCHEDULER_INTERVAL_MS, Math.floor(tick.intervalMs)) : state.intervalMs;
-  await db.update(schema.schedulerState).set({
-    lastTickAt: now,
-    lastOkAt: tick.ok ? now : state.lastOkAt,
-    lastError: tick.ok ? null : (tick.error ?? "scheduler tick failed").slice(0, 300),
-    lastNote: tick.ok ? (tick.note ?? state.lastNote) : state.lastNote,
-    lastWindowTicker: tick.ok ? (tick.ticker ?? null) : state.lastWindowTicker,
-    intervalMs: interval,
-    tickCount: state.tickCount + 1,
-    updatedAt: now,
-  }).where(eq(schema.schedulerState.id, 1));
+  const baseNote = elapsedMin > 6.5 ? "recorded-late" : "recorded-minute-5";
+  return shadowNotes.length ? `${baseNote}+${shadowNotes.join("+")}` : baseNote;
 }
 
 // ---------- Quiet Zone shadow log ----------
 // One row per window, written on first QUIET entry at/after minute 5 (the
 // decision point; price starts near target every window, so pre-minute-5
 // entries would be trivial). Never written after close — no hindsight rows.
+// Gate E2 (2026-12-28): stored executable asks from one market
+// read, percent, rounded to 0.1, null when the side's quote is
+// absent/invalid or >=100% — identical rule for UP and DOWN and
+// for every shadow log (the rule signcheck already used). A null
+// ask means unpriced for that side; deriving 100 - other-side
+// ask is forbidden (the spread makes it wrong).
+function marketAsks(m: any): { marketAskUp: number | null; marketAskDown: number | null } {
+  const pct = (raw: unknown): number | null => {
+    const v = posOrNull(raw);
+    return v != null && v < 1 ? Math.round(v * 1000) / 10 : null;
+  };
+  return { marketAskUp: pct(m?.yes_ask_dollars), marketAskDown: pct(m?.no_ask_dollars) };
+}
+
 // Market-mid UP probability at the logging instant (paired Brier
 // comparator). Null when no two-sided quote — never invented.
 function marketMidUp(m: any): number | null {
-  const quotes = kalshiQuotesOf(m);
-  if (quotes.crossed || quotes.yesBid == null || quotes.yesAsk == null) return null;
-  return Math.round(((quotes.yesBid + quotes.yesAsk) / 2) * 1000) / 10;
+  // Quote validation (K-BUG-22 comparator half): a crossed or
+  // out-of-range quote is not a Brier comparator — null, excluded
+  // from paired Brier, never invented. Shadow-only; no live
+  // probability reads this.
+  const bid = posOrNull(m?.yes_bid_dollars), ask = posOrNull(m?.yes_ask_dollars);
+  return bid != null && ask != null && bid < ask && ask < 1
+    ? Math.round(((bid + ask) / 2) * 1000) / 10 : null;
 }
 
 async function ensureQuietLog(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<void> {
   const m = snap.market;
-  if (!m || !brain.quiet.active) return;
+  // Below the data-quality floor nothing permanent is logged (K-BUG-03).
+  if (!m || !brain.quiet.active || !brain.quality.ok || !isCurrentMarket(m, Date.now())) return;
   const openMs = new Date(m.open_time).getTime();
   const closeMs = new Date(m.close_time).getTime();
-  const elapsedMin = (Date.now() - openMs) / 60_000;
+  // As-of boundary (K-BUG-18): entry minute/time are the brain's
+  // as-of instant; wall clock only bounds the far side.
+  const elapsedMin = (snap.at - openMs) / 60_000;
   if (elapsedMin < 5 || Date.now() > closeMs - 20_000) return;
   const db = ctx.db<typeof schema>();
-  const existing = await db.select().from(schema.quietZoneLog).where(eq(schema.quietZoneLog.ticker, m.ticker));
+  const existing = await db.select({ id: schema.quietZoneLog.id }).from(schema.quietZoneLog)
+    .where(eq(schema.quietZoneLog.ticker, m.ticker)).limit(1);
   if (existing.length) return;
   const askDir = brain.quiet.askDir;
-  const would = paperDecision(brain.uncappedProbDir, askDir, undefined, brain.coverage);
+  const would = paperDecision(brain.uncappedProbDir, askDir, undefined, null, askLevelsFor(snap, brain.direction));
   await db.insert(schema.quietZoneLog).values({
     ticker: m.ticker,
     openTime: new Date(openMs),
     closeTime: new Date(closeMs),
-    floorStrike: marketWindowOf(m)?.floorStrike ?? 0,
-    enteredAt: new Date(),
+    floorStrike: Number(m.floor_strike),
+    enteredAt: new Date(snap.at),
     enteredMinute: Math.round(elapsedMin * 10) / 10,
     direction: brain.direction,
     reasonsJson: JSON.stringify(brain.quiet.reasons),
@@ -2485,68 +3036,62 @@ async function ensureQuietLog(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<v
     wouldStake: would.stake,
     wouldContracts: would.contracts,
     marketMidUp: marketMidUp(m),
+    shadowVersion: QUIET_SHADOW_VERSION,
     spot: snap.spot,
-  });
+  }).onConflictDoNothing();
 }
 
 async function gradeQuietLog(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
-  // H5: only ungraded, non-void, closed rows; bounded batch + concurrency.
-  // Terminal-void rows (voidedAt) are never re-fetched.
-  const rows = await db.select().from(schema.quietZoneLog)
-    .where(and(isNull(schema.quietZoneLog.result), isNull(schema.quietZoneLog.voidedAt),
-      lt(schema.quietZoneLog.closeTime, new Date())))
-    .orderBy(asc(schema.quietZoneLog.closeTime)).limit(50);
-  let graded = 0;
-  await mapPool(rows, 5, async (w) => {
-    const data = await getJson(
-      `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
-    const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") return;
-    if (parsed.kind === "void") {
-      await db.update(schema.quietZoneLog)
-        .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
-        .where(and(eq(schema.quietZoneLog.id, w.id), isNull(schema.quietZoneLog.result),
-          isNull(schema.quietZoneLog.voidedAt)));
-      return;
-    }
-    const correct = w.direction === parsed.result ? 1 : 0;
+  const q = schema.quietZoneLog;
+  const rows = await db.select({
+    id: q.id, ticker: q.ticker, direction: q.direction,
+    wouldTrade: q.wouldTrade, wouldContracts: q.wouldContracts, wouldStake: q.wouldStake,
+  }).from(q)
+    .where(and(isNull(q.result), lt(q.closeTime, new Date())))
+    .orderBy(asc(q.closeTime))
+    .limit(GRADE_BATCH);
+  return gradeBatch(rows, async (w) => {
+    const outcome = await settledOutcome(w.ticker);
+    if (!outcome) return false;
+    const { result, expVal } = outcome;
+    const correct = w.direction === result ? 1 : 0;
     const wouldPnl = w.wouldTrade && w.wouldContracts != null
       ? Math.round((correct ? w.wouldContracts - w.wouldStake : -w.wouldStake) * 100) / 100
       : null;
+    // Batch 1 grade guard (see gradePending): result-IS-NULL only,
+    // returned ticker must match, never overwrite a stored grade.
     const updated = await db.update(schema.quietZoneLog)
-      .set({ result: parsed.result, expirationValue: parsed.expirationValue, correct, wouldPnl, gradedAt: new Date() })
-      .where(and(eq(schema.quietZoneLog.id, w.id), isNull(schema.quietZoneLog.result)))
-      .returning({ id: schema.quietZoneLog.id });
-    if (updated.length) graded++;
+      .set({ result, expirationValue: expVal, correct, wouldPnl, gradedAt: new Date() })
+      .where(and(
+        eq(schema.quietZoneLog.id, w.id),
+        eq(schema.quietZoneLog.ticker, w.ticker),
+        isNull(schema.quietZoneLog.result),
+      ))
+      .returning({ ticker: schema.quietZoneLog.ticker });
+    return updated.length === 1 && updated[0]?.ticker === w.ticker;
   });
-  return graded;
 }
 
-
-// Gate E2: stored ask percent (0.1 rounding), honest null when absent,
-// crossed, >=100% or garbage; never derived as 100 - other side.
-function storedAskPct(m: any, direction: "UP" | "DOWN", askLevels: Snapshot["askLevels"]): number | null {
-  const ask = decisionAsk(m, direction, askLevels);
-  if (ask == null || !Number.isFinite(ask) || ask <= 0 || ask >= 1) return null;
-  return Math.round(ask * 1000) / 10;
-}
-
+// Radar shadow log: first reading at/after minute 5 per window, weight 0.
 async function ensureRadarLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null): Promise<void> {
   const m = snap.market;
-  if (!m || !radar) return;
+  if (!m || !radar || !brain.quality.ok || !isCurrentMarket(m, Date.now())) return;
   const openMs = new Date(m.open_time).getTime();
   const closeMs = new Date(m.close_time).getTime();
-  const elapsedMin = (Date.now() - openMs) / 60_000;
+  // As-of boundary (K-BUG-18): logged minute/time are the brain's
+  // as-of instant; wall clock only bounds the far side.
+  const elapsedMin = (snap.at - openMs) / 60_000;
   if (elapsedMin < 5 || Date.now() > closeMs - 20_000) return;
   const db = ctx.db<typeof schema>();
-  const existing = await db.select().from(schema.radarShadowLog).where(eq(schema.radarShadowLog.ticker, m.ticker));
+  const existing = await db.select({ id: schema.radarShadowLog.id }).from(schema.radarShadowLog)
+    .where(eq(schema.radarShadowLog.ticker, m.ticker)).limit(1);
   if (existing.length) return;
   await db.insert(schema.radarShadowLog).values({
     ticker: m.ticker,
     openTime: new Date(openMs), closeTime: new Date(closeMs),
-    floorStrike: marketWindowOf(m)?.floorStrike ?? 0,
-    loggedAt: new Date(),
+    floorStrike: Number(m.floor_strike),
+    loggedAt: new Date(snap.at),
     loggedMinute: Math.round(elapsedMin * 10) / 10,
     direction: brain.direction,
     quiet: brain.quiet.active ? 1 : 0,
@@ -2557,300 +3102,255 @@ async function ensureRadarLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Rad
     brainUncappedProbUp: brain.uncappedProbUp,
     brainCappedProbUp: brain.probUp,
     marketMidUp: marketMidUp(m),
-    marketAskUp: storedAskPct(m, "UP", snap.askLevels),
-    marketAskDown: storedAskPct(m, "DOWN", snap.askLevels),
+    // Gate E2: both asks from this same market read at the radar
+    // logged instant (labeled radar instant — the first reading
+    // at/after minute 5, not necessarily the minute-5 lock).
+    ...marketAsks(m),
     scalpState: radar.scalp.state,
     scalpSide: radar.scalp.pick?.side ?? null,
     shadow12Agreeing: radar.shadow12.agreeing,
     shadow12Available: radar.shadow12.available,
-  });
+    shadowVersion: radar.shadowVersion,
+  }).onConflictDoNothing();
 }
 
 async function gradeRadarLog(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
-  // H5: only ungraded, non-void, closed rows; bounded batch + concurrency.
-  // Terminal-void rows (voidedAt) are never re-fetched.
-  const rows = await db.select().from(schema.radarShadowLog)
-    .where(and(isNull(schema.radarShadowLog.result), isNull(schema.radarShadowLog.voidedAt),
-      lt(schema.radarShadowLog.closeTime, new Date())))
-    .orderBy(asc(schema.radarShadowLog.closeTime)).limit(50);
-  let graded = 0;
-  await mapPool(rows, 5, async (w) => {
-    const data = await getJson(
-      `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
-    const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") return;
-    if (parsed.kind === "void") {
-      await db.update(schema.radarShadowLog)
-        .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
-        .where(and(eq(schema.radarShadowLog.id, w.id), isNull(schema.radarShadowLog.result),
-          isNull(schema.radarShadowLog.voidedAt)));
-      return;
-    }
+  const t = schema.radarShadowLog;
+  const rows = await db.select({ id: t.id, ticker: t.ticker }).from(t)
+    .where(and(isNull(t.result), lt(t.closeTime, new Date())))
+    .orderBy(asc(t.closeTime))
+    .limit(GRADE_BATCH);
+  return gradeBatch(rows, async (w) => {
+    const outcome = await settledOutcome(w.ticker);
+    if (!outcome) return false;
+    const { result, expVal } = outcome;
+    // Batch 1 grade guard (see gradePending).
     const updated = await db.update(schema.radarShadowLog)
-      .set({ result: parsed.result, expirationValue: parsed.expirationValue, gradedAt: new Date() })
-      .where(and(eq(schema.radarShadowLog.id, w.id), isNull(schema.radarShadowLog.result)))
-      .returning({ id: schema.radarShadowLog.id });
-    if (updated.length) graded++;
+      .set({ result, expirationValue: expVal, gradedAt: new Date() })
+      .where(and(
+        eq(schema.radarShadowLog.id, w.id),
+        eq(schema.radarShadowLog.ticker, w.ticker),
+        isNull(schema.radarShadowLog.result),
+      ))
+      .returning({ ticker: schema.radarShadowLog.ticker });
+    return updated.length === 1 && updated[0]?.ticker === w.ticker;
   });
-  return graded;
 }
 
+// Tau_eff lens shadow log: one prospective reading per window+stratum
+// (minute-5 baseline, 120-60s pre-final, final-minute 60-45/45-30/
+// 30-15/15-5s; <5s and mid-window display-only). The 1-minute server
+// pass captures baseline + 15-5s every window even with the app closed;
+// other strata capture while polls run. Weight 0 — the 29-factor call, the $5
+// book, and the graded record are untouched. No backfill, ever.
 async function ensureTauLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null): Promise<void> {
   const m = snap.market;
-  if (!m || !radar) return;
+  if (!m || !radar || !brain.quality.ok || !isCurrentMarket(m, Date.now())) return;
   const tau = radar.lens.tauEff;
   if (["<5s excluded", "mid-window"].includes(tau.stratum)) return;
   const openMs = new Date(m.open_time).getTime();
   const closeMs = new Date(m.close_time).getTime();
-  if (Date.now() > closeMs - 4_000) return;
+  // As-of boundary (K-BUG-18): the stratum was computed from the
+  // brain as-of (radarFor), so the logged row must satisfy the
+  // same boundary at that instant — an older brain/lens read is
+  // never relabeled as a later stratum. Wall clock still bounds
+  // the far side (no write in the final 4s).
+  if (snap.at < openMs || snap.at > closeMs - 4_000 || Date.now() > closeMs - 4_000) return;
   const db = ctx.db<typeof schema>();
-  const existing = await db.select().from(schema.tauLensLog)
-    .where(eq(schema.tauLensLog.ticker, m.ticker));
-  if (existing.some((r) => r.stratum === tau.stratum)) return;
+  const existing = await db.select({ id: schema.tauLensLog.id }).from(schema.tauLensLog)
+    .where(and(eq(schema.tauLensLog.ticker, m.ticker), eq(schema.tauLensLog.stratum, tau.stratum)))
+    .limit(1);
+  if (existing.length) return;
   await db.insert(schema.tauLensLog).values({
     ticker: m.ticker, stratum: tau.stratum,
     openTime: new Date(openMs), closeTime: new Date(closeMs),
-    floorStrike: marketWindowOf(m)?.floorStrike ?? 0,
-    loggedAt: new Date(),
+    floorStrike: Number(m.floor_strike),
+    loggedAt: new Date(snap.at),
     secsLeft: tau.secsLeft, tauEffSec: tau.tauEffSec,
     tauUpPct: tau.upPct, lensUpPct: radar.lens.upPct,
     brainProbUp: brain.uncappedProbUp,
     kronos29ProbUp: brain.uncappedProbUp,
     marketMidUp: marketMidUp(m),
     lockedPrintsEst: tau.lockedPrintsEst,
-  });
+    shadowVersion: TAU_SHADOW_VERSION,
+  }).onConflictDoNothing();
 }
 
 async function gradeTauLog(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
-  // H5: only ungraded, non-void, closed rows; bounded batch + concurrency.
-  // Terminal-void rows (voidedAt) are never re-fetched.
-  const rows = await db.select().from(schema.tauLensLog)
-    .where(and(isNull(schema.tauLensLog.result), isNull(schema.tauLensLog.voidedAt),
-      lt(schema.tauLensLog.closeTime, new Date())))
-    .orderBy(asc(schema.tauLensLog.closeTime)).limit(50);
-  let graded = 0;
-  await mapPool(rows, 5, async (w) => {
-    const data = await getJson(
-      `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
-    const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") return;
-    if (parsed.kind === "void") {
-      await db.update(schema.tauLensLog)
-        .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
-        .where(and(eq(schema.tauLensLog.id, w.id), isNull(schema.tauLensLog.result),
-          isNull(schema.tauLensLog.voidedAt)));
-      return;
-    }
+  const t = schema.tauLensLog;
+  const rows = await db.select({ id: t.id, ticker: t.ticker }).from(t)
+    .where(and(isNull(t.result), lt(t.closeTime, new Date())))
+    .orderBy(asc(t.closeTime))
+    .limit(GRADE_BATCH);
+  return gradeBatch(rows, async (w) => {
+    const outcome = await settledOutcome(w.ticker);
+    if (!outcome) return false;
+    const { result, expVal } = outcome;
+    // Batch 1 grade guard (see gradePending).
     const updated = await db.update(schema.tauLensLog)
-      .set({ result: parsed.result, expirationValue: parsed.expirationValue, gradedAt: new Date() })
-      .where(and(eq(schema.tauLensLog.id, w.id), isNull(schema.tauLensLog.result)))
-      .returning({ id: schema.tauLensLog.id });
-    if (updated.length) graded++;
+      .set({ result, expirationValue: expVal, gradedAt: new Date() })
+      .where(and(
+        eq(schema.tauLensLog.id, w.id),
+        eq(schema.tauLensLog.ticker, w.ticker),
+        isNull(schema.tauLensLog.result),
+      ))
+      .returning({ ticker: schema.tauLensLog.ticker });
+    return updated.length === 1 && updated[0]?.ticker === w.ticker;
   });
-  return graded;
 }
 
-// ---------- Methodology A shadow log (M9/M10, weight 0) ----------
-// M10 signs shadow: one minute-5 reading per window. M9 settlement shadow:
-// minute-5 baseline + final-minute strata (where locked prints matter),
-// mirroring the tau strata discipline. Paired comparators (brain displayed
-// probUp, brain uncapped, market mid) are stored at the same instant.
-// Nothing here moves the call, $5 book, or graded record; no backfill.
-async function ensureMethodologyShadowLog(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<void> {
-  const m = snap.market;
-  if (!m) return;
-  const window = marketWindowOf(m);
-  if (!window) return;
-  const nowMs = Date.now();
-  const elapsedMin = (nowMs - window.openMs) / 60_000;
-  const secsLeft = (window.closeMs - nowMs) / 1000;
-  if (elapsedMin < 5 || secsLeft < 4) return;
+// Coverage shadow grading: official yes/no only (K-BUG-07), same
+// settledOutcome path as every other grader. Expiration value is
+// metadata only; no official result = row stays pending.
+async function gradeCoverageShadowLog(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const rows: Array<typeof schema.methodologyShadowLog.$inferInsert> = [];
-  const base = {
-    ticker: m.ticker,
-    openTime: new Date(window.openMs), closeTime: new Date(window.closeMs),
-    floorStrike: window.floorStrike,
-    loggedAt: new Date(nowMs),
-    loggedMinute: Math.round(elapsedMin * 10) / 10,
-    secsLeft: Math.round(secsLeft * 10) / 10,
-    brainProbUp: brain.probUp,
-    brainUncappedProbUp: brain.uncappedProbUp,
-    marketMidUp: marketMidUp(m),
-    marketAskUp: storedAskPct(m, "UP", snap.askLevels),
-    marketAskDown: storedAskPct(m, "DOWN", snap.askLevels),
-  };
-  if (brain.shadows.signs && elapsedMin <= 6.5) {
-    rows.push({
-      ...base, kind: "m10-signs", stratum: "minute-5 baseline",
-      cohort: SIGN_SHADOW_VERSION,
-      direction: brain.shadows.signs.direction,
-      shadowProbUp: brain.shadows.signs.probUp,
-      detailJson: JSON.stringify({
-        weight: 0, buyersPctCorrected: brain.shadows.signs.buyersPctCorrected,
-        boundary: METHODOLOGY_A_BOUNDARY_ISO,
-        // Fix 3: stored at logging time so the n=100 review packet can
-        // compute hypothetical after-fee P&L without estimating from mid.
-        shadowAskDir: decisionAsk(m, brain.shadows.signs.direction, snap.askLevels),
-        brainAskDir: decisionAsk(m, brain.direction, snap.askLevels),
-      }),
-    });
-  }
-  const settle = brain.shadows.settlement;
-  if (settle && settle.stratum !== "pre-final" && settle.stratum !== "<5s excluded") {
-    rows.push({
-      ...base, kind: "m9-settlement", stratum: settle.stratum,
-      cohort: SETTLEMENT_SHADOW_VERSION,
-      direction: settle.direction,
-      shadowProbUp: settle.probUp,
-      detailJson: JSON.stringify({
-        weight: 0, lockedSecs: settle.lockedSecs,
-        lockedCoverage: settle.lockedCoverage, forecastAvg: settle.forecastAvg,
-        boundary: METHODOLOGY_A_BOUNDARY_ISO,
-      }),
-    });
-  }
-  for (const row of rows) {
-    await db.insert(schema.methodologyShadowLog).values(row).onConflictDoNothing();
-  }
-}
-
-async function gradeMethodologyShadowLog(ctx: Ctx): Promise<number> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.methodologyShadowLog)
-    .where(and(isNull(schema.methodologyShadowLog.result),
-      isNull(schema.methodologyShadowLog.voidedAt),
-      lt(schema.methodologyShadowLog.closeTime, new Date())))
-    .orderBy(asc(schema.methodologyShadowLog.closeTime)).limit(50);
-  let graded = 0;
-  await mapPool(rows, 5, async (w) => {
-    const data = await getJson(
-      `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
-    const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") return;
-    if (parsed.kind === "void") {
-      await db.update(schema.methodologyShadowLog)
-        .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
-        .where(and(eq(schema.methodologyShadowLog.id, w.id),
-          isNull(schema.methodologyShadowLog.result),
-          isNull(schema.methodologyShadowLog.voidedAt)));
-      return;
-    }
-    const updated = await db.update(schema.methodologyShadowLog)
-      .set({ result: parsed.result, expirationValue: parsed.expirationValue, gradedAt: new Date() })
-      .where(and(eq(schema.methodologyShadowLog.id, w.id),
-        isNull(schema.methodologyShadowLog.result)))
-      .returning({ id: schema.methodologyShadowLog.id });
-    if (updated.length) graded++;
+  const t = schema.coverageShadowLog;
+  const rows = await db.select({ id: t.id, ticker: t.ticker }).from(t)
+    .where(and(isNull(t.result), lt(t.closeTime, new Date())))
+    .orderBy(asc(t.closeTime))
+    .limit(GRADE_BATCH);
+  return gradeBatch(rows, async (w) => {
+    const outcome = await settledOutcome(w.ticker);
+    if (!outcome) return false;
+    const { result, expVal } = outcome;
+    // Batch 1 grade guard (see gradePending).
+    const updated = await db.update(schema.coverageShadowLog)
+      .set({ result, expirationValue: expVal, gradedAt: new Date() })
+      .where(and(
+        eq(schema.coverageShadowLog.id, w.id),
+        eq(schema.coverageShadowLog.ticker, w.ticker),
+        isNull(schema.coverageShadowLog.result),
+      ))
+      .returning({ ticker: schema.coverageShadowLog.ticker });
+    return updated.length === 1 && updated[0]?.ticker === w.ticker;
   });
-  return graded;
 }
 
-// ---------- M18 server Quiet counters (canonical, validated) ----------
-// Observed by the server from the brain's own Quiet state on every state
-// build / scheduler tick inside the window. Client localStorage counters
-// are gone; the client only displays these. Invalid stored state restarts
-// that ticker from zero (validated, never trusted blindly).
-export type QuietCountersView = {
-  ticker: string | null;
-  calls: number;
-  observing: number;
-  lastState: "calling" | "observing" | null;
-  source: string;
-  cohort: string;
-  label: string;
-};
-
-async function observeQuietCounters(
-  ctx: Ctx, snap: Snapshot, brain: Brain | null,
-): Promise<QuietCountersView> {
-  const label = `Server-canonical Quiet counters (transitions observed by the server from the brain's Quiet state; not device-counted). ${QUIET_COUNTER_MISSED_FLIP_LABEL}.`;
-  const m = snap.market;
-  const window = m ? marketWindowOf(m) : null;
-  if (!m || !window || !brain) {
-    return { ticker: m?.ticker ?? null, calls: 0, observing: 0, lastState: null,
-      source: "server", cohort: QUIET_COUNTER_VERSION, label };
-  }
-  const nowMs = Date.now();
+// Batch 4 shadow grading (3a + 3b): official yes/no only, same
+// settledOutcome path as every other grader. Available and
+// unavailable rows both grade (outcome is a fact either way;
+// unavailable rows stay excluded from Brier by their null
+// probability). Expiration value is metadata only; no official
+// result = row stays pending. Each shadow grades only its own rows.
+async function gradeBatch4ShadowLog(
+  ctx: Ctx,
+  table: typeof schema.factor16ShadowLog,
+): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const existing = (await db.select().from(schema.quietCounterState)
-    .where(eq(schema.quietCounterState.ticker, m.ticker)).limit(1)
-    .catch(() => [] as (typeof schema.quietCounterState.$inferSelect)[]))[0];
-  const prev = existing
-    ? validateQuietCounterState({
-        ticker: existing.ticker, calls: existing.calls,
-        observing: existing.observing, lastState: existing.lastState,
-      })
-    : null;
-  // Only count observations inside the window; a stale snapshot from a
-  // closed window must not move this window's counters.
-  const inside = nowMs >= window.openMs && nowMs < window.closeMs;
-  const next = inside
-    ? nextQuietCounter(prev, m.ticker, brain.quiet.active)
-    : (prev ?? { ticker: m.ticker, calls: 0, observing: 0, lastState: null });
-  if (inside) {
-    const now = new Date(nowMs);
-    await db.insert(schema.quietCounterState).values({
-      ticker: m.ticker, calls: next.calls, observing: next.observing,
-      lastState: next.lastState, cohort: QUIET_COUNTER_VERSION,
-      firstObservedAt: existing?.firstObservedAt ?? now, lastObservedAt: now,
-    }).onConflictDoUpdate({
-      target: schema.quietCounterState.ticker,
-      set: {
-        calls: next.calls, observing: next.observing, lastState: next.lastState,
-        cohort: QUIET_COUNTER_VERSION, lastObservedAt: now,
-      },
-    }).catch(() => undefined);
-  }
-  return {
-    ticker: m.ticker, calls: next.calls, observing: next.observing,
-    lastState: next.lastState, source: "server",
-    cohort: QUIET_COUNTER_VERSION, label,
-  };
+  const t = table;
+  const rows = await db.select({ id: t.id, ticker: t.ticker }).from(t)
+    .where(and(isNull(t.result), lt(t.closeTime, new Date())))
+    .orderBy(asc(t.closeTime))
+    .limit(GRADE_BATCH);
+  return gradeBatch(rows, async (w) => {
+    const outcome = await settledOutcome(w.ticker);
+    if (!outcome) return false;
+    const { result, expVal } = outcome;
+    // Batch 1 grade guard (see gradePending): result-IS-NULL only,
+    // returned ticker must match, never overwrite a stored grade.
+    const updated = await db.update(t)
+      .set({ result, expirationValue: expVal, gradedAt: new Date() })
+      .where(and(eq(t.id, w.id), eq(t.ticker, w.ticker), isNull(t.result)))
+      .returning({ ticker: t.ticker });
+    return updated.length === 1 && updated[0]?.ticker === w.ticker;
+  });
 }
+const gradeFactor16ShadowLog = (ctx: Ctx) =>
+  gradeBatch4ShadowLog(ctx, schema.factor16ShadowLog);
+// Identical grading columns by construction (see schema.ts); the
+// cast is confined to this grader.
+const gradeFactor4CoverageShadowLog = (ctx: Ctx) =>
+  gradeBatch4ShadowLog(ctx, schema.factor4CoverageShadowLog as unknown as typeof schema.factor16ShadowLog);
+const gradeSettlementShadowLog = (ctx: Ctx) =>
+  gradeBatch4ShadowLog(ctx, schema.settlementShadowLog as unknown as typeof schema.factor16ShadowLog);
+const gradeSigncheckShadowLog = (ctx: Ctx) =>
+  gradeBatch4ShadowLog(ctx, schema.signcheckShadowLog as unknown as typeof schema.factor16ShadowLog);
 
-function radarFor(snap: Snapshot, brain: Brain, graded: { direction: string | null; probDir: number | null; result: string | null; brainVersion: string | null }[]): Radar | null {
+// Compute-once radar/Weather memo (Batch 3): the 10,000-path Weather
+// ensemble (inside computeRadar) runs once per exact input set. The
+// key is the full serialized RadarInput, so a hit is by construction
+// the identical computation — same seed, spot, sigma, quotes, factor
+// scores, closes, and graded bias cohort — and returns the identical
+// Radar object. Any input change misses and recomputes. One entry
+// only (retention: no unbounded growth); concurrent poll + cron on
+// the same snapshot share the result instead of re-running 10k paths.
+let radarMemo: { key: string; radar: Radar | null } | null = null;
+
+function radarFor(snap: Snapshot, brain: Brain, graded: { direction: string | null; probDir: number | null; result: string | null }[]): Radar | null {
   const m = snap.market;
   if (!m) return null;
   const openMs = new Date(m.open_time).getTime();
   const closeMs = new Date(m.close_time).getTime();
-  const radarQuotes = kalshiQuotesOf(m);
-  return computeRadar({
+  const quoteOrNull = (v: any) => { const n = posOrNull(v); return n != null && n < 1 ? n : null; };
+  const input = {
     seed: String(m.ticker),
     direction: brain.direction,
     uncappedProbUp: brain.uncappedProbUp,
     uncappedProbDir: brain.uncappedProbDir,
     quietActive: brain.quiet.active,
     spot: snap.spot,
-    target: marketWindowOf(m)?.floorStrike ?? 0,
-    minsLeft: Math.max(0, (closeMs - Date.now()) / 60_000),
-    elapsedMin: Math.max(0, (Date.now() - openMs) / 60_000),
+    target: posOrNull(m.floor_strike) ?? 0,
+    // As-of (K-BUG-18): radar/tau strata are computed at the brain's
+    // as-of instant so a logged stratum always matches the brain
+    // read it is paired with.
+    minsLeft: Math.max(0, (closeMs - snap.at) / 60_000),
+    elapsedMin: Math.max(0, (snap.at - openMs) / 60_000),
     closes: snap.candles.map((c) => c.close),
     sigma1m: brain.sigma1m,
     buyersPct: brain.buyersPct,
     chopPct: brain.quiet.chopPct,
     factors: brain.factors,
-    spots: snap.spots,
-    // Crossed quotes reach the shadow radar as no quote, never averaged.
-    yesAsk: radarQuotes.crossed ? null : radarQuotes.yesAsk,
-    yesBid: radarQuotes.crossed ? null : radarQuotes.yesBid,
-    noAsk: radarQuotes.crossed ? null : radarQuotes.noAsk,
-    noBid: radarQuotes.crossed ? null : radarQuotes.noBid,
+    // Fresh constituents only (K-BUG-04): radar coverage counts venues
+    // actually in the median; excluded venues are labeled in state.
+    spots: snap.spots.filter((x) => x.included),
+    yesAsk: quoteOrNull(m.yes_ask_dollars), yesBid: quoteOrNull(m.yes_bid_dollars),
+    noAsk: quoteOrNull(m.no_ask_dollars), noBid: quoteOrNull(m.no_bid_dollars),
     kalshiNear: snap.kalshiNear,
     graded,
-  });
+  };
+  const key = JSON.stringify(input);
+  if (radarMemo && radarMemo.key === key) return radarMemo.radar;
+  const radar = computeRadar(input);
+  radarMemo = { key, radar };
+  return radar;
 }
 
-let lastSnapshotPruneAt = 0;
+let snapshotInserting = false;
 async function storeSnapshot(ctx: Ctx, snap: Snapshot): Promise<BookHistory> {
   const db = ctx.db<typeof schema>();
-  const recent = await db.select().from(schema.snapshots)
-    .orderBy(desc(schema.snapshots.id)).limit(30);
-  // M6: a days-old prior snapshot is not a decay baseline.
-  const prevImb = recent[0] && Date.now() - recent[0].takenAt.getTime() <= 15 * 60_000
-    ? recent[0].imbalance : null;
+  const sn = schema.snapshots;
+  const recent = await db.select({
+    id: sn.id,
+    takenAt: sn.takenAt, spot: sn.spot, imbalance: sn.imbalance,
+    askNear: sn.askNear, bidNear: sn.bidNear,
+  }).from(sn)
+    .orderBy(desc(sn.id)).limit(30);
+  // Batch 4 shadow 3b genuinely-prior snapshot: the most recent
+  // stored snapshot aged 45-300s at this brain's as-of. Read BEFORE
+  // any insert for the current snapshot below, so it can never be
+  // the current snapshot itself; the 45s minimum age also excludes
+  // near-self rows stored seconds ago by a concurrent poll. No such
+  // row -> null -> shadow factor 4 unavailable, never invented.
+  const shadowPriorRow = recent.find((r) => {
+    const ageSec = (snap.at - r.takenAt.getTime()) / 1000;
+    return ageSec >= FACTOR4_PRIOR_MIN_AGE_SEC && ageSec <= FACTOR4_PRIOR_MAX_AGE_SEC
+      && isFinite(r.imbalance);
+  });
+  const shadowPrior: ShadowPriorSnapshot | null = shadowPriorRow
+    ? {
+        id: shadowPriorRow.id,
+        takenAtMs: shadowPriorRow.takenAt.getTime(),
+        imbalance: shadowPriorRow.imbalance,
+        ageSec: (snap.at - shadowPriorRow.takenAt.getTime()) / 1000,
+      }
+    : null;
+  let currentSnapshotId: number | null = null;
+  const prevImb = recent[0]?.imbalance ?? null;
+  // Age of the prior snapshot vs this brain's as-of (K-BUG-24):
+  // factor 4's decay is only meaningful against a recent snapshot.
+  const prevImbalanceAgeSec = recent[0] ? Math.max(0, (snap.at - recent[0].takenAt.getTime()) / 1000) : null;
   const points: BookPoint[] = recent
     .filter((r) => r.askNear != null && r.bidNear != null)
     .map((r) => ({ t: r.takenAt.getTime(), spot: r.spot, askNear: r.askNear ?? 0, bidNear: r.bidNear ?? 0 }))
@@ -2865,27 +3365,145 @@ async function storeSnapshot(ctx: Ctx, snap: Snapshot): Promise<BookHistory> {
     const bestAsk = snap.book.asks[0]?.[0] ?? null;
     const bestBid = snap.book.bids[0]?.[0] ?? null;
     const lastAt = recent[0]?.takenAt.getTime() ?? 0;
-    if (Date.now() - lastAt > 40_000) {
-      await db.insert(schema.snapshots).values({
-        spot: snap.spot, imbalance: imb, bidDepth, askDepth,
-        askNear, bidNear, bestAsk, bestBid,
-      });
-      points.push({ t: Date.now(), spot: snap.spot, askNear, bidNear });
-      // Keep ~2 days of 1-minute captures; older points serve no factor.
-      // Indexed by snapshots_taken_at (0018); pruned at most hourly (M6).
-      if (Date.now() - lastSnapshotPruneAt > 3600_000) {
-        lastSnapshotPruneAt = Date.now();
-        await db.delete(schema.snapshots)
-          .where(lt(schema.snapshots.takenAt, new Date(Date.now() - 48 * 3600_000)))
-          .catch(() => undefined);
+    // As-of (K-BUG-18): the book point is timestamped at the brain
+    // as-of instant it was observed, not the later write time.
+    if (snap.at - lastAt > 40_000 && !snapshotInserting) {
+      // Check-and-set is synchronous, so a concurrent poll/cron that read
+      // the same stale `recent` cannot insert a duplicate book point.
+      snapshotInserting = true;
+      try {
+        const insertedSnap = await db.insert(schema.snapshots).values({
+          takenAt: new Date(snap.at),
+          spot: snap.spot, imbalance: imb, bidDepth, askDepth,
+          askNear, bidNear, bestAsk, bestBid,
+        }).returning({ id: schema.snapshots.id });
+        currentSnapshotId = insertedSnap[0]?.id ?? null;
+      } finally {
+        snapshotInserting = false;
       }
-    } else if (!points.length || Date.now() - (points[points.length - 1]?.t ?? 0) > 15_000) {
+      points.push({ t: snap.at, spot: snap.spot, askNear, bidNear });
+      // Keep ~2 days of 1-minute captures; older points serve no factor.
+      await db.delete(schema.snapshots)
+        .where(lt(schema.snapshots.takenAt, new Date(Date.now() - 48 * 3600_000)))
+        .catch((err) => logErr("snapshot prune", err));
+    } else if (!points.length || snap.at - (points[points.length - 1]?.t ?? 0) > 15_000) {
       // Throttled insert: still hand the brain the current reading in-memory
       // so the diff span stays fresh between stored snapshots.
-      points.push({ t: Date.now(), spot: snap.spot, askNear, bidNear });
+      points.push({ t: snap.at, spot: snap.spot, askNear, bidNear });
     }
   }
-  return { prevImbalance: prevImb, points };
+  return { prevImbalance: prevImb, prevImbalanceAgeSec, points, shadowPrior, currentSnapshotId };
+}
+
+// ---------- M18 canonical server-side Quiet counters ----------
+// Brain-zone calling/observing state entries observed by server
+// passes (getState polls + 1-minute cron), validated inputs only:
+// live brain, current market, data-quality floor passed. First
+// validated observation counts as an entry; each category change
+// counts one entry. Flips between server passes can be missed —
+// labeled in UI, never invented. Replaces device-observed counters
+// (preference flips, closed-app flips, and unvalidated stored JSON
+// can no longer move the canonical count). Your-zone ($ slider)
+// live read may differ; counters are brain-zone canonical.
+export type QuietCounterCategory = "calling" | "observing";
+export function quietCounterTransition(
+  prev: { calls: number; observing: number; observations: number; lastCategory: string | null },
+  category: QuietCounterCategory,
+): { calls: number; observing: number; observations: number; lastCategory: QuietCounterCategory } {
+  const entered = prev.lastCategory !== category;
+  return {
+    calls: prev.calls + (entered && category === "calling" ? 1 : 0),
+    observing: prev.observing + (entered && category === "observing" ? 1 : 0),
+    observations: prev.observations + 1,
+    lastCategory: category,
+  };
+}
+type QuietCountersState = {
+  ticker: string; calls: number; observing: number; observations: number;
+  lastCategory: string | null; counterVersion: string; updatedAt: string;
+  definition: string;
+  // Fixes 1-6 fix 5 (2026-12-28): explicit pass cadence + qualifier.
+  passCadence: string; missedFlipQualifier: string; lastPassAt: string;
+};
+const QUIET_COUNTER_DEFINITION =
+  "Server-canonical brain-zone state entries, one counted observation per clock minute (minute-bucket deduped): the existing 1-minute server cron (recordMinute5) runs the pass every minute even with the app closed, and every state read also runs it — whichever pass lands first in a clock minute counts, later passes that minute are deduped. Validated live brain + quality floor only.";
+const QUIET_COUNTER_CADENCE =
+  "Every minute server-side via the existing 1-minute cron (recordMinute5), plus a pass on every state read; minute-bucket dedupe caps counted observations at 1 per clock minute per window, so poll frequency cannot inflate the counters.";
+const QUIET_COUNTER_QUALIFIER =
+  "Missed-flip qualifier: flips between minute passes can be missed — counters are a minute-sampled lower bound on state entries, never a complete flip count.";
+// Minute bucket for Quiet counter dedupe (fix 5): at most one
+// counted observation per clock minute per window.
+export function quietCounterBucket(ms: number): number {
+  return Math.floor(ms / 60_000);
+}
+function quietCountersState(row: {
+  ticker: string; calls: number; observing: number; observations: number;
+  lastCategory: string | null; counterVersion: string; updatedAt: Date;
+}): QuietCountersState {
+  const updatedAt = row.updatedAt.toISOString();
+  return { ticker: row.ticker, calls: row.calls, observing: row.observing,
+    observations: row.observations, lastCategory: row.lastCategory,
+    counterVersion: row.counterVersion, updatedAt,
+    definition: QUIET_COUNTER_DEFINITION,
+    passCadence: QUIET_COUNTER_CADENCE,
+    missedFlipQualifier: QUIET_COUNTER_QUALIFIER,
+    lastPassAt: updatedAt };
+}
+async function updateQuietCounters(
+  ctx: Ctx, snap: Snapshot, brain: Brain | null,
+): Promise<QuietCountersState | null> {
+  const m = snap.market;
+  if (!m || !brain || !brain.quality.ok || !isCurrentMarket(m, Date.now())) return null;
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  if (!isFinite(openMs) || !isFinite(closeMs)) return null;
+  const category: QuietCounterCategory = brain.quiet.active ? "observing" : "calling";
+  const db = ctx.db<typeof schema>();
+  const t = schema.quietCounters;
+  const read = async () => (await db.select().from(t).where(eq(t.ticker, m.ticker)).limit(1))[0] ?? null;
+  let row = await read();
+  // Minute-bucket dedupe (fix 5): a pass already counted this clock
+  // minute (cron or any state read) — report the canonical row
+  // unchanged. The next clock minute's first validated pass counts.
+  if (row && quietCounterBucket(row.updatedAt.getTime()) === quietCounterBucket(Date.now())) {
+    return quietCountersState(row);
+  }
+  if (!row) {
+    const first = quietCounterTransition(
+      { calls: 0, observing: 0, observations: 0, lastCategory: null }, category);
+    await db.insert(t).values({
+      ticker: m.ticker, openTime: new Date(openMs), closeTime: new Date(closeMs),
+      ...first, counterVersion: QUIET_COUNTER_VERSION, updatedAt: new Date(),
+    }).onConflictDoNothing();
+    row = await read();
+    if (!row) return null;
+    // If a concurrent pass created the row first, fall through to the
+    // transition update below only when this pass is a new category.
+    if (row.observations === 1 && row.lastCategory === category) {
+      return quietCountersState(row);
+    }
+  }
+  const next = quietCounterTransition(row, category);
+  // Optimistic guard on observations: a concurrent pass that already
+  // counted wins; this pass then reports the stored canonical row.
+  const updated = await db.update(t)
+    .set({ ...next, counterVersion: QUIET_COUNTER_VERSION, updatedAt: new Date() })
+    .where(and(eq(t.id, row.id), eq(t.ticker, m.ticker), eq(t.observations, row.observations)))
+    .returning({ id: t.id });
+  const finalRow = updated.length ? { ...row, ...next, updatedAt: new Date() } : await read();
+  if (!finalRow) return null;
+  return quietCountersState({
+    ...finalRow,
+    updatedAt: finalRow.updatedAt instanceof Date ? finalRow.updatedAt : new Date(),
+  });
+}
+async function readQuietCounters(ctx: Ctx, ticker: string | null): Promise<QuietCountersState | null> {
+  if (!ticker) return null;
+  const db = ctx.db<typeof schema>();
+  const row = (await db.select().from(schema.quietCounters)
+    .where(eq(schema.quietCounters.ticker, ticker)).limit(1))[0];
+  if (!row) return null;
+  return quietCountersState(row);
 }
 
 // ---------- schemas ----------
@@ -2893,142 +3511,26 @@ const factorSchema = z.object({
   rank: z.number(), tier: z.string(), name: z.string(), baseWeight: z.number(),
   weight: z.number(), score: z.number().nullable(), status: z.string(), detail: z.string(),
 });
-const factorInputSchema = z.object({
-  rank: z.number(), timestamp: z.string(),
-  receivedAt: z.string().nullable(), sourceAt: z.string().nullable(),
-  fingerprint: z.string(),
-});
-const pointInTimeSummarySchema = z.object({
-  version: z.number(), lockedAt: z.string().nullable(), ok: z.boolean(),
-  checked: z.number(), afterLock: z.array(z.number()), latestTimestamp: z.string().nullable(),
-  latestReceivedAt: z.string().nullable(), latestSourceAt: z.string().nullable(),
-});
-const lockReceiptSchema = z.object({
-  lockedAt: z.string(), entryAsk: z.number(), contracts: z.number(),
-  fee: z.number(), cost: z.number(), brainVersion: z.string().nullable(),
-  pointInTime: pointInTimeSummarySchema.nullable(),
-});
-function lockReceiptOf(r: Pick<WindowRowLight, "trade" | "contracts" | "fee" | "askDir" | "entryCost" | "lockedAt" | "brainVersion" | "factorInputsJson">): z.infer<typeof lockReceiptSchema> | null {
-  if (r.trade !== 1 || r.contracts == null || r.fee == null || r.askDir == null
-    || r.entryCost == null || r.lockedAt == null || !(r.askDir > 0)) return null;
-  return {
-    lockedAt: r.lockedAt.toISOString(), entryAsk: r.askDir, contracts: r.contracts,
-    fee: r.fee, cost: r.entryCost, brainVersion: r.brainVersion ?? null,
-    pointInTime: pointInTimeSummaryOf(r.factorInputsJson),
-  };
-}
 const windowSchema = z.object({
   id: z.number(), ticker: z.string(), openTime: z.string(), closeTime: z.string(),
   floorStrike: z.number(), status: z.string(), direction: z.string().nullable(),
-  probUp: z.number().nullable(), probDir: z.number().nullable(), flipRisk: z.number().nullable(), askDir: z.number().nullable(),
+  probDir: z.number().nullable(), flipRisk: z.number().nullable(), askDir: z.number().nullable(),
   edge: z.number().nullable(), trade: z.boolean(), stake: z.number(),
-  contracts: z.number().nullable(), fee: z.number().nullable(), cost: z.number().nullable(),
-  lockedAt: z.string().nullable(), entryCost: z.number().nullable(), lockReceipt: lockReceiptSchema.nullable(),
   spot: z.number().nullable(), buyersPct: z.number().nullable(), sellersPct: z.number().nullable(),
   recordMinute: z.number().nullable(), late: z.boolean(),
-  fetchMs: z.number().nullable(), lockDelayMs: z.number().nullable(), graceMs: z.number().nullable(),
   result: z.string().nullable(), expirationValue: z.number().nullable(),
-  gradedAt: z.string().nullable(),
-  settlementResultRaw: z.string().nullable(), settlementValue: z.number().nullable(),
-  settlementStatus: z.string().nullable(), settlementTs: z.string().nullable(),
   correct: z.boolean().nullable(), pnl: z.number().nullable(),
   quiet: z.boolean(), uncappedProbDir: z.number().nullable(),
   brainVersion: z.string().nullable(),
-  gateVersion: z.string().nullable(), lockReceiptSource: z.string().nullable(),
-  fillStatus: z.string().nullable(), fillAskDepth: z.number().nullable(), fillPlannedContracts: z.number().nullable(),
-  pointInTime: pointInTimeSummarySchema.nullable(),
-  pointInTimeMalformed: z.boolean(),
+  missedReason: z.string().nullable(),
 });
-const historyRowSchema = windowSchema.extend({
-  factorInputs: z.array(factorInputSchema),
-});
-
-// The live poll carries only recent rows (the current window is included).
-// Full history is fetched on demand through getHistory in pages.
-const RECENT_LEDGER_LIMIT = 25;
-const HISTORY_MAX_LIMIT = 100;
-const HISTORY_RANGE_MS = {
-  "24h": 24 * 3600_000,
-  "7d": 7 * 24 * 3600_000,
-  "30d": 30 * 24 * 3600_000,
-} as const;
-
-type WindowRowLight = Omit<typeof schema.windows.$inferSelect, "factorsJson" | "extremeJson">;
-const windowLightColumns = {
-  id: schema.windows.id, ticker: schema.windows.ticker,
-  openTime: schema.windows.openTime, closeTime: schema.windows.closeTime,
-  floorStrike: schema.windows.floorStrike, status: schema.windows.status,
-  direction: schema.windows.direction, probUp: schema.windows.probUp,
-  probDir: schema.windows.probDir, flipRisk: schema.windows.flipRisk,
-  askDir: schema.windows.askDir, edge: schema.windows.edge,
-  trade: schema.windows.trade, stake: schema.windows.stake,
-  contracts: schema.windows.contracts, fee: schema.windows.fee,
-  spot: schema.windows.spot, buyersPct: schema.windows.buyersPct,
-  sellersPct: schema.windows.sellersPct, recordedAt: schema.windows.recordedAt,
-  lockedAt: schema.windows.lockedAt, entryCost: schema.windows.entryCost,
-  recordMinute: schema.windows.recordMinute, late: schema.windows.late,
-  fetchMs: schema.windows.fetchMs, lockDelayMs: schema.windows.lockDelayMs,
-  graceMs: schema.windows.graceMs, gateVersion: schema.windows.gateVersion,
-  lockReceiptSource: schema.windows.lockReceiptSource,
-  factorInputsJson: schema.windows.factorInputsJson,
-  quiet: schema.windows.quiet, uncappedProbDir: schema.windows.uncappedProbDir,
-  brainVersion: schema.windows.brainVersion,
-  fillStatus: schema.windows.fillStatus, fillAskDepth: schema.windows.fillAskDepth,
-  fillPlannedContracts: schema.windows.fillPlannedContracts,
-  result: schema.windows.result, expirationValue: schema.windows.expirationValue,
-  settlementResultRaw: schema.windows.settlementResultRaw,
-  settlementValue: schema.windows.settlementValue,
-  settlementStatus: schema.windows.settlementStatus,
-  settlementTs: schema.windows.settlementTs,
-  correct: schema.windows.correct, pnl: schema.windows.pnl,
-  gradedAt: schema.windows.gradedAt, createdAt: schema.windows.createdAt,
-};
-function ledgerRowOf(
-  r: WindowRowLight,
-  quietByTicker: ReadonlyMap<string, { uncappedProbDir: number | null }>,
-) {
-  return {
-    id: r.id, ticker: r.ticker,
-    openTime: r.openTime.toISOString(), closeTime: r.closeTime.toISOString(),
-    floorStrike: r.floorStrike, status: r.status, direction: r.direction,
-    probUp: r.probUp, probDir: r.probDir, flipRisk: r.flipRisk, askDir: r.askDir, edge: r.edge,
-    trade: r.trade === 1, stake: r.stake, contracts: r.contracts, fee: r.fee,
-    cost: r.entryCost ?? (r.trade === 1 && r.contracts != null && r.fee != null && r.askDir != null && r.askDir > 0 ? paperCost(r.contracts, r.askDir, r.fee) : null),
-    lockedAt: r.lockedAt ? r.lockedAt.toISOString() : null,
-    entryCost: r.entryCost,
-    lockReceipt: lockReceiptOf(r),
-    spot: r.spot,
-    buyersPct: r.buyersPct, sellersPct: r.sellersPct,
-    recordMinute: r.recordMinute, late: r.late === 1,
-    fetchMs: r.fetchMs ?? null, lockDelayMs: r.lockDelayMs ?? null, graceMs: r.graceMs ?? null,
-    result: r.result, expirationValue: r.expirationValue,
-    gradedAt: r.gradedAt ? r.gradedAt.toISOString() : null,
-    settlementResultRaw: r.settlementResultRaw ?? null,
-    settlementValue: r.settlementValue ?? null,
-    settlementStatus: r.settlementStatus ?? null,
-    settlementTs: r.settlementTs ?? null,
-    correct: r.correct == null ? null : r.correct === 1, pnl: r.pnl,
-    // Recorded-call quiet state from the windows row (new rows); legacy rows
-    // (column null) keep the quiet-log fallback for display only.
-    quiet: r.quiet == null ? quietByTicker.has(r.ticker) : r.quiet === 1,
-    uncappedProbDir: r.uncappedProbDir ?? quietByTicker.get(r.ticker)?.uncappedProbDir ?? null,
-    brainVersion: r.brainVersion ?? null,
-    gateVersion: r.gateVersion ?? null,
-    lockReceiptSource: r.lockReceiptSource ?? null,
-    fillStatus: r.fillStatus ?? null,
-    fillAskDepth: r.fillAskDepth ?? null,
-    fillPlannedContracts: r.fillPlannedContracts ?? null,
-    pointInTime: pointInTimeSummaryOf(r.factorInputsJson),
-    pointInTimeMalformed: isMalformedPointInTimeReceipt(r.factorInputsJson),
-  };
-}
 const quietSchema = z.object({
-  active: z.boolean(), state: z.string(), cap: z.number(),
+  active: z.boolean(), failClosed: z.boolean(), state: z.string(), cap: z.number(),
   reasons: z.array(z.string()),
   nearTarget: z.boolean(), chop: z.boolean().nullable(),
   lowVol: z.boolean().nullable(), lowEdge: z.boolean().nullable(),
   distUsd: z.number(), distBps: z.number(), distSigma: z.number(),
-  chopPct: z.number().nullable(), hmmUnderflow: z.boolean(), sigma1mPct: z.number(),
+  chopPct: z.number().nullable(), sigma1mPct: z.number(),
   askDir: z.number().nullable(),
   edgeUncapped: z.number().nullable(), edgeCapped: z.number().nullable(),
 });
@@ -3097,43 +3599,75 @@ const radarSchema = z.object({
   }),
   shadow12: z.object({
     rows: z.array(z.object({ name: z.string(), source: z.string(), score: z.number().nullable(), status: z.string(), agrees: z.boolean().nullable() })),
-    available: z.number(), agreeing: z.number(), disagreeing: z.number(), verdict: z.string(),
+    available: z.number(), agreeing: z.number(), disagreeing: z.number(), neutral: z.number(), verdict: z.string(),
   }),
+  shadowVersion: z.string(),
 });
-const pushPrefsSchema = z.object({
-  minute5: z.boolean(), flip: z.boolean(), quiet: z.boolean(),
-  tradeSettled: z.boolean().default(true),
-  feedHealth: z.boolean().default(true),
-});
-const pushDeliverySchema = z.object({
-  at: z.string(), ok: z.boolean(), status: z.number(), error: z.string().nullable(), kind: z.string().nullable(),
-});
-const pushStatusSchema = z.object({
-  prefs: pushPrefsSchema,
-  snoozeUntil: z.string().nullable(),
-  mutedTicker: z.string().nullable(),
-  lastDelivery: pushDeliverySchema.nullable(),
-});
-const feedHealthRowSchema = z.object({
-  key: z.string(), name: z.string(), critical: z.boolean(),
-  lastOkAt: z.string().nullable(), failingSince: z.string().nullable(),
-  lastErrorAt: z.string().nullable(), lastError: z.string().nullable(),
-  lastZeroReason: z.string().nullable(), consecutiveFailures: z.number(),
-  checks: z.number(), failures: z.number(), errorRatePct: z.number().nullable(),
-  stale: z.boolean(), staleForSec: z.number().nullable(),
-});
-const recordStratumSchema = z.object({
-  label: z.string(), recorded: z.number(),
-  right: z.number(), wrong: z.number(), pending: z.number(), void: z.number(),
+// One record cohort's stats (epoch x primary/late, P2-02).
+const cohortStatsSchema = z.object({
+  recorded: z.number(), graded: z.number(), missed: z.number(),
+  right: z.number(), wrong: z.number(), pending: z.number(),
   trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
   pnl: z.number(), brier: z.number().nullable(), brierN: z.number(),
+});
+// Batch 4 shadow evidence shape (3a + 3b, weight 0): primary
+// cohort = kronos29 primary on-time recorded windows (late=0) with
+// a shadow row; late rows counted separately, never pooled.
+// Primary metric: paired same-window Brier delta, shadow uncapped
+// minus live uncapped, identical graded available windows; capped
+// pair (live Quiet cap on both) and market pair are secondaries on
+// identical subsets. Unavailable rows count in logged/unavailable,
+// never in Brier.
+// Gate E2 (2026-12-28) B6.5: stored-ask pricing counts over the
+// primary cohort — priced = stored executable ask exists for the
+// chosen side; unpriced includes pre-E2 nulls and unavailable
+// rows with no shadow direction. Direction split printed so a
+// thin DOWN priced n can never masquerade as a full book.
+const askPricingSchema = z.object({
+  cohort: z.string(),
+  logged: z.number(), priced: z.number(), unpriced: z.number(),
+  upLogged: z.number(), upPriced: z.number(), upUnpriced: z.number(),
+  downLogged: z.number(), downPriced: z.number(), downUnpriced: z.number(),
+  noDirection: z.number(),
+  upAskStored: z.number(), downAskStored: z.number(), bothAsksStored: z.number(),
+  note: z.string(),
+});
+const batch4ShadowLogSchema = z.object({
+  shadowVersion: z.string(), excludedOlderVersion: z.number(),
+  logged: z.number(), available: z.number(), unavailable: z.number(),
+  graded: z.number(), pending: z.number(),
+  lateLogged: z.number(), lateGraded: z.number(),
+  primary: z.object({
+    logged: z.number(), available: z.number(), unavailable: z.number(),
+    graded: z.number(), pending: z.number(),
+    pairedN: z.number(),
+    brierLiveUncapped: z.number().nullable(),
+    brierShadowUncapped: z.number().nullable(),
+    deltaShadowMinusLive: z.number().nullable(),
+    brierLiveCapped: z.number().nullable(),
+    brierShadowCapped: z.number().nullable(),
+    pairedMarketN: z.number(),
+    brierLiveMarketSubset: z.number().nullable(),
+    brierShadowMarketSubset: z.number().nullable(),
+    brierMarket: z.number().nullable(),
+    directionFlips: z.number(),
+    quietLogged: z.number(),
+  }),
+  coverage: z.object({
+    n: z.number(),
+    minPct: z.number().nullable(), medianPct: z.number().nullable(),
+    meanPct: z.number().nullable(), maxPct: z.number().nullable(),
+    buckets: z.array(z.object({ label: z.string(), count: z.number() })),
+  }),
+  askPricing: askPricingSchema,
+  note: z.string(),
 });
 const stateResponse = z.object({
   ok: z.boolean(),
   error: z.string().nullable(),
-  // H13: record/grade/shadow/feed failures are surfaced, never swallowed.
-  recordNote: z.string(),
-  operationalErrors: z.array(z.string()),
+  // Record/grade/read failures this pass, surfaced honestly in the UI
+  // instead of swallowed (K-BUG-16). Null when everything ran clean.
+  health: z.string().nullable(),
   fetchedAt: z.string(),
   window: z.object({
     ticker: z.string(), openTime: z.string(), closeTime: z.string(),
@@ -3141,7 +3675,10 @@ const stateResponse = z.object({
     yesBid: z.number().nullable(), noBid: z.number().nullable(),
   }).nullable(),
   spot: z.number().nullable(),
-  spots: z.array(z.object({ name: z.string(), price: z.number(), ageSec: z.number().nullable() })),
+  spots: z.array(z.object({
+    name: z.string(), price: z.number(), ageSec: z.number().nullable(),
+    included: z.boolean(), excludeReason: z.string().nullable(),
+  })),
   // Display-only 1m closes (already fetched for the brain) for chart overlays.
   // Never fed back into factors, probabilities, calls, or the record.
   chart: z.array(z.object({ t: z.string(), close: z.number() })),
@@ -3152,179 +3689,191 @@ const stateResponse = z.object({
     uncappedProbUp: z.number(), uncappedProbDir: z.number(), uncappedFlipRisk: z.number(),
     version: z.string(), versionLabel: z.string(),
     quiet: quietSchema,
-    wait: z.object({
-      active: z.boolean(), plainReason: z.string().nullable(),
-      shadowWouldCall: z.object({
-        direction: z.string(), probDir: z.number(), weight: z.literal(0), label: z.string(),
-      }),
+    // Recording data-quality floor (K-BUG-03): ok=false = display-only
+    // degraded read, recording blocked with reasons listed.
+    quality: z.object({
+      ok: z.boolean(), reasons: z.array(z.string()),
+      freshConstituents: z.number(), candleCount: z.number(),
+      candleAgeSec: z.number().nullable(), returns60: z.number(),
+      availableBaseWeight: z.number(), totalBaseWeight: z.number(),
     }),
-    shadows: z.object({
-      settlement: z.object({
-        version: z.string(), weight: z.literal(0), probUp: z.number(),
-        direction: z.string(), stratum: z.string(), lockedSecs: z.number(),
-        lockedCoverage: z.number().nullable(), forecastAvg: z.number(),
-        detail: z.string(),
-      }).nullable(),
-      signs: z.object({
-        version: z.string(), weight: z.literal(0), probUp: z.number(),
-        direction: z.string(), buyersPctCorrected: z.number().nullable(),
-        detail: z.string(),
-      }).nullable(),
-    }),
-    coverage: z.object({
-      ok: z.boolean(), state: z.enum(["OK", "WAIT"]), reasons: z.array(z.string()),
-      availableCount: z.number(), availableWeightPct: z.number(),
-      freshSpots: z.number(), candleCount: z.number(), sigmaKnown: z.boolean(),
-      gateVersion: z.string(),
-    }),
+    // K-BUG-05 coverage-scaled adjScore shadow read (weight 0, display
+    // + logged at recording only; never the call).
+    coverageShadow: z.object({
+      probUp: z.number(), cappedProbUp: z.number(),
+      direction: z.string(), probDir: z.number(),
+      coveragePct: z.number(),
+      availableNonF1Weight: z.number(), totalNonF1Weight: z.number(),
+      adjScore: z.number(), scaledAdjScore: z.number(),
+    }).nullable(),
+    // Batch 4 shadow reads (weight 0, display + logged at recording
+    // only; never the call). available=false = labeled unavailable
+    // with reason, probabilities null, never invented.
+    factor16Shadow: z.object({
+      available: z.boolean(), unavailableReason: z.string().nullable(),
+      probUp: z.number().nullable(), cappedProbUp: z.number().nullable(),
+      direction: z.string().nullable(), probDir: z.number().nullable(),
+      coveragePct: z.number(),
+      availableNonF1Weight: z.number(), totalNonF1Weight: z.number(),
+      adjScore: z.number(), shadowAdjScore: z.number().nullable(),
+      factor16Score: z.number().nullable(), factor16Available: z.boolean(),
+    }).nullable(),
+    factor4CoverageShadow: z.object({
+      available: z.boolean(), unavailableReason: z.string().nullable(),
+      probUp: z.number().nullable(), cappedProbUp: z.number().nullable(),
+      direction: z.string().nullable(), probDir: z.number().nullable(),
+      coveragePct: z.number(),
+      availableNonF1Weight: z.number(), totalNonF1Weight: z.number(),
+      adjScore: z.number(), shadowAdjScore: z.number().nullable(),
+      factor4LiveScore: z.number().nullable(),
+      factor4ShadowScore: z.number().nullable(), factor4Available: z.boolean(),
+      priorSnapshotId: z.number().nullable(),
+      priorSnapshotAgeSec: z.number().nullable(),
+      shadowAvailableBaseWeight: z.number(), coverageFloor: z.number(),
+    }).nullable(),
+    settlementShadow: z.object({
+      available: z.boolean(), unavailableReason: z.string().nullable(),
+      probUp: z.number().nullable(), cappedProbUp: z.number().nullable(),
+      direction: z.string().nullable(), probDir: z.number().nullable(),
+      coveragePct: z.number(),
+      forecastAvg: z.number().nullable(), tauEffSec: z.number().nullable(),
+      sigmaAvgPct: z.number().nullable(), driftPctMin: z.number().nullable(),
+      lockedPrintsEst: z.number().nullable(), lockedAvgEst: z.number().nullable(),
+      spreadUsd: z.number().nullable(),
+    }).nullable(),
+    signcheckShadow: z.object({
+      available: z.boolean(), unavailableReason: z.string().nullable(),
+      probUp: z.number().nullable(), cappedProbUp: z.number().nullable(),
+      direction: z.string().nullable(), probDir: z.number().nullable(),
+      coveragePct: z.number(),
+      liveBuyersPct: z.number().nullable(), correctedBuyersPct: z.number().nullable(),
+      corrections: z.array(z.object({
+        rank: z.number(), liveScore: z.number().nullable(), correctedScore: z.number().nullable(),
+      })),
+      rssToneLive: z.number().nullable(), rssToneCorrected: z.number().nullable(),
+    }).nullable(),
+    hmmUnderflow: z.boolean(),
     factors: z.array(factorSchema),
   }).nullable(),
   decision: z.object({
-    trade: z.boolean(), edge: z.number().nullable(), netEdge: z.number().nullable(),
-    stake: z.number(), reason: z.string(), gateVersion: z.string(),
-    askDir: z.number().nullable(), contracts: z.number().nullable(), fee: z.number().nullable(), cost: z.number().nullable(),
+    trade: z.boolean(), edge: z.number().nullable(),
+    edgeBasis: z.enum(["capped", "uncapped"]),
+    stake: z.number(), reason: z.string(),
+    askDir: z.number().nullable(),
+    contracts: z.number().nullable(), fee: z.number().nullable(),
+    avgAsk: z.number().nullable(), levelsUsed: z.number(), fillLabel: z.string(),
+    bookLevels: z.array(z.object({ price: z.number(), size: z.number() })),
   }).nullable(),
-  // H21 (server side): explicit snapshot staleness so clients never render
-  // an old snapshot as a live call.
-  stale: z.object({
-    snapshotAgeSec: z.number(), isStale: z.boolean(),
-    fetchStartedAt: z.string(), completedAt: z.string(),
+  quietCounters: z.object({
+    ticker: z.string(), calls: z.number(), observing: z.number(),
+    observations: z.number(), lastCategory: z.string().nullable(),
+    counterVersion: z.string(), updatedAt: z.string(), definition: z.string(),
+    passCadence: z.string(), missedFlipQualifier: z.string(), lastPassAt: z.string(),
+  }).nullable(),
+  // Batch 2 freshness gate (verdict only; brain/Quiet cap unchanged).
+  freshness: z.object({
+    active: z.boolean(), reasons: z.array(z.string()),
+    snapshotAgeSec: z.number(), tapeAgeSec: z.number().nullable(),
+    candleAgeSec: z.number().nullable(),
+    bookCrossed: z.boolean(), kalshiCrossed: z.boolean(),
+    slowAgesMin: z.object({
+      liqData: z.number().nullable(), liqNewest: z.number().nullable(),
+      stable: z.number().nullable(), whaleSample: z.number().nullable(),
+      rss: z.number().nullable(), gdelt: z.number().nullable(),
+    }),
   }),
   recorded: z.object({
     direction: z.string().nullable(), probDir: z.number().nullable(),
     recordMinute: z.number().nullable(), late: z.boolean(), trade: z.boolean(),
     brainVersion: z.string().nullable(),
   }).nullable(),
-  scheduler: z.object({
-    firstStartedAt: z.string().nullable(), lastTickAt: z.string().nullable(), lastOkAt: z.string().nullable(),
-    lastError: z.string().nullable(), lastNote: z.string().nullable(), intervalMs: z.number(),
-    heartbeatAgeSec: z.number().nullable(), stale: z.boolean(),
-    missedCount: z.number(), lastMissed: z.object({ ticker: z.string(), closeTime: z.string() }).nullable(),
-    lateCount: z.number(), lastLate: z.object({ ticker: z.string(), closeTime: z.string(), recordMinute: z.number().nullable() }).nullable(),
-    warning: z.string().nullable(),
-  }),
-  // C2: headline record is on-time minute-5 only; `late` is the separate
-  // labeled stratum. Top-level fields mirror `onTime` for compatibility.
-  record: z.object({
-    right: z.number(), wrong: z.number(), pending: z.number(), void: z.number(),
-    trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
-    pnl: z.number(), brier: z.number().nullable(), brierN: z.number(),
-    brierLabel: z.string(), aggregateScope: z.string(),
-    scope: z.string(),
-    onTime: recordStratumSchema,
-    late: recordStratumSchema,
-    // Fixes 1+6: era and book strata, separate, never pooled. Both eras
-    // are always present in the structure (recorded=0 when this standalone
-    // database has no rows of that era yet).
-    eras: z.object({
-      methodologyA: recordStratumSchema.extend({ era: z.string(), present: z.boolean() }),
-      priorKronos29: recordStratumSchema.extend({ era: z.string(), present: z.boolean() }),
-      otherLegacy: recordStratumSchema.extend({ era: z.string(), present: z.boolean() }),
+  // Current window marked missed (data-quality floor, K-BUG-03).
+  missed: z.object({ reason: z.string() }).nullable(),
+  // Headline record = CURRENT BRAIN epoch (kronos29) PRIMARY on-time
+  // minute-5 cohort only (recorded <= minute 6.5; K-BUG-06 late
+  // separation preserved, P2-02 epoch separation 2026-12-27). The
+  // top-level fields are that headline cohort; `late` is the kronos29
+  // late cohort. Original (brainVersion null) and extreme-v2 (retired)
+  // epochs are reported separately in `epochs`, each with its own
+  // primary/late cohorts — never pooled into the headline. All-epoch
+  // totals are secondary only and explicitly named allEpochs*.
+  record: cohortStatsSchema.extend({
+    epoch: z.string(),
+    epochLabel: z.string(),
+    brierDefinition: z.string(),
+    eraBoundary: z.object({
+      epoch: z.string(), label: z.string(),
+      firstTicker: z.string().nullable(), firstOpenTime: z.string().nullable(),
+      note: z.string(),
+    }),
+    late: cohortStatsSchema,
+    priorEra: z.object({
+      epoch: z.string(), label: z.string(),
+      primary: cohortStatsSchema, late: cohortStatsSchema, note: z.string(),
     }),
     books: z.object({
-      integer: z.object({ label: z.string(), present: z.boolean(), trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(), pnl: z.number() }),
-      fractionalLegacy: z.object({ label: z.string(), present: z.boolean(), trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(), pnl: z.number() }),
-    }),
-  }),
-  feedHealth: z.object({
-    staleAfterMinutes: z.number(), staleCount: z.number(), rows: z.array(feedHealthRowSchema),
-  }),
-  evidence: z.object({
-    calibration: z.array(z.object({
-      label: z.string(), lowPct: z.number(), highPct: z.number(), n: z.number(),
-      predictedPct: z.number().nullable(), actualPct: z.number().nullable(),
-      ciLowPct: z.number().nullable(), ciHighPct: z.number().nullable(), enoughData: z.boolean(),
-    })),
-    headToHead: z.object({
-      n: z.number(), brainBrier: z.number().nullable(), marketBrier: z.number().nullable(),
-      brainMinusMarket: z.number().nullable(),
-      checkpoint: z.enum(["not enough data", "interim", "primary"]),
-    }),
-    edgeConfidence: z.object({
-      n: z.number(), kronosAccuracyPct: z.number().nullable(),
-      minSample: z.number(), powerPct: z.number(),
-      baselines: z.array(z.object({
-        key: z.enum(["market", "always_up", "coin_flip", "momentum"]),
-        name: z.string(), description: z.string(), n: z.number(),
-        accuracyPct: z.number().nullable(), gapPct: z.number().nullable(),
-        ciLowPct: z.number().nullable(), ciHighPct: z.number().nullable(),
-        requiredN: z.number().nullable(),
-        verdict: z.enum(["ahead", "behind", "not clear yet", "low n"]),
-      })),
-      note: z.string(),
-    }),
-    factors: z.array(z.object({
-      rank: z.number(), name: z.string(), baseWeight: z.number().nullable(),
-      gradedN: z.number(), availableN: z.number(), availabilityPct: z.number().nullable(),
-      avgWeightPct: z.number().nullable(), decidedN: z.number(), hits: z.number(),
-      hitRatePct: z.number().nullable(), brier: z.number().nullable(),
-      highWeightN: z.number(), highWeightHitRatePct: z.number().nullable(), highWeightBrier: z.number().nullable(),
-    })),
-    totalGraded: z.number(), excludedRetired: z.number(), lateExcluded: z.number(),
-    calibrationMinSample: z.number(), highWeightPct: z.number(), note: z.string(),
-  }),
-  // Recent rows only (newest first, current window included). Full history:
-  // getHistory, paged with totals and the audit summary over all rows.
-  ledger: z.array(windowSchema),
-  ledgerTotal: z.number(),
-  quietCounters: z.object({
-    ticker: z.string().nullable(), calls: z.number(), observing: z.number(),
-    lastState: z.enum(["calling", "observing"]).nullable(),
-    source: z.string(), cohort: z.string(), label: z.string(),
-  }),
-  methodology: z.object({
-    era: z.string(), boundary: z.string(), aggregateScope: z.string(),
-    pairedBrierLabel: z.string(),
-    // Fix 3: M10 fast-track review packet; flag flips at paired n=100.
-    m10Review: z.object({
-      kind: z.string(), cohort: z.string(), weight: z.literal(0),
-      reviewAtN: z.number(), logged: z.number(), graded: z.number(),
-      pairedN: z.number(), remainingToReview: z.number(),
-      reviewDue: z.boolean(), flag: z.enum(["review-due", "not-due"]),
-      brierShadow: z.number().nullable(), brierBrain: z.number().nullable(),
-      brierMarket: z.number().nullable(),
-      deltaShadowMinusBrain: z.number().nullable(),
-      deltaShadowMinusMarket: z.number().nullable(),
-      afterFee: z.object({
-        n: z.number(), trades: z.number(), wins: z.number(), losses: z.number(),
-        pnl: z.number(), label: z.string(),
+      integerNewEra: z.object({
+        pnl: z.number(), trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
+        right: z.number(), wrong: z.number(), graded: z.number(), pending: z.number(),
+        label: z.string(),
       }),
-      autoPromote: z.literal(false), note: z.string(),
-    }),
-    shadows: z.array(z.object({
-      kind: z.string(), cohort: z.string(), stratum: z.string(),
-      logged: z.number(), graded: z.number(),
-      brierShadow: z.number().nullable(), brierBrain: z.number().nullable(),
-      brierMarket: z.number().nullable(), brierN: z.number(),
+      fractionalLegacy: z.object({
+        pnl: z.number(), trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
+        right: z.number(), wrong: z.number(), graded: z.number(), pending: z.number(),
+        label: z.string(),
+      }),
       note: z.string(),
+    }),
+    epochs: z.array(z.object({
+      epoch: z.string(),
+      label: z.string(),
+      primary: cohortStatsSchema,
+      late: cohortStatsSchema,
     })),
+    allEpochsPrimary: cohortStatsSchema,
+    allEpochsLate: cohortStatsSchema,
+    allEpochs: cohortStatsSchema,
   }),
+  ledger: z.array(windowSchema),
   quietLog: z.object({
-    aggregateScope: z.string(),
+    // NEW-02 (Batch 1): aggregates count ONLY the current
+    // shadow-definition version; older/null-version rows are reported
+    // as excludedOlderVersion, never pooled into any figure below.
+    shadowVersion: z.string(), excludedOlderVersion: z.number(),
     entered: z.number(), graded: z.number(), pending: z.number(),
     right: z.number(), wrong: z.number(),
     brierUncapped: z.number().nullable(), brierCapped: z.number().nullable(),
     brierMarket: z.number().nullable(), brierN: z.number(),
     wouldTrades: z.number(), wouldPnl: z.number(),
-    // C2: headline Quiet stats above are on-time entries only
-    // (enteredMinute <= 6.5); late entries are this separate stratum.
-    late: z.object({
-      label: z.string(), entered: z.number(), graded: z.number(),
-      right: z.number(), wrong: z.number(),
+    // Entry-minute cohorts (K-BUG-25): primary = entered <= minute 6.5
+    // (comparable to the minute-5 decision point); late entries are
+    // reported separately, never pooled silently into the primary.
+    primary: z.object({
+      entered: z.number(), graded: z.number(), brierN: z.number(),
       brierUncapped: z.number().nullable(), brierCapped: z.number().nullable(),
-      brierN: z.number(), wouldTrades: z.number(), wouldPnl: z.number(),
+      brierMarket: z.number().nullable(),
+      wouldTrades: z.number(), wouldPnl: z.number(),
     }),
+    lateEntered: z.number(), lateGraded: z.number(),
     rows: z.array(quietLogRowSchema),
   }),
   radar: radarSchema.nullable(),
   radarLog: z.object({
-    aggregateScope: z.string(),
+    // NEW-02 (Batch 1): current shadow-definition version only;
+    // older/null-version rows excluded and counted, never pooled.
+    // (Tau strata have no shadow version and are unchanged.)
+    shadowVersion: z.string(), excludedOlderVersion: z.number(),
     logged: z.number(), graded: z.number(), pending: z.number(),
-    brierFlip: z.number().nullable(), brierFlipN: z.number(),
-    brierLens: z.number().nullable(), brierWeather: z.number().nullable(),
+    brierFlip: z.number().nullable(), brierLens: z.number().nullable(), brierWeather: z.number().nullable(),
     brierBrain: z.number().nullable(), brierMarket: z.number().nullable(), brierN: z.number(),
+    // Per-series paired counts (K-BUG-47): each Brier series reports its
+    // own n instead of one cohort n implying identical subsets.
+    brierNFlip: z.number(), brierNLens: z.number(), brierNWeather: z.number(),
+    brierNBrain: z.number(), brierNMarket: z.number(),
     lateLogged: z.number(), scalpOpen: z.number(), scalpOpenRight: z.number(),
+    askPricing: askPricingSchema,
     tau: z.object({
+      shadowVersion: z.string(), excludedOlderVersion: z.number(),
       logged: z.number(), graded: z.number(),
       strata: z.array(z.object({
         stratum: z.string(), n: z.number(), graded: z.number(),
@@ -3335,511 +3884,657 @@ const stateResponse = z.object({
       note: z.string(),
     }),
   }),
-});
-
-const auditFailureSchema = z.object({
-  ticker: z.string(), group: z.enum(["card", "lock", "inputs", "settlement"]), message: z.string(),
-});
-const historyRequest = z.object({
-  limit: z.number().int().min(1).max(HISTORY_MAX_LIMIT).default(25),
-  // M15: cursor + snapshot pagination. offset is a legacy first-page
-  // fallback only; clients page with nextCursor inside snapshotMaxId so
-  // windows recorded mid-export never duplicate/skip rows.
-  offset: z.number().int().min(0).default(0),
-  cursor: z.string().max(200).nullable().optional(),
-  snapshotMaxId: z.number().int().min(0).nullable().optional(),
-  status: z.enum(["all", "graded", "pending", "missed", "void"]).default("all"),
-  result: z.enum(["all", "UP", "DOWN"]).default("all"),
-  trade: z.enum(["all", "trade", "none"]).default("all"),
-  flag: z.enum(["all", "quiet", "late", "over-grace"]).default("all"),
-  range: z.enum(["all", "24h", "7d", "30d"]).default("all"),
-  search: z.string().max(100).default(""),
-});
-const timingSummarySchema = z.object({
-  timed: z.number(), withinGrace: z.number(), overGrace: z.number(),
-  fetchAvgMs: z.number().nullable(), fetchMaxMs: z.number().nullable(),
-  lockDelayAvgMs: z.number().nullable(), lockDelayMaxMs: z.number().nullable(),
-  maxOverGraceMs: z.number().nullable(),
-});
-const historyResponse = z.object({
-  rows: z.array(historyRowSchema),
-  total: z.number(), filteredTotal: z.number(), hasMore: z.boolean(),
-  nextCursor: z.string().nullable(), snapshotMaxId: z.number(),
-  summary: z.object({
-    total: z.number(), checked: z.number(), matched: z.number(), unknown: z.number(), mismatches: z.number(), allMatch: z.boolean(),
-    cardMismatches: z.number(), lockMismatches: z.number(), inputMismatches: z.number(), settlementMismatches: z.number(),
-    proofCaptured: z.number(), proofPartial: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(), void: z.number(),
-    failed: z.array(auditFailureSchema),
+  // K-BUG-05 coverage-scaled adjScore shadow evidence (weight 0).
+  // Primary cohort = kronos29 primary on-time recorded windows
+  // (late=0) with a shadow row; late rows counted separately, never
+  // pooled. Primary metric (pre-registered): paired same-window Brier
+  // delta, shadow uncapped minus live uncapped, identical graded
+  // windows. Capped series = deployment view (Quiet cap on both).
+  // Market series on the identical subset where a market mid exists.
+  coverageLog: z.object({
+    // NEW-02 (Batch 1): current shadow-definition version only;
+    // other-version rows excluded and counted, never pooled.
+    shadowVersion: z.string(), excludedOlderVersion: z.number(),
+    logged: z.number(), graded: z.number(), pending: z.number(),
+    lateLogged: z.number(), lateGraded: z.number(),
+    primary: z.object({
+      logged: z.number(), graded: z.number(), pending: z.number(),
+      pairedN: z.number(),
+      brierLiveUncapped: z.number().nullable(),
+      brierShadowUncapped: z.number().nullable(),
+      deltaShadowMinusLive: z.number().nullable(),
+      brierLiveCapped: z.number().nullable(),
+      brierShadowCapped: z.number().nullable(),
+      pairedMarketN: z.number(),
+      brierLiveMarketSubset: z.number().nullable(),
+      brierShadowMarketSubset: z.number().nullable(),
+      brierMarket: z.number().nullable(),
+      directionFlips: z.number(),
+      quietLogged: z.number(),
+    }),
+    coverage: z.object({
+      n: z.number(),
+      minPct: z.number().nullable(), medianPct: z.number().nullable(),
+      meanPct: z.number().nullable(), maxPct: z.number().nullable(),
+      buckets: z.array(z.object({ label: z.string(), count: z.number() })),
+    }),
+    askPricing: askPricingSchema,
+    note: z.string(),
   }),
-  timing: timingSummarySchema,
-  filtered: z.object({ right: z.number(), wrong: z.number(), trades: z.number(), pnl: z.number(), overGrace: z.number() }),
+  // Batch 4 shadows (weight 0), separate identities/aggregates:
+  // 3a factor-16 market-free; 3b factor-4 genuine-prior +
+  // no-renormalization coverage (reconciled with, never pooled
+  // into, the K-BUG-05 coverageLog above).
+  factor16Log: batch4ShadowLogSchema,
+  factor4Log: batch4ShadowLogSchema,
+  settlementLog: batch4ShadowLogSchema,
+  signcheckLog: batch4ShadowLogSchema.extend({
+    review: z.object({
+      threshold: z.number(), pairedN: z.number(), reviewReady: z.boolean(),
+      status: z.enum(["collecting", "review-ready"]),
+      brierBrain: z.number().nullable(), brierShadow: z.number().nullable(),
+      deltaShadowMinusBrain: z.number().nullable(),
+      pairedMarketN: z.number(),
+      brierMarket: z.number().nullable(),
+      brierBrainMarketSubset: z.number().nullable(),
+      brierShadowMarketSubset: z.number().nullable(),
+      deltaShadowMinusMarket: z.number().nullable(),
+      afterFee: z.object({
+        pricedN: z.number(), unpricedN: z.number(),
+        shadowTrades: z.number(), shadowPnl: z.number(),
+        brainTrades: z.number(), brainPnl: z.number(), note: z.string(),
+      }),
+      promotion: z.string(),
+    }),
+  }),
 });
 
-type HistoryArgs = z.infer<typeof historyRequest>;
-
-async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof historyResponse>> {
+// Column-scoped aggregate reads (K-BUG-50): the per-poll stats path
+// never hauls factors_json/extreme_json or unused columns for
+// thousands of rows. Display slicing is unchanged.
+async function loadWindowRows(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
-  // H4: light columns only — factors_json blobs never enter list scans.
-  const rows = await db.select(windowLightColumns).from(schema.windows)
-    .orderBy(desc(schema.windows.closeTime));
-  const quietRows = await db.select({
-    ticker: schema.quietZoneLog.ticker, uncappedProbDir: schema.quietZoneLog.uncappedProbDir,
-  }).from(schema.quietZoneLog).catch(() => []);
-  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
-  const allRows = rows.map((r) => ({
-    ...ledgerRowOf(r, quietByTicker),
-    factorInputs: factorInputsOf(r.factorInputsJson),
-  }));
-  // M15 snapshot: the first page pins snapshotMaxId; later pages pass it
-  // back and every total/summary/page below is computed inside that
-  // snapshot, so a window recorded mid-export cannot shift the export.
-  const snapshotMaxId = args.snapshotMaxId ?? allRows.reduce((mx, r) => Math.max(mx, r.id), 0);
-  const snapshotRows = allRows.filter((r) => r.id <= snapshotMaxId);
-  const cutoff = args.range === "all" ? null : Date.now() - HISTORY_RANGE_MS[args.range];
-  const search = args.search.trim().toLowerCase();
-  const filteredRows = snapshotRows.filter((r) => {
-    if (args.status !== "all" && r.status !== args.status) return false;
-    if (args.result !== "all" && r.result !== args.result) return false;
-    if (args.trade === "trade" && !r.trade) return false;
-    if (args.trade === "none" && r.trade) return false;
-    if (args.flag === "quiet" && !r.quiet) return false;
-    if (args.flag === "late" && !r.late) return false;
-    if (args.flag === "over-grace" && !isOverGrace(r)) return false;
-    if (cutoff != null && new Date(r.closeTime).getTime() < cutoff) return false;
-    if (search && !r.ticker.toLowerCase().includes(search)) return false;
-    return true;
-  });
-  let right = 0, wrong = 0, trades = 0, pnlTotal = 0, overGrace = 0;
-  for (const r of filteredRows) {
-    if (isOverGrace(r)) overGrace++;
-    if (r.status !== "graded") continue;
-    if (r.correct === true) right++;
-    else if (r.correct === false) wrong++;
-    if (r.trade) trades++;
-    pnlTotal += r.pnl ?? 0;
-  }
-  const { page, hasMore, nextCursor } = pageHistoryRows(filteredRows, {
-    limit: args.limit, cursor: args.cursor ?? null, snapshotMaxId, offset: args.offset,
-  });
+  const w = schema.windows;
+  return db.select({
+    id: w.id, ticker: w.ticker, openTime: w.openTime, closeTime: w.closeTime,
+    floorStrike: w.floorStrike, status: w.status, direction: w.direction,
+    probUp: w.probUp, probDir: w.probDir, flipRisk: w.flipRisk, askDir: w.askDir,
+    edge: w.edge, trade: w.trade, stake: w.stake, spot: w.spot,
+    buyersPct: w.buyersPct, sellersPct: w.sellersPct,
+    recordMinute: w.recordMinute, late: w.late, brainVersion: w.brainVersion,
+    result: w.result, expirationValue: w.expirationValue, correct: w.correct, pnl: w.pnl,
+    missedReason: w.missedReason,
+  }).from(w).orderBy(desc(w.closeTime));
+}
+async function loadQuietRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const q = schema.quietZoneLog;
+  return db.select({
+    id: q.id, ticker: q.ticker, openTime: q.openTime, closeTime: q.closeTime,
+    enteredMinute: q.enteredMinute, direction: q.direction, reasonsJson: q.reasonsJson,
+    uncappedProbUp: q.uncappedProbUp, uncappedProbDir: q.uncappedProbDir,
+    cappedProbUp: q.cappedProbUp, cappedProbDir: q.cappedProbDir, cap: q.cap,
+    askDir: q.askDir, edgeUncapped: q.edgeUncapped, wouldTrade: q.wouldTrade,
+    marketMidUp: q.marketMidUp, shadowVersion: q.shadowVersion,
+    result: q.result, correct: q.correct, wouldPnl: q.wouldPnl,
+    expirationValue: q.expirationValue, floorStrike: q.floorStrike,
+  }).from(q).orderBy(desc(q.closeTime));
+}
+type WindowRows = Awaited<ReturnType<typeof loadWindowRows>>;
+type QuietRows = Awaited<ReturnType<typeof loadQuietRows>>;
+// Weather bias cohort (K-BUG-26): Kronos29 epoch only, minute-5
+// (not late) only, uncapped probability (quiet rows via their shadow
+// log uncapped value). Capped/late/mixed-epoch rows never train it.
+function biasCohort(rows: WindowRows, quietByTicker: Map<string, QuietRows[number]>) {
+  return rows
+    .filter((r) => r.status === "graded" && r.brainVersion === BRAIN_VERSION && r.late === 0 && r.direction && r.result)
+    .map((r) => ({
+      direction: r.direction,
+      probDir: quietByTicker.get(r.ticker)?.uncappedProbDir ?? r.probDir,
+      result: r.result,
+    }));
+}
+
+
+async function loadRadarAggRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const rl = schema.radarShadowLog;
+  return db.select({
+    direction: rl.direction, loggedMinute: rl.loggedMinute,
+    flipSettlePct: rl.flipSettlePct, lensUpPct: rl.lensUpPct, weatherUpPct: rl.weatherUpPct,
+    brainUncappedProbUp: rl.brainUncappedProbUp, marketMidUp: rl.marketMidUp,
+    marketAskUp: rl.marketAskUp, marketAskDown: rl.marketAskDown,
+    scalpState: rl.scalpState, scalpSide: rl.scalpSide, result: rl.result,
+    shadowVersion: rl.shadowVersion,
+  }).from(rl).orderBy(desc(rl.closeTime));
+}
+async function loadTauAggRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const tl = schema.tauLensLog;
+  return db.select({
+    stratum: tl.stratum, tauUpPct: tl.tauUpPct, lensUpPct: tl.lensUpPct,
+    brainProbUp: tl.brainProbUp, marketMidUp: tl.marketMidUp, result: tl.result,
+    shadowVersion: tl.shadowVersion,
+  }).from(tl).orderBy(desc(tl.closeTime));
+}
+async function loadCoverageAggRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const cs = schema.coverageShadowLog;
+  return db.select({
+    late: cs.late, direction: cs.direction, shadowDirection: cs.shadowDirection,
+    quiet: cs.quiet,
+    liveUncappedProbUp: cs.liveUncappedProbUp, liveCappedProbUp: cs.liveCappedProbUp,
+    shadowUncappedProbUp: cs.shadowUncappedProbUp, shadowCappedProbUp: cs.shadowCappedProbUp,
+    marketMidUp: cs.marketMidUp, marketAskUp: cs.marketAskUp, marketAskDown: cs.marketAskDown,
+    coverage: cs.coverage, result: cs.result,
+    shadowVersion: cs.shadowVersion,
+  }).from(cs).orderBy(desc(cs.closeTime));
+}
+async function loadFactor16AggRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const t = schema.factor16ShadowLog;
+  return db.select({
+    late: t.late, status: t.status, direction: t.direction,
+    shadowDirection: t.shadowDirection, quiet: t.quiet,
+    liveUncappedProbUp: t.liveUncappedProbUp, liveCappedProbUp: t.liveCappedProbUp,
+    shadowUncappedProbUp: t.shadowUncappedProbUp, shadowCappedProbUp: t.shadowCappedProbUp,
+    marketMidUp: t.marketMidUp, marketAskUp: t.marketAskUp, marketAskDown: t.marketAskDown, coverage: t.coverage, result: t.result,
+    shadowVersion: t.shadowVersion,
+  }).from(t).orderBy(desc(t.closeTime));
+}
+async function loadFactor4AggRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const t = schema.factor4CoverageShadowLog;
+  return db.select({
+    late: t.late, status: t.status, direction: t.direction,
+    shadowDirection: t.shadowDirection, quiet: t.quiet,
+    liveUncappedProbUp: t.liveUncappedProbUp, liveCappedProbUp: t.liveCappedProbUp,
+    shadowUncappedProbUp: t.shadowUncappedProbUp, shadowCappedProbUp: t.shadowCappedProbUp,
+    marketMidUp: t.marketMidUp, marketAskUp: t.marketAskUp, marketAskDown: t.marketAskDown, coverage: t.coverage, result: t.result,
+    shadowVersion: t.shadowVersion,
+  }).from(t).orderBy(desc(t.closeTime));
+}
+async function loadSettlementAggRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const t = schema.settlementShadowLog;
+  return db.select({
+    late: t.late, status: t.status, direction: t.direction,
+    shadowDirection: t.shadowDirection, quiet: t.quiet,
+    liveUncappedProbUp: t.liveUncappedProbUp, liveCappedProbUp: t.liveCappedProbUp,
+    shadowUncappedProbUp: t.shadowUncappedProbUp, shadowCappedProbUp: t.shadowCappedProbUp,
+    marketMidUp: t.marketMidUp, marketAskUp: t.marketAskUp, marketAskDown: t.marketAskDown, coverage: t.coverage, result: t.result,
+    shadowVersion: t.shadowVersion,
+  }).from(t).orderBy(desc(t.closeTime));
+}
+async function loadSigncheckAggRows(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const t = schema.signcheckShadowLog;
+  return db.select({
+    late: t.late, status: t.status, direction: t.direction,
+    shadowDirection: t.shadowDirection, quiet: t.quiet,
+    liveUncappedProbUp: t.liveUncappedProbUp, liveCappedProbUp: t.liveCappedProbUp,
+    shadowUncappedProbUp: t.shadowUncappedProbUp, shadowCappedProbUp: t.shadowCappedProbUp,
+    marketMidUp: t.marketMidUp, marketAskUp: t.marketAskUp, marketAskDown: t.marketAskDown, coverage: t.coverage, result: t.result,
+    shadowVersion: t.shadowVersion,
+  }).from(t).orderBy(desc(t.closeTime));
+}
+type RadarAggRows = Awaited<ReturnType<typeof loadRadarAggRows>>;
+type TauAggRows = Awaited<ReturnType<typeof loadTauAggRows>>;
+type CoverageAggRows = Awaited<ReturnType<typeof loadCoverageAggRows>>;
+type Batch4AggRows = Awaited<ReturnType<typeof loadFactor16AggRows>>;
+
+// Gate E2 B6.5: priced/unpriced + direction-split counts from
+// stored asks only. Priced = a stored executable ask (percent,
+// >0 and <100) exists for the chosen side; pre-E2 rows (null
+// DOWN/coverage/radar asks) and unavailable rows with no shadow
+// direction are unpriced — counted, never derived or backfilled.
+type AskPricingRow = { marketAskUp?: number | null; marketAskDown?: number | null };
+function askPricingCounts<T extends AskPricingRow>(
+  rows: T[],
+  pickDirection: (r: T) => string | null | undefined,
+  cohort: string,
+  note: string,
+) {
+  const stored = (v: number | null | undefined) => v != null && v > 0 && v < 100;
+  const side = (dir: "UP" | "DOWN") => {
+    const inSide = rows.filter((r) => pickDirection(r) === dir);
+    const priced = inSide.filter((r) => stored(dir === "UP" ? r.marketAskUp : r.marketAskDown)).length;
+    return { logged: inSide.length, priced, unpriced: inSide.length - priced };
+  };
+  const up = side("UP"), down = side("DOWN");
+  const priced = up.priced + down.priced;
   return {
-    rows: page,
-    total: snapshotRows.length,
-    filteredTotal: filteredRows.length,
-    hasMore,
-    nextCursor,
-    snapshotMaxId,
-    summary: summarizeAudit(snapshotRows),
-    timing: summarizeTiming(filteredRows),
-    filtered: { right, wrong, trades, pnl: Math.round(pnlTotal * 100) / 100, overGrace },
+    cohort,
+    logged: rows.length, priced, unpriced: rows.length - priced,
+    upLogged: up.logged, upPriced: up.priced, upUnpriced: up.unpriced,
+    downLogged: down.logged, downPriced: down.priced, downUnpriced: down.unpriced,
+    noDirection: rows.length - up.logged - down.logged,
+    upAskStored: rows.filter((r) => stored(r.marketAskUp)).length,
+    downAskStored: rows.filter((r) => stored(r.marketAskDown)).length,
+    bothAsksStored: rows.filter((r) => stored(r.marketAskUp) && stored(r.marketAskDown)).length,
+    note,
   };
 }
+const ASK_PRICING_NOTE = "Gate E2 stored-ask pricing counts (primary cohort): priced = stored executable ask for the shadow-chosen side (percent, same instant as the row); pre-E2 rows have null DOWN (coverage/radar: both) asks and stay unpriced — counted, excluded from any priced subset, never backfilled or derived (100 - UP ask forbidden). Direction split printed; a thin DOWN priced n keeps the economic verdict inconclusive-by-design, never UP-only as a full book. Counts only — no probability, call, Quiet, $5 book, or record change; shadow weight 0.";
 
-// H4: evidence aggregates (calibration/factor scoreboard JSON-parse every
-// graded row) are cached behind a fingerprint of the graded set; the
-// factors_json query runs only when a new grade lands.
-let evidenceCache: { fingerprint: string; value: ReturnType<typeof buildEvidence> } | null = null;
-async function cachedEvidence(
-  ctx: Ctx,
-  rows: WindowRowLight[],
-  radarRows: Array<{ ticker: string; result: string | null; loggedMinute: number; brainUncappedProbUp: number | null; brainCappedProbUp?: number | null; marketMidUp: number | null }>,
-): Promise<ReturnType<typeof buildEvidence>> {
-  const graded = rows.filter((r) => r.status === "graded");
-  const radarGraded = radarRows.filter((r) => r.result);
-  const fingerprint = [
-    graded.length, graded[0]?.id ?? 0, graded[graded.length - 1]?.id ?? 0,
-    graded.reduce((a, r) => a + (r.correct ?? 0) * 3 + (r.probDir ?? 0), 0).toFixed(1),
-    radarGraded.length, radarRows[0]?.ticker ?? "", rows[0]?.ticker ?? "",
-  ].join("|");
-  if (evidenceCache?.fingerprint === fingerprint) return evidenceCache.value;
-  const db = ctx.db<typeof schema>();
-  const evidenceRows = await db.select({
-    ticker: schema.windows.ticker, status: schema.windows.status,
-    direction: schema.windows.direction, probDir: schema.windows.probDir,
-    correct: schema.windows.correct, result: schema.windows.result,
-    factorsJson: schema.windows.factorsJson, brainVersion: schema.windows.brainVersion,
-    spot: schema.windows.spot, floorStrike: schema.windows.floorStrike,
-    recordMinute: schema.windows.recordMinute, late: schema.windows.late,
-  }).from(schema.windows).where(eq(schema.windows.status, "graded"))
-    .catch(() => [] as never[]);
-  const value = buildEvidence(evidenceRows, radarRows);
-  evidenceCache = { fingerprint, value };
-  return value;
-}
-
-const buildStateFlights = new WeakMap<object, Promise<z.infer<typeof stateResponse>>>();
-async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
-  // H3: concurrent polls join one buildState (one fetch/record/grade pass).
-  return singleFlight(buildStateFlights, ctx.db<typeof schema>(), () => buildStateInner(ctx));
-}
-async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
-  const db = ctx.db<typeof schema>();
-  const fetchStartedAt = Date.now();
-  const [snap, slow] = await Promise.all([
-    fetchSnapshot(),
-    fetchSlow().catch(() => null),
-  ]);
-  const fetchMs = Math.max(0, Date.now() - fetchStartedAt);
-  // H13: operational failures are collected and surfaced in state
-  // (recordNote/operationalErrors/error), never silently swallowed.
-  const operationalErrors: string[] = [];
-  const op = async <T,>(label: string, run: () => Promise<T>, fallback: T): Promise<T> => {
-    try { return await run(); } catch (e) {
-      const msg = `${label}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 240);
-      operationalErrors.push(msg);
-      console.error(`[kronos] ${msg}`);
-      return fallback;
-    }
-  };
-  const hist = await op("storeSnapshot", () => storeSnapshot(ctx, snap),
-    { prevImbalance: null, points: [] as BookPoint[] });
-  const brain29 = computeBrain(snap, hist, slow);
-  await op("gradePending", () => gradePending(ctx), { graded: 0, voided: 0 });
-  await op("gradeQuietLog", () => gradeQuietLog(ctx), 0);
-  const brain = brain29;
-  // Radar flip calibration needs graded direction/prob/result only —
-  // light columns, no factors_json (H4).
-  const gradedLight = brain ? await db.select({
-    direction: schema.windows.direction, probDir: schema.windows.probDir,
-    result: schema.windows.result, brainVersion: schema.windows.brainVersion,
-  }).from(schema.windows).where(eq(schema.windows.status, "graded"))
-    .catch(() => [] as Array<{ direction: string | null; probDir: number | null; result: string | null; brainVersion: string | null }>)
-    : [];
-  const radar = brain ? radarFor(snap, brain, gradedLight) : null;
-  await op("markMissedWindows", () => markMissedWindows(ctx, snap), 0);
-  const recordNote = brain
-    ? await op("maybeRecord", () => maybeRecord(ctx, snap, brain, fetchMs), "record-error")
-    : "no-brain";
-  if (brain) await op("ensureQuietLog", () => ensureQuietLog(ctx, snap, brain), undefined);
-  if (brain && radar) await op("ensureRadarLog", () => ensureRadarLog(ctx, snap, brain, radar), undefined);
-  if (brain && radar) await op("ensureTauLog", () => ensureTauLog(ctx, snap, brain, radar), undefined);
-  if (brain) await op("ensureMethodologyShadowLog", () => ensureMethodologyShadowLog(ctx, snap, brain), undefined);
-  const quietCounters = await op("observeQuietCounters",
-    () => observeQuietCounters(ctx, snap, brain),
-    { ticker: snap.market?.ticker ?? null, calls: 0, observing: 0, lastState: null,
-      source: "server", cohort: QUIET_COUNTER_VERSION,
-      label: `Server-canonical Quiet counters (unavailable this poll — labeled, never invented). ${QUIET_COUNTER_MISSED_FLIP_LABEL}.` } as QuietCountersView);
-  if (brain) await op("dispatchWindowAlerts",
-    () => dispatchWindowAlerts(ctx, snap, brain, radar, recordNote === "recorded-minute-5" || recordNote === "recorded-late"),
-    undefined);
-  await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
-  await op("gradeTauLog", () => gradeTauLog(ctx), 0);
-  await op("gradeMethodologyShadowLog", () => gradeMethodologyShadowLog(ctx), 0);
-  await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow), undefined);
-  // Single light-column read after record/grade (H4): cumulative stats
-  // must not roll off, but factors_json blobs never enter the poll scan.
-  const rows = await db.select(windowLightColumns).from(schema.windows)
-    .orderBy(desc(schema.windows.closeTime));
-  // M5: lifetime aggregates, NO rolling cap (the old 2000/2000/4000 limits
-  // silently truncated counts/Brier/would-P&L after ~21 days). Light
-  // columns only; display slices are labeled "latest N" in the client.
-  const quietRows = await db.select({
-    id: schema.quietZoneLog.id, ticker: schema.quietZoneLog.ticker,
-    openTime: schema.quietZoneLog.openTime, closeTime: schema.quietZoneLog.closeTime,
-    enteredMinute: schema.quietZoneLog.enteredMinute,
-    direction: schema.quietZoneLog.direction, reasonsJson: schema.quietZoneLog.reasonsJson,
-    uncappedProbUp: schema.quietZoneLog.uncappedProbUp,
-    cappedProbUp: schema.quietZoneLog.cappedProbUp,
-    uncappedProbDir: schema.quietZoneLog.uncappedProbDir,
-    cappedProbDir: schema.quietZoneLog.cappedProbDir, cap: schema.quietZoneLog.cap,
-    askDir: schema.quietZoneLog.askDir, edgeUncapped: schema.quietZoneLog.edgeUncapped,
-    wouldTrade: schema.quietZoneLog.wouldTrade, marketMidUp: schema.quietZoneLog.marketMidUp,
-    result: schema.quietZoneLog.result, voidedAt: schema.quietZoneLog.voidedAt,
-    expirationValue: schema.quietZoneLog.expirationValue,
-    correct: schema.quietZoneLog.correct, wouldPnl: schema.quietZoneLog.wouldPnl,
-    floorStrike: schema.quietZoneLog.floorStrike,
-  }).from(schema.quietZoneLog)
-    .orderBy(desc(schema.quietZoneLog.closeTime))
-    .catch(() => [] as never[]);
-  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
-  // C2: headline Quiet stats are on-time entries only; late entries are a
-  // separate labeled stratum (preserved, excluded from headline Brier).
-  const qOnTime = quietRows.filter((q) => isOnTimeCall({ enteredMinute: q.enteredMinute }));
-  const qLate = quietRows.filter((q) => !isOnTimeCall({ enteredMinute: q.enteredMinute }));
-  const qGraded = qOnTime.filter((q) => q.result);
-  const qLateGraded = qLate.filter((q) => q.result);
-  const qPaired = qGraded.filter((q) => q.marketMidUp != null);
-  const qBrierOf = (rowsQ: typeof quietRows, pick: (q: (typeof quietRows)[number]) => number) => rowsQ.length
-    ? Math.round((rowsQ.reduce((a, q) => a + (pick(q) / 100 - (q.result === "UP" ? 1 : 0)) ** 2, 0) / rowsQ.length) * 1000) / 1000
+// Batch 4 shadow aggregates (3a/3b share this exact math; separate
+// row sets, versions, and notes — never pooled with each other or
+// with K-BUG-05). Current shadow-definition version only; other-
+// version rows excluded and counted. Primary = late=0; paired
+// Brier on identical graded available windows.
+function batch4ShadowAgg(rowsAll: Batch4AggRows, version: string, note: string) {
+  const rows = rowsAll.filter((r) => r.shadowVersion === version);
+  const primary = rows.filter((r) => r.late === 0);
+  const primaryGraded = primary.filter((r) => r.result);
+  const paired = primaryGraded.filter((r) => r.status === "available" && r.shadowUncappedProbUp != null);
+  const brier4 = (rowsIn: Batch4AggRows, pick: (r: Batch4AggRows[number]) => number | null) =>
+    brierMean(rowsIn, pick);
+  const liveU = brier4(paired, (r) => r.liveUncappedProbUp);
+  const shadowU = brier4(paired, (r) => r.shadowUncappedProbUp);
+  const marketSubset = paired.filter((r) => r.marketMidUp != null);
+  const pcts = primary.map((r) => r.coverage * 100).sort((a, b) => a - b);
+  const medianPct = pcts.length
+    ? (pcts.length % 2
+      ? (pcts[Math.floor(pcts.length / 2)] ?? null)
+      : (((pcts[pcts.length / 2 - 1] ?? 0) + (pcts[pcts.length / 2] ?? 0)) / 2))
     : null;
-  const qBrier = (pick: (q: (typeof quietRows)[number]) => number) => qBrierOf(qPaired, pick);
-  const radarRows = await db.select({
-    ticker: schema.radarShadowLog.ticker, closeTime: schema.radarShadowLog.closeTime,
-    loggedMinute: schema.radarShadowLog.loggedMinute,
-    direction: schema.radarShadowLog.direction,
-    flipSettlePct: schema.radarShadowLog.flipSettlePct,
-    lensUpPct: schema.radarShadowLog.lensUpPct,
-    weatherUpPct: schema.radarShadowLog.weatherUpPct,
-    brainUncappedProbUp: schema.radarShadowLog.brainUncappedProbUp,
-    brainCappedProbUp: schema.radarShadowLog.brainCappedProbUp,
-    marketMidUp: schema.radarShadowLog.marketMidUp,
-    scalpState: schema.radarShadowLog.scalpState,
-    scalpSide: schema.radarShadowLog.scalpSide,
-    result: schema.radarShadowLog.result, voidedAt: schema.radarShadowLog.voidedAt,
-  }).from(schema.radarShadowLog)
-    .orderBy(desc(schema.radarShadowLog.closeTime))
-    .catch(() => [] as never[]);
+  const round1 = (v: number | null) => v == null ? null : Math.round(v * 10) / 10;
+  return {
+    shadowVersion: version,
+    excludedOlderVersion: rowsAll.length - rows.length,
+    logged: rows.length,
+    available: rows.filter((r) => r.status === "available").length,
+    unavailable: rows.filter((r) => r.status === "unavailable").length,
+    graded: rows.filter((r) => r.result).length,
+    pending: rows.filter((r) => !r.result).length,
+    lateLogged: rows.length - primary.length,
+    lateGraded: rows.filter((r) => r.late === 1 && r.result).length,
+    primary: {
+      logged: primary.length,
+      available: primary.filter((r) => r.status === "available").length,
+      unavailable: primary.filter((r) => r.status === "unavailable").length,
+      graded: primaryGraded.length,
+      pending: primary.length - primaryGraded.length,
+      pairedN: paired.length,
+      brierLiveUncapped: liveU,
+      brierShadowUncapped: shadowU,
+      deltaShadowMinusLive: liveU != null && shadowU != null
+        ? Math.round((shadowU - liveU) * 10000) / 10000 : null,
+      brierLiveCapped: brier4(paired, (r) => r.liveCappedProbUp),
+      brierShadowCapped: brier4(paired, (r) => r.shadowCappedProbUp),
+      pairedMarketN: marketSubset.length,
+      brierLiveMarketSubset: brier4(marketSubset, (r) => r.liveUncappedProbUp),
+      brierShadowMarketSubset: brier4(marketSubset, (r) => r.shadowUncappedProbUp),
+      brierMarket: brier4(marketSubset, (r) => r.marketMidUp),
+      directionFlips: primary.filter((r) => r.shadowDirection != null && r.shadowDirection !== r.direction).length,
+      quietLogged: primary.filter((r) => r.quiet === 1).length,
+    },
+    coverage: {
+      n: pcts.length,
+      minPct: round1(pcts[0] ?? null),
+      medianPct: round1(medianPct),
+      meanPct: round1(pcts.length ? pcts.reduce((a, b) => a + b, 0) / pcts.length : null),
+      maxPct: round1(pcts[pcts.length - 1] ?? null),
+      buckets: [
+        { label: "<70%", count: pcts.filter((v) => v < 70).length },
+        { label: "70–80%", count: pcts.filter((v) => v >= 70 && v < 80).length },
+        { label: "80–90%", count: pcts.filter((v) => v >= 80 && v < 90).length },
+        { label: "90%+", count: pcts.filter((v) => v >= 90).length },
+      ],
+    },
+    askPricing: askPricingCounts(primary, (r) => r.shadowDirection,
+      "primary on-time (late=0), current shadow version, shadow-chosen side", ASK_PRICING_NOTE),
+    note,
+  };
+}
+
+
+// Fixes 1-6 fix 3 (2026-12-28): M10 fast-track review packet.
+// Pure function of the signcheck rows (current version, primary
+// on-time cohort, paired graded available windows — identical set
+// to batch4ShadowAgg primary). reviewReady flips at >=100 paired;
+// it is a flag + packet ONLY: no auto-promote, weight stays 0,
+// promotion still needs 200 paired beating brain + market after
+// fees + owner approval + a new era. After-fee books are
+// hypothetical $5 integer-contract books (same discipline as the
+// live paper book: probDir >=55.0, net edge >=4.0pts after the
+// per-contract fee, ask 5-92c, Quiet rows forced NO TRADE) priced
+// from the STORED executable ask for each side (marketAskUp /
+// marketAskDown, percent). Rows without a stored ask for the
+// relevant side are unpriced: excluded and counted, never derived.
+type SigncheckAggRow = Batch4AggRows[number] & { marketAskDown?: number | null };
+function signcheckReview(rowsAll: SigncheckAggRow[]) {
+  const rows = rowsAll.filter((r) => r.shadowVersion === SIGNCHECK_SHADOW_VERSION);
+  const paired = rows.filter((r) => r.late === 0 && r.result
+    && r.status === "available" && r.shadowUncappedProbUp != null);
+  const marketSubset = paired.filter((r) => r.marketMidUp != null);
+  const b = (rowsIn: SigncheckAggRow[], pick: (r: SigncheckAggRow) => number | null) =>
+    brierMean(rowsIn, pick);
+  const brierBrain = b(paired, (r) => r.liveUncappedProbUp);
+  const brierShadow = b(paired, (r) => r.shadowUncappedProbUp);
+  const brierMarket = b(marketSubset, (r) => r.marketMidUp);
+  const brierShadowMarketSubset = b(marketSubset, (r) => r.shadowUncappedProbUp);
+  const brierBrainMarketSubset = b(marketSubset, (r) => r.liveUncappedProbUp);
+  const delta4 = (a: number | null, c: number | null) =>
+    a != null && c != null ? Math.round((a - c) * 10000) / 10000 : null;
+  // Hypothetical after-fee $5 integer book for one side's read.
+  const bookFor = (probUp: number, direction: string, askPct: number | null | undefined,
+    quiet: number, result: string) => {
+    if (askPct == null || !(askPct > 0) || askPct >= 100) return null;
+    const ask = askPct / 100;
+    const probDir = direction === "UP" ? probUp : 100 - probUp;
+    const fill = paperFillLevels([{ price: ask, size: Number.MAX_SAFE_INTEGER }]);
+    if (fill.contracts < 1) return { trade: false, pnl: 0 };
+    const edge = probDir / 100 - ask - fill.fee / fill.contracts;
+    const trade = quiet !== 1 && probDir >= 55 && edge >= 0.04 && ask >= 0.05 && ask <= 0.92;
+    return { trade, pnl: trade ? (direction === result ? fill.contracts - fill.stake : -fill.stake) : 0 };
+  };
+  let pricedN = 0, shadowTrades = 0, brainTrades = 0;
+  let shadowPnl = 0, brainPnl = 0;
+  for (const r of paired) {
+    const result = r.result as string;
+    const shadowAsk = r.shadowDirection === "UP" ? r.marketAskUp : r.marketAskDown;
+    const brainAsk = r.direction === "UP" ? r.marketAskUp : r.marketAskDown;
+    const sh = r.shadowDirection && r.shadowUncappedProbUp != null
+      ? bookFor(r.shadowUncappedProbUp, r.shadowDirection, shadowAsk, r.quiet, result) : null;
+    const br = bookFor(r.liveUncappedProbUp, r.direction, brainAsk, r.quiet, result);
+    // Priced only when BOTH sides have a stored executable ask, so
+    // the two hypothetical books cover identical windows.
+    if (!sh || !br) continue;
+    pricedN++;
+    if (sh.trade) { shadowTrades++; shadowPnl += sh.pnl; }
+    if (br.trade) { brainTrades++; brainPnl += br.pnl; }
+  }
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  return {
+    threshold: M10_REVIEW_THRESHOLD,
+    pairedN: paired.length,
+    reviewReady: paired.length >= M10_REVIEW_THRESHOLD,
+    status: paired.length >= M10_REVIEW_THRESHOLD
+      ? "review-ready" as const : "collecting" as const,
+    brierBrain, brierShadow,
+    deltaShadowMinusBrain: delta4(brierShadow, brierBrain),
+    pairedMarketN: marketSubset.length,
+    brierMarket, brierBrainMarketSubset, brierShadowMarketSubset,
+    deltaShadowMinusMarket: delta4(brierShadowMarketSubset, brierMarket),
+    afterFee: {
+      pricedN,
+      unpricedN: paired.length - pricedN,
+      shadowTrades, shadowPnl: round2(shadowPnl),
+      brainTrades, brainPnl: round2(brainPnl),
+      note: "Hypothetical $5 integer-contract books, identical priced windows, live discipline (probDir >=55.0, net edge >=4.0pts after fee, ask 5-92c, Quiet = NO TRADE), priced from stored executable asks only; rows without a stored ask for either side are unpriced, excluded and counted, never derived. Shadow book is evidence only, weight 0 — not the live $5 book, never an order.",
+    },
+    promotion: "NO auto-promote: review-ready at 100 paired is a flag + packet only. M10 stays weight 0; promotion still requires 200 paired primary windows beating brain + market Brier after fees + separate owner approval + a new era/cohort.",
+  };
+}
+
+// Aggregate sections (record/ledger/quiet/radar/tau/coverage) as a
+// pure function of the capped row sets (Batch 3 extraction, verbatim
+// math): identical rows in -> identical sections out, including every
+// Batch 1 version filter and cohort rule. Extracted so buildState can
+// cache the result behind a SQL-aggregate fingerprint (below) instead
+// of re-reading ~16k row objects and re-running every filter pass on
+// every 10s poll.
+function computeAggregateSections(
+  rows: WindowRows,
+  quietRows: QuietRows,
+  radarRowsAll: RadarAggRows,
+  tauRows: TauAggRows,
+  coverageRowsAll: CoverageAggRows,
+  factor16RowsAll: Batch4AggRows = [],
+  factor4RowsAll: Batch4AggRows = [],
+  settlementRowsAll: Batch4AggRows = [],
+  signcheckRowsAll: Batch4AggRows = [],
+) {
+  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
+  const quietAggRows = () => quietRows.filter((q) => q.shadowVersion === QUIET_SHADOW_VERSION);
+  const qGraded = quietAggRows().filter((q) => q.result);
+  // Paired Brier: uncapped vs capped vs market on IDENTICAL graded windows
+  // (same entry instant). Pre-comparator rows (no market mid stored) stay
+  // in entered/graded counts but are excluded from paired Brier only.
+  const qPaired = qGraded.filter((q) => q.marketMidUp != null);
+  const qBrier = (pick: (q: (typeof quietRows)[number]) => number | null) =>
+    brierMean(qPaired, pick);
+  // NEW-02 (Batch 1): radar shadow aggregates count ONLY the current
+  // shadow-definition version; older/null-version rows are excluded
+  // and counted separately, never pooled into logged/graded/Brier/
+  // scalp figures. Rows themselves are untouched.
+  const radarRows = radarRowsAll.filter((r) => r.shadowVersion === RADAR_SHADOW_VERSION);
   const rGraded = radarRows.filter((r) => r.result);
   // Paired primary Brier: minute-5 readings only (loggedMinute <= 6.5, the
   // same late threshold as the call record) with same-instant brain +
   // market comparators, identical windows for every series. Late or
   // pre-comparator rows stay logged/graded, excluded from paired Brier.
-  // M5 one Brier: paired brain comparator is the displayed (capped) probUp,
-  // same definition as headline; uncapped stays a labeled shadow series.
-  const rPaired = rGraded.filter((r) => r.loggedMinute <= 6.5 && r.brainCappedProbUp != null && r.marketMidUp != null);
-  // Radar rows have no epoch tag; match by ticker to windows. Extreme-era rows
-  // used a blended call direction, so flip Brier cannot convert them safely.
-  const extremeTickers = new Set(rows.filter((r) => r.brainVersion === "extreme-v2").map((r) => r.ticker));
+  const rPaired = rGraded.filter((r) => r.loggedMinute <= 6.5 && r.brainUncappedProbUp != null && r.marketMidUp != null);
   const rBrier = (pick: (r: (typeof radarRows)[number]) => number | null) => {
-    const usable = rPaired.filter((r) => pick(r) != null);
-    return usable.length
-      ? Math.round((usable.reduce((a, r) => a + ((pick(r) ?? 50) / 100 - (r.result === "UP" ? 1 : 0)) ** 2, 0) / usable.length) * 1000) / 1000
-      : null;
+    return brierMean(rPaired, pick);
   };
-  // Tau_eff paired Brier by stratum: identical graded windows with
-  // tau + live lens + brain + market all stored same-instant.
-  // Strata from one window are correlated — n is windows per stratum.
-  const tauRows = await db.select({
-    stratum: schema.tauLensLog.stratum, result: schema.tauLensLog.result,
-    tauUpPct: schema.tauLensLog.tauUpPct, lensUpPct: schema.tauLensLog.lensUpPct,
-    brainProbUp: schema.tauLensLog.brainProbUp, marketMidUp: schema.tauLensLog.marketMidUp,
-  }).from(schema.tauLensLog)
-    .orderBy(desc(schema.tauLensLog.closeTime))
-    .catch(() => [] as never[]);
-  // M9/M10 shadow aggregates (lifetime, paired on identical windows).
-  const methodologyRows = await db.select({
-    kind: schema.methodologyShadowLog.kind, cohort: schema.methodologyShadowLog.cohort,
-    stratum: schema.methodologyShadowLog.stratum, result: schema.methodologyShadowLog.result,
-    direction: schema.methodologyShadowLog.direction,
-    shadowProbUp: schema.methodologyShadowLog.shadowProbUp,
-    brainProbUp: schema.methodologyShadowLog.brainProbUp,
-    marketMidUp: schema.methodologyShadowLog.marketMidUp,
-    detailJson: schema.methodologyShadowLog.detailJson,
-  }).from(schema.methodologyShadowLog)
-    .orderBy(desc(schema.methodologyShadowLog.closeTime))
-    .catch(() => [] as never[]);
-  const methodologyShadows = (() => {
-    const keys = new Map<string, typeof methodologyRows>();
-    for (const r of methodologyRows) {
-      const key = `${r.kind}|${r.stratum}`;
-      keys.set(key, [...(keys.get(key) ?? []), r]);
-    }
-    // Always surface both cohorts even before the first graded row.
-    for (const [kind, stratum] of [["m10-signs", "minute-5 baseline"], ["m9-settlement", "minute-5 baseline"]] as const) {
-      if (!keys.has(`${kind}|${stratum}`)) keys.set(`${kind}|${stratum}`, []);
-    }
-    return [...keys.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, rowsForKey]) => {
-      const [kind, stratum] = key.split("|") as [string, string];
-      const graded = rowsForKey.filter((r) => r.result === "UP" || r.result === "DOWN");
-      const paired = graded.filter((r) => r.brainProbUp != null && r.marketMidUp != null);
-      const shadow = brierOf(paired.map((r) => ({ probUp: r.shadowProbUp, result: r.result })));
-      const brainB = brierOf(paired.map((r) => ({ probUp: r.brainProbUp, result: r.result })));
-      const marketB = brierOf(paired.map((r) => ({ probUp: r.marketMidUp, result: r.result })));
-      return {
-        kind,
-        cohort: rowsForKey[0]?.cohort
-          ?? (kind === "m9-settlement" ? SETTLEMENT_SHADOW_VERSION : SIGN_SHADOW_VERSION),
-        stratum,
-        logged: rowsForKey.length,
-        graded: graded.length,
-        brierShadow: shadow.brier, brierBrain: brainB.brier,
-        brierMarket: marketB.brier, brierN: paired.length,
-        note: kind === "m9-settlement"
-          ? "M9 settlement-shaped shadow, weight 0. Paired Brier on identical windows vs displayed brain + market mid; checkpoints 100 interim / 200 primary per stratum, no verdict before."
-          : "M10 corrected-signs bundled shadow, weight 0. Paired Brier on identical windows vs displayed brain + market mid; fast-track review packet flags automatically at paired n=100 (review, not promotion), primary checkpoint 200, no verdict before. Bundled corrections are not individually attributable.",
-      };
-    });
-  })();
-  const m10Review = buildM10ReviewPacket(
-    methodologyRows.filter((r) => r.kind === "m10-signs").map((r) => ({
-      result: r.result, shadowProbUp: r.shadowProbUp, brainProbUp: r.brainProbUp,
-      marketMidUp: r.marketMidUp, direction: r.direction,
-      shadowAskDir: (() => {
-        try {
-          const d = JSON.parse(r.detailJson ?? "{}") as { shadowAskDir?: unknown };
-          return typeof d.shadowAskDir === "number" ? d.shadowAskDir : null;
-        } catch { return null; }
-      })(),
-    })),
-  );
-  const tauStrataOrder = ["minute-5 baseline", "120-60s pre-final", "60-45s", "45-30s", "30-15s", "15-5s"];
+  const rBrierN = (pick: (r: (typeof radarRows)[number]) => number | null) =>
+    rPaired.filter((r) => pick(r) != null).length;
+  const flipPick = (r: (typeof radarRows)[number]) =>
+    r.flipSettlePct == null ? null : r.direction === "UP" ? 100 - r.flipSettlePct : r.flipSettlePct;  const tauStrataOrder = ["minute-5 baseline", "120-60s pre-final", "60-45s", "45-30s", "30-15s", "15-5s"];
+  const tauAggRows = tauRows.filter((r) => r.shadowVersion === TAU_SHADOW_VERSION);
   const tauStrata = tauStrataOrder.map((stratum) => {
-    const paired = tauRows.filter((r) => r.stratum === stratum && r.result
+    const paired = tauAggRows.filter((r) => r.stratum === stratum && r.result
       && r.lensUpPct != null && r.brainProbUp != null && r.marketMidUp != null);
-    const b = (pick: (r: (typeof tauRows)[number]) => number | null) => paired.length
-      ? Math.round((paired.reduce((a, r) => a + ((pick(r) ?? 50) / 100 - (r.result === "UP" ? 1 : 0)) ** 2, 0) / paired.length) * 1000) / 1000
-      : null;
+    const b = (pick: (r: (typeof tauRows)[number]) => number | null) => brierMean(paired, pick);
     const bTau = b((r) => r.tauUpPct), bLens = b((r) => r.lensUpPct);
     return {
       stratum, n: paired.length,
-      graded: tauRows.filter((r) => r.stratum === stratum && r.result).length,
+      graded: tauAggRows.filter((r) => r.stratum === stratum && r.result).length,
       brierTau: bTau, brierLens: bLens,
       brierBrain: b((r) => r.brainProbUp), brierMarket: b((r) => r.marketMidUp),
       deltaTauMinusLens: bTau != null && bLens != null
-        ? Math.round((bTau - bLens) * 1000) / 1000 : null,
+        ? Math.round((bTau - bLens) * 10000) / 10000 : null,
+    };
+  });  // NEW-02 (Batch 1): coverage shadow aggregates count ONLY the
+  // current shadow-definition version; any other-version rows are
+  // excluded and counted separately, never pooled into the paired
+  // Brier, coverage distribution, or checkpoint counts.
+  const coverageRows = coverageRowsAll.filter((r) => r.shadowVersion === COVERAGE_SHADOW_VERSION);
+  const covPrimary = coverageRows.filter((r) => r.late === 0);
+  const covPrimaryGraded = covPrimary.filter((r) => r.result);
+  const covBrier4 = (rowsIn: typeof coverageRows, pick: (r: (typeof coverageRows)[number]) => number | null) =>
+    brierMean(rowsIn, pick);
+  const covLiveU = covBrier4(covPrimaryGraded, (r) => r.liveUncappedProbUp);
+  const covShadowU = covBrier4(covPrimaryGraded, (r) => r.shadowUncappedProbUp);
+  const covMarketSubset = covPrimaryGraded.filter((r) => r.marketMidUp != null);
+  const covPcts = covPrimary.map((r) => r.coverage * 100).sort((a, b) => a - b);
+  const covMedian = covPcts.length
+    ? (covPcts.length % 2
+      ? (covPcts[Math.floor(covPcts.length / 2)] ?? null)
+      : (((covPcts[covPcts.length / 2 - 1] ?? 0) + (covPcts[covPcts.length / 2] ?? 0)) / 2))
+    : null;
+  const covRound1 = (v: number | null) => v == null ? null : Math.round(v * 10) / 10;
+  const coverageLog = {
+    shadowVersion: COVERAGE_SHADOW_VERSION,
+    excludedOlderVersion: coverageRowsAll.length - coverageRows.length,
+    logged: coverageRows.length,
+    graded: coverageRows.filter((r) => r.result).length,
+    pending: coverageRows.filter((r) => !r.result).length,
+    lateLogged: coverageRows.length - covPrimary.length,
+    lateGraded: coverageRows.filter((r) => r.late === 1 && r.result).length,
+    primary: {
+      logged: covPrimary.length,
+      graded: covPrimaryGraded.length,
+      pending: covPrimary.length - covPrimaryGraded.length,
+      pairedN: covPrimaryGraded.length,
+      brierLiveUncapped: covLiveU,
+      brierShadowUncapped: covShadowU,
+      deltaShadowMinusLive: covLiveU != null && covShadowU != null
+        ? Math.round((covShadowU - covLiveU) * 10000) / 10000 : null,
+      brierLiveCapped: covBrier4(covPrimaryGraded, (r) => r.liveCappedProbUp),
+      brierShadowCapped: covBrier4(covPrimaryGraded, (r) => r.shadowCappedProbUp),
+      pairedMarketN: covMarketSubset.length,
+      brierLiveMarketSubset: covBrier4(covMarketSubset, (r) => r.liveUncappedProbUp),
+      brierShadowMarketSubset: covBrier4(covMarketSubset, (r) => r.shadowUncappedProbUp),
+      brierMarket: covBrier4(covMarketSubset, (r) => r.marketMidUp),
+      directionFlips: covPrimary.filter((r) => r.shadowDirection !== r.direction).length,
+      quietLogged: covPrimary.filter((r) => r.quiet === 1).length,
+    },
+    coverage: {
+      n: covPcts.length,
+      minPct: covRound1(covPcts[0] ?? null),
+      medianPct: covRound1(covMedian),
+      meanPct: covRound1(covPcts.length ? covPcts.reduce((a, b) => a + b, 0) / covPcts.length : null),
+      maxPct: covRound1(covPcts[covPcts.length - 1] ?? null),
+      buckets: [
+        { label: "<70%", count: covPcts.filter((p) => p < 70).length },
+        { label: "70–80%", count: covPcts.filter((p) => p >= 70 && p < 80).length },
+        { label: "80–90%", count: covPcts.filter((p) => p >= 80 && p < 90).length },
+        { label: "90%+", count: covPcts.filter((p) => p >= 90).length },
+      ],
+    },
+    askPricing: askPricingCounts(covPrimary, (r) => r.shadowDirection,
+      "primary on-time (late=0), current shadow version, shadow-chosen side", ASK_PRICING_NOTE),
+    note: "SHADOW — coverage-scaled adjScore (K-BUG-05, weight 0): adjScore x available non-factor-1 base weight / 96.5, otherwise identical equation/inputs. Logged only when a window records (below the data-quality floor: no window, no shadow row), graded on Kalshi official yes/no only. Primary metric: paired same-window Brier delta (shadow uncapped - live uncapped) on the Methodology A era primary on-time cohort; capped pair and market pair are secondaries on identical windows. Checkpoints 100 paired interim / 200 paired promotion consideration — inconclusive is not a pass, and promotion requires evidence + separate owner approval + a new brain version. The recording floor bounds observed coverage, so this tests scaling inside floor-passing windows only. Lifetime aggregates (M5, no roll-off) count only the current shadow-definition version (coverage-scaled-v2; pre-era v1 rows excluded, never pooled); other-version rows are excluded and counted separately, never pooled. Live call, Quiet, $5 book, record, and headline are untouched.",
+  };  // Record cohorts (K-BUG-06 + P2-02): headline = current-brain epoch
+  // (kronos29) primary on-time minute-5 rows (late flag 0, recorded
+  // <= minute 6.5). Late rows keep their own record/Brier/$5 book
+  // within each epoch; original/extreme-v2 epochs are separate;
+  // all-epoch totals are secondary only. Rows themselves are
+  // untouched — only aggregate cohorting/presentation changes.
+  const cohortStats = (cohortAll: WindowRows) => {
+    // Missed rows (K-BUG-03) are counted separately, never as recorded
+    // calls in headline/late/all cohorts.
+    const cohort = cohortAll.filter((r) => r.status !== "missed");
+    const graded = cohort.filter((r) => r.status === "graded");
+    const traded = graded.filter((r) => r.trade === 1);
+    const brierRows = graded.filter((r) => r.probUp != null && r.result);
+    const brier = brierMean(brierRows, (r) => r.probUp);
+    return {
+      recorded: cohort.length,
+      graded: graded.length,
+      missed: cohortAll.length - cohort.length,
+      right: graded.filter((r) => r.correct === 1).length,
+      wrong: graded.filter((r) => r.correct === 0).length,
+      pending: cohort.filter((r) => r.status === "pending").length,
+      trades: traded.length,
+      tradeWins: traded.filter((r) => r.correct === 1).length,
+      tradeLosses: traded.filter((r) => r.correct === 0).length,
+      pnl: Math.round(graded.reduce((a, r) => a + (r.pnl ?? 0), 0) * 100) / 100,
+      brier,
+      brierN: brierRows.length,
+    };
+  };
+  // Epoch of a row: brainVersion null = original epoch; unknown future
+  // versions keep their verbatim tag and their own cohort line.
+  const epochOf = (r: WindowRows[number]) => r.brainVersion ?? "original";
+  const EPOCH_LABELS: Record<string, string> = {
+    [BRAIN_VERSION]: "Kronos29 · Methodology A era (current)",
+    kronos29: "Kronos29 · pre-Methodology A",
+    original: "Original v1 · 29F",
+    "extreme-v2": "Extreme v2 · retired",
+  };
+  const epochKeys = [BRAIN_VERSION, "kronos29", "original", "extreme-v2"];
+  for (const r of rows) {
+    const k = epochOf(r);
+    if (!epochKeys.includes(k)) epochKeys.push(k);
+  }
+  const epochRecords = epochKeys.map((epoch) => {
+    const epochRows = rows.filter((r) => epochOf(r) === epoch);
+    return {
+      epoch,
+      label: EPOCH_LABELS[epoch] ?? epoch,
+      primary: cohortStats(epochRows.filter((r) => r.late === 0)),
+      late: cohortStats(epochRows.filter((r) => r.late === 1)),
     };
   });
-  // C2: headline record/Brier on-time minute-5 only; late separate stratum.
-  const headline = headlineRecord(rows);
-  const right = headline.onTime.right;
-  const wrong = headline.onTime.wrong;
-  const traded = { length: headline.onTime.trades };
-  const brier = headline.onTime.brier;
-
-  const m = snap.market;
-  const currentRow = m ? rows.find((r) => r.ticker === m.ticker) : undefined;
-  const askDir = brain && m ? decisionAsk(m, brain.direction, snap.askLevels) : null;
-  const dec = brain ? paperDecision(brain.probDir, askDir, brain.quiet, brain.coverage) : null;
-  const schedRow = (await db.select().from(schema.schedulerState)
-    .where(eq(schema.schedulerState.id, 1)).limit(1))[0] ?? null;
-  const schedNow = Date.now();
-  const schedInterval = schedRow?.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
-  const staleAfterMs = Math.max(150_000, Math.ceil(schedInterval * 2.5));
-  const lastOkMs = schedRow?.lastOkAt?.getTime() ?? null;
-  const heartbeatAgeSec = lastOkMs != null
-    ? Math.max(0, Math.round((schedNow - lastOkMs) / 1000))
-    : schedRow ? Math.max(0, Math.round((schedNow - schedRow.firstStartedAt.getTime()) / 1000)) : null;
-  const schedStale = !!schedRow && (lastOkMs != null
-    ? schedNow - lastOkMs > staleAfterMs
-    : schedNow - schedRow.firstStartedAt.getTime() > staleAfterMs);
-  const missedRows = rows.filter((r) => r.status === "missed");
-  const lateRows = rows.filter((r) => r.status !== "missed" && r.late === 1);
-  const recentMissed = missedRows.filter((r) => schedNow - r.closeTime.getTime() <= LOCK_WARN_WINDOW_MS);
-  const recentLate = lateRows.filter((r) => schedNow - r.closeTime.getTime() <= LOCK_WARN_WINDOW_MS);
-  const lockWarnings: string[] = [];
-  if (schedRow?.lastError) lockWarnings.push(`Last lock timer tick failed: ${schedRow.lastError}`);
-  if (schedStale) lockWarnings.push(heartbeatAgeSec != null
-    ? `Lock timer has not succeeded for ${heartbeatAgeSec}s — minute-5 locks may be late or missed.`
-    : "Lock timer has not succeeded yet — minute-5 locks may be late or missed.");
-  if (recentMissed.length) lockWarnings.push(`${recentMissed.length} missed window${recentMissed.length === 1 ? "" : "s"} in the last 24h: no minute-5 lock (last ${recentMissed[0]!.ticker}).`);
-  if (currentRow?.late === 1) lockWarnings.push(`This window locked late at minute ${currentRow.recordMinute?.toFixed(1) ?? "?"}, not minute 5.`);
-  else if (recentLate.length) lockWarnings.push(`Late lock in the last 24h: minute ${recentLate[0]!.recordMinute?.toFixed(1) ?? "?"} (${recentLate[0]!.ticker}).`);
-
-  // Live poll ledger: recent rows only (newest first), plus the current
-  // window if it is not already in that slice. getHistory serves older pages.
-  const recentRows = rows.slice(0, RECENT_LEDGER_LIMIT);
-  if (currentRow && !recentRows.includes(currentRow)) recentRows.push(currentRow);
-  const ledger = recentRows.map((r) => ledgerRowOf(r, quietByTicker));
-  const feedRows = await db.select().from(schema.feedHealth).catch(() => [] as (typeof schema.feedHealth.$inferSelect)[]);
-  const feedNow = Date.now();
-  const feedView = feedRows.map((f) => {
-    const ref = f.lastOkAt?.getTime() ?? f.failingSince?.getTime() ?? null;
-    const staleForMs = f.critical === 1 && ref != null ? Math.max(0, feedNow - ref) : null;
-    return {
-      key: f.key, name: f.name, critical: f.critical === 1,
-      lastOkAt: f.lastOkAt ? f.lastOkAt.toISOString() : null,
-      failingSince: f.failingSince ? f.failingSince.toISOString() : null,
-      lastErrorAt: f.lastErrorAt ? f.lastErrorAt.toISOString() : null,
-      lastError: f.lastError, lastZeroReason: f.lastZeroReason,
-      consecutiveFailures: f.consecutiveFailures,
-      checks: f.checks, failures: f.failures,
-      errorRatePct: f.checks ? Math.round((f.failures / f.checks) * 1000) / 10 : null,
-      stale: staleForMs != null && staleForMs > FEED_STALE_MS,
-      staleForSec: staleForMs != null ? Math.round(staleForMs / 1000) : null,
-    };
-  }).sort((a, b) => Number(b.critical) - Number(a.critical) || Number(b.stale) - Number(a.stale) || a.name.localeCompare(b.name));
-  const evidence = await cachedEvidence(ctx, rows, radarRows);
-
-  const stateErrors = [...snap.errors, ...operationalErrors];
-  const stateWindow = m ? marketWindowOf(m) : null;
-  const stateQuotes = m ? kalshiQuotesOf(m) : null;
-  return {
-    ok: !!brain,
-    error: brain
-      ? (stateErrors.length ? stateErrors.join("; ") : null)
-      : ["Live feeds unavailable right now — retry refresh.", ...operationalErrors].join("; "),
-    recordNote,
-    operationalErrors,
-    fetchedAt: new Date(snap.completedAt).toISOString(),
-    window: stateWindow ? {
-      ticker: stateWindow.ticker,
-      openTime: new Date(stateWindow.openMs).toISOString(),
-      closeTime: new Date(stateWindow.closeMs).toISOString(),
-      floorStrike: stateWindow.floorStrike,
-      // Crossed/invalid quotes display as no quote, never a crossed price.
-      yesAsk: stateQuotes?.crossed ? null : stateQuotes?.yesAsk ?? null,
-      noAsk: stateQuotes?.crossed ? null : stateQuotes?.noAsk ?? null,
-      yesBid: stateQuotes?.crossed ? null : stateQuotes?.yesBid ?? null,
-      noBid: stateQuotes?.crossed ? null : stateQuotes?.noBid ?? null,
-    } : null,
-    spot: snap.spot || null,
-    spots: snap.spots,
-    chart: snap.candles.slice(-45).map((c) => ({ t: new Date(c.t).toISOString(), close: c.close })),
-    brain: brain ? {
-      direction: brain.direction, probUp: brain.probUp, probDir: brain.probDir,
-      flipRisk: brain.flipRisk, buyersPct: brain.buyersPct, sellersPct: brain.sellersPct,
-      availableCount: brain.availableCount, staleWarning: brain.staleWarning,
-      uncappedProbUp: brain.uncappedProbUp, uncappedProbDir: brain.uncappedProbDir,
-      uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet, wait: brain.wait, coverage: brain.coverage,
-      version: brain.version, versionLabel: brain.versionLabel, shadows: brain.shadows,
-      factors: brain.factors,
-    } : null,
-    decision: dec ? { trade: dec.trade, edge: dec.edge, netEdge: dec.netEdge, stake: dec.stake, reason: dec.reason, gateVersion: dec.gateVersion, askDir, contracts: dec.contracts, fee: dec.fee, cost: dec.cost } : null,
-    stale: {
-      snapshotAgeSec: Math.max(0, Math.round((Date.now() - snap.completedAt) / 1000)),
-      isStale: Date.now() - snap.completedAt > 30_000,
-      fetchStartedAt: new Date(snap.fetchStartedAt).toISOString(),
-      completedAt: new Date(snap.completedAt).toISOString(),
-    },
-    recorded: currentRow ? {
-      direction: currentRow.direction, probDir: currentRow.probDir,
-      recordMinute: currentRow.recordMinute, late: currentRow.late === 1, trade: currentRow.trade === 1,
-      brainVersion: currentRow.brainVersion ?? null,
-    } : null,
-    scheduler: {
-      firstStartedAt: schedRow ? schedRow.firstStartedAt.toISOString() : null,
-      lastTickAt: schedRow?.lastTickAt ? schedRow.lastTickAt.toISOString() : null,
-      lastOkAt: schedRow?.lastOkAt ? schedRow.lastOkAt.toISOString() : null,
-      lastError: schedRow?.lastError ?? null,
-      lastNote: schedRow?.lastNote ?? null,
-      intervalMs: schedInterval,
-      heartbeatAgeSec,
-      stale: schedStale,
-      missedCount: missedRows.length,
-      lastMissed: missedRows[0] ? { ticker: missedRows[0].ticker, closeTime: missedRows[0].closeTime.toISOString() } : null,
-      lateCount: lateRows.length,
-      lastLate: lateRows[0] ? {
-        ticker: lateRows[0].ticker, closeTime: lateRows[0].closeTime.toISOString(),
-        recordMinute: lateRows[0].recordMinute,
-      } : null,
-      warning: lockWarnings.length ? lockWarnings.join(" ") : null,
-    },
+  const headlineEpoch = epochRecords[0] ?? {
+    epoch: BRAIN_VERSION, label: EPOCH_LABELS[BRAIN_VERSION] ?? BRAIN_VERSION,
+    primary: cohortStats([]), late: cohortStats([]),
+  };
+  const primaryRecord = headlineEpoch.primary;
+  const lateRecord = headlineEpoch.late;
+  // Fixes 1-6 fixes 1+6 (2026-12-28): prior pre-Methodology A
+  // kronos29 primary cohort + the two $5 books, explicit in state
+  // so the first screen labels BOTH eras from live server
+  // aggregates (never hardcoded, never pooled). New-era book =
+  // integer contracts, fees rounded up per walked level (L2).
+  // Legacy book = pre-Methodology A fractional-contract sizing.
+  const priorEpoch = epochRecords.find((e) => e.epoch === PRIOR_BRAIN_VERSION) ?? {
+    epoch: PRIOR_BRAIN_VERSION, label: EPOCH_LABELS[PRIOR_BRAIN_VERSION] ?? PRIOR_BRAIN_VERSION,
+    primary: cohortStats([]), late: cohortStats([]),
+  };
+  const bookOf = (c: ReturnType<typeof cohortStats>) => ({
+    pnl: c.pnl, trades: c.trades, tradeWins: c.tradeWins, tradeLosses: c.tradeLosses,
+    right: c.right, wrong: c.wrong, graded: c.graded, pending: c.pending,
+  });
+  const allEpochsPrimary = cohortStats(rows.filter((r) => r.late === 0));
+  const allEpochsLate = cohortStats(rows.filter((r) => r.late === 1));
+  const allEpochsRecord = cohortStats(rows);
+  // Quiet entry-minute cohorts (K-BUG-25): primary entered <= 6.5 is
+  // the cohort comparable to the minute-5 decision point; late entries
+  // are counted separately. Overall figures above stay labeled all-entry.
+  const qAggRows = quietAggRows();
+  const qPrimaryRows = qAggRows.filter((q) => q.enteredMinute <= 6.5);
+  const qPrimaryGraded = qPrimaryRows.filter((q) => q.result);
+  const qPrimaryPaired = qPrimaryGraded.filter((q) => q.marketMidUp != null);
+  const qPrimaryBrier = (pick: (q: QuietRows[number]) => number | null) =>
+    brierMean(qPrimaryPaired, pick);  return {
     record: {
-      right, wrong,
-      pending: headline.onTime.pending,
-      void: headline.onTime.void,
-      trades: traded.length,
-      tradeWins: headline.onTime.tradeWins,
-      tradeLosses: headline.onTime.tradeLosses,
-      pnl: headline.onTime.pnl,
-      brier, brierN: headline.onTime.brierN,
-      brierLabel: HEADLINE_BRIER_LABEL,
-      aggregateScope: LIFETIME_SCOPE_LABEL,
-      scope: headline.onTime.label,
-      onTime: headline.onTime,
-      late: headline.late,
-      eras: eraRecord(rows),
-      books: bookRecord(rows),
+      ...primaryRecord,
+      epoch: headlineEpoch.epoch,
+      epochLabel: headlineEpoch.label,
+      brierDefinition: BRIER_DEFINITION,
+      eraBoundary: (() => {
+        const eraRows = rows.filter((r) => r.brainVersion === BRAIN_VERSION && r.status !== "missed");
+        const first = eraRows.length
+          ? eraRows.reduce((a, r) => (r.openTime.getTime() < a.openTime.getTime() ? r : a))
+          : null;
+        return {
+          epoch: BRAIN_VERSION,
+          label: EPOCH_LABELS[BRAIN_VERSION] ?? BRAIN_VERSION,
+          firstTicker: first?.ticker ?? null,
+          firstOpenTime: first?.openTime.toISOString() ?? null,
+          note: first
+            ? "Methodology A era boundary = first window recorded after deploy (this ticker); era breakdowns preserved separate in More, headline Record pools the entire record since creation"
+            : "Methodology A era starts with the first window recorded after deploy; no era window recorded yet — era breakdowns preserved separate in More, headline Record pools the entire record since creation",
+        };
+      })(),
+      late: lateRecord,
+      priorEra: {
+        epoch: priorEpoch.epoch, label: priorEpoch.label,
+        primary: priorEpoch.primary, late: priorEpoch.late,
+        note: "Prior pre-Methodology A kronos29 primary minute-5 cohort, preserved as a separate breakdown in More; the headline Record pools the entire record since creation.",
+      },
+      books: {
+        integerNewEra: {
+          ...bookOf(primaryRecord),
+          label: "Methodology A era $5 integer-contract book (fees rounded up per walked level)",
+        },
+        fractionalLegacy: {
+          ...bookOf(priorEpoch.primary),
+          label: "Prior kronos29 $5 fractional-contract legacy book (pre-Methodology A sizing)",
+        },
+        note: "Two $5 paper books shown as separate breakdown lines, primary minute-5 cohorts; the headline Record pools the $5 total since creation. Paper only, no orders.",
+      },
+      epochs: epochRecords,
+      allEpochsPrimary,
+      allEpochsLate,
+      allEpochs: allEpochsRecord,
     },
-    feedHealth: {
-      staleAfterMinutes: FEED_STALE_MS / 60_000,
-      staleCount: feedView.filter((f) => f.stale).length,
-      rows: feedView,
-    },
-    evidence,
-    ledger,
-    ledgerTotal: rows.length,
-    quietCounters,
-    methodology: {
-      era: BRAIN_ERA, boundary: METHODOLOGY_A_BOUNDARY_ISO,
-      aggregateScope: LIFETIME_SCOPE_LABEL, pairedBrierLabel: PAIRED_BRIER_LABEL,
-      m10Review,
-      shadows: methodologyShadows,
-    },
+    ledger: rows.slice(0, 120).map((r) => ({
+      id: r.id, ticker: r.ticker,
+      openTime: r.openTime.toISOString(), closeTime: r.closeTime.toISOString(),
+      floorStrike: r.floorStrike, status: r.status, direction: r.direction,
+      probDir: r.probDir, flipRisk: r.flipRisk, askDir: r.askDir, edge: r.edge,
+      trade: r.trade === 1, stake: r.stake, spot: r.spot,
+      buyersPct: r.buyersPct, sellersPct: r.sellersPct,
+      recordMinute: r.recordMinute, late: r.late === 1,
+      result: r.result, expirationValue: r.expirationValue,
+      correct: r.correct == null ? null : r.correct === 1, pnl: r.pnl,
+      quiet: quietByTicker.has(r.ticker),
+      uncappedProbDir: quietByTicker.get(r.ticker)?.uncappedProbDir ?? null,
+      brainVersion: r.brainVersion ?? null,
+      missedReason: r.missedReason ?? null,
+    })),
     quietLog: {
-      aggregateScope: LIFETIME_SCOPE_LABEL,
-      entered: qOnTime.length,
+      shadowVersion: QUIET_SHADOW_VERSION,
+      excludedOlderVersion: quietRows.length - qAggRows.length,
+      entered: qAggRows.length,
       graded: qGraded.length,
-      pending: qOnTime.filter((q) => !q.result && !q.voidedAt).length,
+      pending: qAggRows.length - qGraded.length,
       right: qGraded.filter((q) => q.correct === 1).length,
       wrong: qGraded.filter((q) => q.correct === 0).length,
       brierUncapped: qBrier((q) => q.uncappedProbUp),
@@ -3848,19 +4543,19 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
       brierN: qPaired.length,
       wouldTrades: qGraded.filter((q) => q.wouldTrade === 1).length,
       wouldPnl: Math.round(qGraded.reduce((a, q) => a + (q.wouldPnl ?? 0), 0) * 100) / 100,
-      late: {
-        label: "Late Quiet entries (entered minute > 6.5) — separate stratum, excluded from headline Quiet stats",
-        entered: qLate.length,
-        graded: qLateGraded.length,
-        right: qLateGraded.filter((q) => q.correct === 1).length,
-        wrong: qLateGraded.filter((q) => q.correct === 0).length,
-        brierUncapped: qBrierOf(qLateGraded.filter((q) => q.marketMidUp != null), (q) => q.uncappedProbUp),
-        brierCapped: qBrierOf(qLateGraded.filter((q) => q.marketMidUp != null), (q) => q.cappedProbUp),
-        brierN: qLateGraded.filter((q) => q.marketMidUp != null).length,
-        wouldTrades: qLateGraded.filter((q) => q.wouldTrade === 1).length,
-        wouldPnl: Math.round(qLateGraded.reduce((a, q) => a + (q.wouldPnl ?? 0), 0) * 100) / 100,
+      primary: {
+        entered: qPrimaryRows.length,
+        graded: qPrimaryGraded.length,
+        brierN: qPrimaryPaired.length,
+        brierUncapped: qPrimaryBrier((q) => q.uncappedProbUp),
+        brierCapped: qPrimaryBrier((q) => q.cappedProbUp),
+        brierMarket: qPrimaryBrier((q) => q.marketMidUp ?? 50),
+        wouldTrades: qPrimaryGraded.filter((q) => q.wouldTrade === 1).length,
+        wouldPnl: Math.round(qPrimaryGraded.reduce((a, q) => a + (q.wouldPnl ?? 0), 0) * 100) / 100,
       },
-      rows: quietRows.slice(0, 30).map((q) => ({
+      lateEntered: qAggRows.length - qPrimaryRows.length,
+      lateGraded: qGraded.length - qPrimaryGraded.length,
+      rows: qAggRows.slice(0, 30).map((q) => ({
         id: q.id, ticker: q.ticker,
         openTime: q.openTime.toISOString(), closeTime: q.closeTime.toISOString(),
         enteredMinute: q.enteredMinute, direction: q.direction,
@@ -3872,608 +4567,428 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
         wouldPnl: q.wouldPnl, expirationValue: q.expirationValue, floorStrike: q.floorStrike,
       })),
     },
-    radar,
     radarLog: {
-      aggregateScope: LIFETIME_SCOPE_LABEL,
+      shadowVersion: RADAR_SHADOW_VERSION,
+      excludedOlderVersion: radarRowsAll.length - radarRows.length,
       logged: radarRows.length,
       graded: rGraded.length,
       pending: radarRows.length - rGraded.length,
-      // Flip Radar is measured against the 29-factor brain leader, which is the
-      // recorded direction in this 29-factor-only build. Rows matched to an
-      // extreme-v2 window are excluded from flip Brier only (logged/graded
-      // counts and other series unchanged).
-      brierFlip: rBrier((r) => r.flipSettlePct == null || extremeTickers.has(r.ticker) ? null
-        : r.direction === "UP" ? 100 - r.flipSettlePct : r.flipSettlePct),
-      brierFlipN: rPaired.filter((r) => r.flipSettlePct != null && !extremeTickers.has(r.ticker)).length,
+      brierFlip: rBrier(flipPick),
       brierLens: rBrier((r) => r.lensUpPct),
       brierWeather: rBrier((r) => r.weatherUpPct),
-      brierBrain: rBrier((r) => r.brainCappedProbUp),
+      brierBrain: rBrier((r) => r.brainUncappedProbUp),
       brierMarket: rBrier((r) => r.marketMidUp),
       brierN: rPaired.length,
+      brierNFlip: rBrierN(flipPick),
+      brierNLens: rBrierN((r) => r.lensUpPct),
+      brierNWeather: rBrierN((r) => r.weatherUpPct),
+      brierNBrain: rBrierN((r) => r.brainUncappedProbUp),
+      brierNMarket: rBrierN((r) => r.marketMidUp),
       lateLogged: radarRows.filter((r) => r.loggedMinute > 6.5).length,
       scalpOpen: rGraded.filter((r) => r.loggedMinute <= 6.5 && r.scalpState === "OPEN").length,
       scalpOpenRight: rGraded.filter((r) => r.loggedMinute <= 6.5 && r.scalpState === "OPEN" && r.scalpSide === r.result).length,
+      askPricing: askPricingCounts(
+        radarRows.filter((r) => r.loggedMinute <= 6.5), (r) => r.direction,
+        "primary radar readings (loggedMinute <= 6.5), current shadow version, brain direction at radar instant",
+        "Gate E2 stored-ask pricing counts (radar): asks stored from the same market read at the radar logged instant (labeled radar instant, not necessarily the minute-5 lock); priced = stored executable ask for the brain direction at that instant. Pre-E2 rows have null asks and stay unpriced — counted, never backfilled or derived (100 - UP ask forbidden). Direction split printed. Counts only; radar weight 0, live call/record/$5 book untouched."),
       tau: {
-        logged: tauRows.length,
-        graded: tauRows.filter((r) => r.result).length,
+        shadowVersion: TAU_SHADOW_VERSION,
+        excludedOlderVersion: tauRows.length - tauAggRows.length,
+        logged: tauAggRows.length,
+        graded: tauAggRows.filter((r) => r.result).length,
         strata: tauStrata,
-        note: "Tau_eff lens shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it. Paired Brier on identical windows per stratum vs live lens, brain, and market (tau brain comparator is the UNCAPPED brain read stored at logging instant — a labeled shadow comparator, not the headline displayed Brier). Lifetime aggregates, no rolloff. Checkpoints 100 interim / 200 primary per stratum — no verdict before. 1-minute server pass captures baseline + 15-5s closed-app; other strata while polls run. 29-factor call and record untouched.",
+        note: "Tau_eff lens shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it. Paired Brier on identical windows per stratum vs live lens, brain, and market (brain comparator is the brain read stored at logging instant). Checkpoints 100 interim / 200 primary per stratum — no verdict before. Lifetime aggregates (M5, no roll-off), current version tau-shadow-v2 only; pre-era rows excluded and counted, never pooled. 1-minute server pass captures baseline + 15-5s closed-app; other strata while polls run. 29-factor call and record untouched.",
       },
     },
+    coverageLog,
+    factor16Log: batch4ShadowAgg(factor16RowsAll, FACTOR16_SHADOW_VERSION,
+      "SHADOW 3a — factor-16 market-free (Batch 4, weight 0): same 29 legs/equation/inputs as live kronos29 with factor 16 (Prediction-market gap, the Kalshi-price import) removed — unavailable weight 0, adjustment renormalized over remaining available weight (live coverage semantics, nothing beyond it), coverage reported identical to live, live Quiet state/cap 58 identical, so the difference attributes to factor 16 alone. Logged only when a window records (below the data-quality floor: no window, no shadow row); unavailable shadows are stored with their reason and excluded from Brier, never invented. Graded on Kalshi official yes/no only. Primary metric: paired same-window Brier delta (shadow uncapped - live uncapped) on the Methodology A era primary on-time cohort; capped pair and market pair are secondaries on identical windows. Bar: 200 paired graded windows beating brain + market Brier after fees + separate owner approval + a new era/cohort — no verdict before, inconclusive is not a pass, promotion never automatic. Lifetime aggregates (M5, no roll-off), current version factor16-shadow-v2 only (pre-era v1 excluded); other-version rows excluded and counted, never pooled. Live call, Quiet, $5 book, record, cohort, and headline are untouched."),
+    factor4Log: batch4ShadowAgg(factor4RowsAll, FACTOR4_COVERAGE_SHADOW_VERSION,
+      "SHADOW 3b — factor-4 genuine-prior + no-renormalization coverage (Batch 4, weight 0): factor-4 decay only vs a stored snapshot with distinct identity aged 45-300s at the brain as-of (self-comparison impossible; no such prior = shadow factor 4 unavailable, weight 0), adjScore divided by total non-factor-1 weight 96.5 with NO coverage renormalization, coverage reported, stated floor shadow available base weight >= 75 (below: shadow unavailable, recorded with reason, never invented); factor 16 and live Quiet state/cap 58 identical to live. Reconciled with the separate K-BUG-05 coverage-scaled shadow above: no-renorm adjScore equals adjScore x coverage given identical scores (up to live adjScore's rounded factor-1 weight, ~1e-4), so 3b differs from K-BUG-05 essentially only through genuine-prior factor 4 — separate logs/aggregates, evidence counts never pooled or double-counted across shadows. Logged only when a window records; graded on Kalshi official yes/no only. Primary metric: paired same-window Brier delta (shadow uncapped - live uncapped) on the Methodology A era primary on-time cohort; capped/market pairs are secondaries on identical windows. Bars: 100 paired interim read, 200 paired promotion consideration beating brain + market Brier after fees + separate owner approval + a new era/cohort — inconclusive is not a pass, promotion never automatic. Lifetime aggregates (M5, no roll-off), current version factor4-coverage-shadow-v2 only (pre-era v1 excluded); other-version rows excluded and counted, never pooled. Live call, Quiet, $5 book, record, cohort, and headline are untouched."),
+    settlementLog: batch4ShadowAgg(settlementRowsAll, SETTLEMENT_SHADOW_VERSION,
+      "SHADOW — settlement-shaped (M9, weight 0): standalone final-60s settlement-average probability with exact Brownian average variance (tau_eff), drift-adjusted forecast average, final-minute locked prints as a labeled estimate (observed 1s BRTI prints unavailable), and constituent half-spread uncertainty. Separate identity/storage/aggregates/display from radar lens/tau. Logged only when a window records; graded Kalshi official yes/no only. Primary metric: paired same-window Brier delta (shadow uncapped - live uncapped) on the Methodology A era primary on-time cohort; capped/market pairs secondaries on identical windows. Checkpoints 100 paired interim / 200 paired promotion consideration beating brain + market + separate owner approval + new era — no verdict before, inconclusive is not a pass, promotion never automatic. Lifetime aggregates (M5, no roll-off), current version settlement-shadow-v1 only. Live call, Quiet, $5 book, record, and headline untouched."),
+    signcheckLog: { ...batch4ShadowAgg(signcheckRowsAll, SIGNCHECK_SHADOW_VERSION,
+      "SHADOW — sign-correction (M10, weight 0): verified Coinbase trade side is the MAKER side (official docs + live tape 2026-12-28), so live factors 5/13/15/17 and buyers% read the tape inverted; Kraken/OKX sides are taker side and unchanged. This shadow recomputes the identical equation with only Coinbase-side signs corrected (5/13/15, Coinbase leg of 17, buyers%) plus word-boundary RSS tone for factor 24 (substring matching false-fires: bank->ban, waterfalls->falls). Factor-16 double-count is the separate 3a shadow; correlated-factor overconfidence is judged by paired Brier, not corrected by fiat. Live brain unchanged by M10. Logged only when a window records; graded official yes/no only. Primary metric: paired Brier delta (shadow uncapped - live uncapped) on the Methodology A era primary cohort; capped/market secondaries. Checkpoints 100 interim / 200 promotion consideration beating brain + market + owner approval + new era. Lifetime aggregates (M5), signcheck-shadow-v1 only."), review: signcheckReview(signcheckRowsAll as SigncheckAggRow[]) },
   };
 }
 
-// ---------- Web Push alerts ----------
-// Alert types: live window alerts (minute 5 through close) are call lock (once
-// per window), Flip Radar High then Severe (once each per window), and Quiet
-// Zone on/off transitions (each transition once). Settlement alerts fire once
-// per locked traded window when gradePending marks it graded (Result + P&L).
-// Prefs are per device subscription; events are deduped in push_alert_log so a
-// 10s poll, the minute-5 job, or a repeated grade cannot send the same alert
-// twice. Push payloads are short; delivery failures never affect the state
-// response or the record.
-type PushPrefs = { minute5: boolean; flip: boolean; quiet: boolean; tradeSettled: boolean; feedHealth: boolean };
-const prefsFromRow = (r: { minute5: number; flip: number; quiet: number; tradeSettled: number; feedHealth?: number | null }): PushPrefs => ({
-  minute5: r.minute5 === 1, flip: r.flip === 1, quiet: r.quiet === 1,
-  tradeSettled: r.tradeSettled !== 0,
-  feedHealth: r.feedHealth !== 0,
-});
-type PushStatus = z.infer<typeof pushStatusSchema>;
-type PushSubscriptionRow = typeof schema.pushSubscriptions.$inferSelect;
-function pushStatusOf(r: PushSubscriptionRow): PushStatus {
-  return {
-    prefs: prefsFromRow(r),
-    snoozeUntil: r.snoozeUntil ? r.snoozeUntil.toISOString() : null,
-    mutedTicker: r.mutedTicker ?? null,
-    lastDelivery: r.lastDeliveryAt ? {
-      at: r.lastDeliveryAt.toISOString(),
-      ok: r.lastDeliveryOk === 1,
-      status: r.lastDeliveryStatus ?? 0,
-      error: r.lastDeliveryError ?? null,
-      kind: r.lastDeliveryKind ?? null,
-    } : null,
-  };
-}
-function isSnoozed(s: { snoozeUntil?: Date | null }, now = Date.now()): boolean {
-  return s.snoozeUntil != null && s.snoozeUntil.getTime() > now;
-}
-function isMutedFor(s: { mutedTicker?: string | null }, ticker: string): boolean {
-  return s.mutedTicker != null && s.mutedTicker === ticker;
-}
-const MAX_QUIET_TRANSITIONS = 2;
-// Cap open/icon URLs so the notification JSON stays well below the Web Push
-// 4096-byte payload limit (MAX_PUSH_BYTES in push.ts).
-function safeHttpUrl(value: string | undefined, max = 1000): string | null {
-  if (!value || value.length > max) return null;
+type AggregateSections = ReturnType<typeof computeAggregateSections>;
+
+// SQL-aggregate fingerprint of every table the aggregate sections
+// read (Batch 3): per table, row count + max id + graded count +
+// max graded_at, as five 1-row aggregate queries. Every app write
+// path changes it — inserts move count/max-id, grades move graded
+// count/max-graded_at — so a fingerprint match means the cached
+// sections are exactly what a full re-read would compute, and any
+// record/grade/missed/shadow write (this process or a concurrent
+// cron/poll) forces a verbatim recompute on the next pass. Caps stay
+// in SQL (LIMIT 2000/4000 on the loaders); steady-state polls read
+// 5 fingerprint rows instead of ~16k aggregate row objects.
+async function aggregateFingerprint(ctx: Ctx): Promise<string | null> {
   try {
-    const u = new URL(value);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
-    return u.href.length <= max ? u.href : null;
-  } catch { return null; }
-}
-function validPushKeys(p256dh: string, auth: string): boolean {
-  if (p256dh.length > 200 || auth.length > 100) return false;
-  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(p256dh) || !/^[A-Za-z0-9_-]+={0,2}$/.test(auth)) return false;
-  const pub = Buffer.from(p256dh.replace(/=+$/, ""), "base64url");
-  const secret = Buffer.from(auth.replace(/=+$/, ""), "base64url");
-  return pub.length === 65 && pub[0] === 4 && secret.length === 16;
-}
-async function ensureVapid(ctx: Ctx): Promise<VapidKeys> {
-  const db = ctx.db<typeof schema>();
-  const existing = await db.select().from(schema.pushConfig).limit(1);
-  if (existing[0]) return { publicKey: existing[0].publicKey, privateKey: existing[0].privateKey };
-  const keys = generateVapidKeys();
-  await db.insert(schema.pushConfig).values({ id: 1, ...keys }).onConflictDoNothing();
-  const row = (await db.select().from(schema.pushConfig).limit(1))[0];
-  return row ? { publicKey: row.publicKey, privateKey: row.privateKey } : keys;
-}
-
-// Registry cap: owner devices only. Lowered from 500 so a flood of junk
-// registrations cannot crowd out the owner or fan out to hundreds of
-// endpoints; the cap is enforced atomically inside the INSERT below.
-const MAX_PUSH_SUBSCRIPTIONS = 50;
-const PUSH_FANOUT_CONCURRENCY = 20;
-// A claim stuck in "claimed" longer than this (process died mid-send) may be
-// reclaimed by a later dispatch.
-const PUSH_CLAIM_STALE_MS = 10 * 60_000;
-// Backoff before a failed claim may be retried, so a down push service is
-// not hammered on every 10s poll.
-const PUSH_CLAIM_RETRY_MS = 60_000;
-type PendingAlert = { kind: string; logKey: string; pref: keyof PushPrefs; payload: PushPayload };
-
-// Send one push, retry a non-gone failure once, save the result on the device
-// subscription, and remove gone subscriptions (404/410). Never throws.
-async function deliverPush(
-  ctx: Ctx,
-  sub: PushSubscriptionRow,
-  payloadBase: PushPayload,
-  keys: VapidKeys,
-  kind: string,
-): Promise<{ ok: boolean; status: number; gone: boolean }> {
-  const db = ctx.db<typeof schema>();
-  const payload: PushPayload = {
-    ...payloadBase,
-    ...(sub.openUrl ? { url: sub.openUrl } : {}),
-    ...(sub.iconUrl ? { icon: sub.iconUrl } : {}),
-  };
-  const target = { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth };
-  let res = await sendWebPush(target, payload, keys);
-  if (!res.ok && !res.gone) res = await sendWebPush(target, payload, keys);
-  if (res.gone) {
-    await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, sub.id)).catch(() => undefined);
-    return res;
-  }
-  await db.update(schema.pushSubscriptions)
-    .set({
-      lastDeliveryAt: new Date(),
-      lastDeliveryOk: res.ok ? 1 : 0,
-      lastDeliveryStatus: res.status,
-      lastDeliveryError: res.ok ? null : (res.status === 0 ? "No answer from push service" : `HTTP ${res.status}`),
-      lastDeliveryKind: kind,
-    })
-    .where(eq(schema.pushSubscriptions.id, sub.id))
-    .catch(() => undefined);
-  return res;
-}
-
-type PushDeliveryResult = { ok: boolean; status: number; gone: boolean };
-
-/** Deliver to all targets with bounded concurrency (never 500-at-once). */
-async function deliverToTargets(
-  ctx: Ctx,
-  targets: PushSubscriptionRow[],
-  payloadBase: PushPayload,
-  keys: VapidKeys,
-  kind: string,
-): Promise<PushDeliveryResult[]> {
-  return mapWithConcurrency(targets, PUSH_FANOUT_CONCURRENCY, (sub) =>
-    deliverPush(ctx, sub, payloadBase, keys, kind));
-}
-
-/**
- * Claim one alert event for delivery. Returns the log row id when this caller
- * owns the claim, or null when another caller already sent/owns it. A row
- * left "failed" by a total delivery failure (or "claimed" by a process that
- * died mid-send) is reclaimed atomically, so the alert is retried on the
- * next dispatch instead of being lost. Callers must compute targets first:
- * snoozed/muted/preference-off devices never cause a claim.
- */
-async function claimPushEvent(
-  ctx: Ctx, eventKey: string, ticker: string, kind: string,
-): Promise<number | null> {
-  const db = ctx.db<typeof schema>();
-  const now = new Date();
-  const inserted = await db.insert(schema.pushAlertLog)
-    .values({ eventKey, ticker, kind, status: "claimed", attempts: 1, sentAt: now })
-    .onConflictDoNothing()
-    .returning({ id: schema.pushAlertLog.id });
-  if (inserted.length) return inserted[0]!.id;
-  const row = (await db.select().from(schema.pushAlertLog)
-    .where(eq(schema.pushAlertLog.eventKey, eventKey)).limit(1))[0];
-  if (!row || row.status === "sent") return null;
-  const staleClaim = row.status === "claimed"
-    && Date.now() - row.sentAt.getTime() > PUSH_CLAIM_STALE_MS;
-  const retryReady = row.status === "failed"
-    && Date.now() - row.sentAt.getTime() >= PUSH_CLAIM_RETRY_MS;
-  if (!retryReady && !staleClaim) return null;
-  const reclaimed = await db.update(schema.pushAlertLog)
-    .set({ status: "claimed", attempts: row.attempts + 1, sentAt: now })
-    .where(and(
-      eq(schema.pushAlertLog.id, row.id),
-      eq(schema.pushAlertLog.status, row.status),
-      eq(schema.pushAlertLog.attempts, row.attempts),
-    ))
-    .returning({ id: schema.pushAlertLog.id });
-  return reclaimed.length ? row.id : null;
-}
-
-/**
- * Close a claim after delivery: "sent" when at least one target accepted (or
- * every target was gone and removed); "failed" on total failure so the next
- * dispatch retries. Never throws.
- */
-async function finishPushClaim(
-  ctx: Ctx, claimId: number, results: PushDeliveryResult[],
-): Promise<void> {
-  const delivered = results.some((r) => r.ok) || results.every((r) => r.gone);
-  const db = ctx.db<typeof schema>();
-  await db.update(schema.pushAlertLog)
-    .set({ status: delivered ? "sent" : "failed" })
-    .where(eq(schema.pushAlertLog.id, claimId))
-    .catch(() => undefined);
-}
-
-// Per-endpoint action rate limits (in-memory, per process). The endpoint is
-// hashed into the bucket key so raw endpoints are not kept in a map. Test
-// sends are the tightest: each one makes the server POST to a push service.
-const pushActionBuckets = new Map<string, { start: number; count: number }>();
-const PUSH_ACTION_LIMITS: Record<string, number> = {
-  subscribePush: 20, updatePushPrefs: 60, unsubscribePush: 60,
-  getPushStatus: 60, snoozePush: 60, mutePushWindow: 60, sendTestPush: 5,
-};
-// New registrations are also capped globally per process, so rotating
-// endpoints cannot fill the registry in one burst.
-const PUSH_NEW_REGISTRATION_LIMIT = 20;
-const PUSH_NEW_REGISTRATION_WINDOW_MS = 3600_000;
-let newRegistrationBucket = { start: 0, count: 0 };
-
-function pushActionRateLimited(action: string, endpoint: string): boolean {
-  const limit = PUSH_ACTION_LIMITS[action] ?? 60;
-  const key = `${action}:${hashOwnerToken(endpoint).slice(0, 24)}`;
-  const now = Date.now();
-  let bucket = pushActionBuckets.get(key);
-  if (!bucket || now - bucket.start >= 60_000) {
-    if (pushActionBuckets.size >= 5000) {
-      for (const [k, b] of pushActionBuckets) {
-        if (now - b.start >= 60_000) pushActionBuckets.delete(k);
-      }
-      while (pushActionBuckets.size >= 5000) {
-        const oldest = pushActionBuckets.keys().next().value as string | undefined;
-        if (oldest === undefined) break;
-        pushActionBuckets.delete(oldest);
-      }
-    }
-    bucket = { start: now, count: 0 };
-    pushActionBuckets.set(key, bucket);
-  }
-  bucket.count += 1;
-  return bucket.count > limit;
-}
-
-function newRegistrationRateLimited(): boolean {
-  const now = Date.now();
-  if (now - newRegistrationBucket.start >= PUSH_NEW_REGISTRATION_WINDOW_MS) {
-    newRegistrationBucket = { start: now, count: 0 };
-  }
-  newRegistrationBucket.count += 1;
-  return newRegistrationBucket.count > PUSH_NEW_REGISTRATION_LIMIT;
-}
-
-/**
- * Authorize a push action on an existing subscription. Once an owner token
- * is bound, the token is required (endpoint alone is not enough). Legacy
- * rows with no token yet stay endpoint-authorized until their next subscribe
- * refresh binds one — documented backward compatibility, closed on the
- * client's next mount.
- */
-function pushAuthorized(sub: PushSubscriptionRow, ownerToken: string | undefined): boolean {
-  if (!sub.ownerTokenHash) return true;
-  return ownerTokenMatches(ownerToken, sub.ownerTokenHash);
-}
-
-// Push a stale-feed warning for each critical feed that has had no good
-// reading for FEED_STALE_MS. One event per feed and per outage (key includes
-// the last good time or the start of the failure).
-async function dispatchFeedHealthAlerts(ctx: Ctx): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.feedHealth);
-  const now = Date.now();
-  const stale = rows.filter((f) => {
-    if (f.critical !== 1) return false;
-    const ref = f.lastOkAt?.getTime() ?? f.failingSince?.getTime() ?? null;
-    return ref != null && now - ref > FEED_STALE_MS;
-  });
-  if (!stale.length) return;
-  const subs = await db.select().from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
-  const prefSubs = subs.filter((s) => prefsFromRow(s).feedHealth);
-  if (!prefSubs.length) return;
-  const targets = prefSubs.filter((s) => !isSnoozed(s, now));
-  if (!targets.length) return;
-  const keys = await ensureVapid(ctx);
-  for (const f of stale) {
-    const ref = f.lastOkAt?.getTime() ?? f.failingSince?.getTime() ?? now;
-    const eventKey = `feed:${f.key}:stale:${ref}`;
-    const claimId = await claimPushEvent(ctx, eventKey, `feed:${f.key}`, "feed_stale");
-    if (claimId == null) continue;
-    const mins = Math.max(1, Math.round((now - ref) / 60_000));
-    const reason = f.lastZeroReason ?? "Dependent factors show UNAVAILABLE and weight 0.";
-    const payloadBase: PushPayload = {
-      title: `Kronos · Feed stale: ${f.name}`,
-      body: `${f.name} has no good reading for ${mins} min. ${reason}`.slice(0, 300),
-      tag: eventKey,
+    const db = ctx.db<typeof schema>();
+    // All five tables share id/result/gradedAt columns; the cast is
+    // confined to this aggregate read (column names are identical).
+    type FpTable = typeof schema.windows;
+    const fp = async (table: FpTable) => {
+      const r = await db.select({
+        n: count(),
+        maxId: max(table.id),
+        graded: sql<number>`sum(case when ${table.result} is not null then 1 else 0 end)`,
+        maxGradedAt: max(table.gradedAt),
+      }).from(table);
+      const row = r[0];
+      const mg = row?.maxGradedAt;
+      return `${row?.n ?? 0}:${row?.maxId ?? 0}:${Number(row?.graded ?? 0)}:${mg instanceof Date ? mg.getTime() : mg ?? 0}`;
     };
-    const results = await deliverToTargets(ctx, targets, payloadBase, keys, "feed_stale");
-    await finishPushClaim(ctx, claimId, results);
-  }
-}
-
-export async function dispatchWindowAlerts(
-  ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null, justRecorded: boolean,
-): Promise<void> {
-  const m = snap.market;
-  if (!m) return;
-  const ticker = String(m.ticker);
-  const openMs = new Date(m.open_time).getTime();
-  const closeMs = new Date(m.close_time).getTime();
-  const now = Date.now();
-  // Alerts describe the live decision window: minute 5 through the close.
-  if (now - openMs < 5 * 60_000 || now >= closeMs) return;
-  const db = ctx.db<typeof schema>();
-  const subs = await db.select().from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
-  if (!subs.length) return;
-  const wants = (pref: keyof PushPrefs) => subs.some((s) => prefsFromRow(s)[pref]);
-  const logRows = await db.select().from(schema.pushAlertLog)
-    .where(eq(schema.pushAlertLog.ticker, ticker)).orderBy(schema.pushAlertLog.id);
-  // A "failed" claim is retryable: it must not count as already-alerted.
-  const loggedKinds = new Set(logRows.filter((r) => r.status !== "failed").map((r) => r.kind));
-  const pending: PendingAlert[] = [];
-
-  const recordedRow = wants("minute5") && !loggedKinds.has("call_lock")
-    ? (await db.select().from(schema.windows)
-      .where(eq(schema.windows.ticker, ticker)).limit(1))[0]
-    : undefined;
-  if ((justRecorded || recordedRow?.direction) && wants("minute5") && !loggedKinds.has("call_lock")) {
-    // Read the recorded row so the alert matches what was locked: the fill
-    // status, paper terms, quiet state, and point-in-time block come from the
-    // stored row, not a fresh decision. Recovery path: a failed claim, or a
-    // lock where every device was snoozed/muted (nothing claimed), alerts on
-    // a later dispatch inside the same window.
-    const row = recordedRow;
-    const side = (row?.direction ?? brain.direction) === "UP" ? "▲ UP" : "▼ DOWN";
-    const probDir = row?.probDir ?? brain.probDir;
-    let outcome: string;
-    if (row) {
-      const pit = pointInTimeSummaryOf(row.factorInputsJson);
-      const quiet = row.quiet == null ? brain.quiet.active : row.quiet === 1;
-      if (row.trade === 1 && row.askDir != null) {
-        const askPct = (row.askDir * 100).toFixed(1);
-        outcome = row.fillStatus === "PARTIAL"
-          ? `partial $${row.stake.toFixed(2)} paper fill at ${askPct}¢`
-          : `$${row.stake.toFixed(2)} paper trade at ${askPct}¢`;
-      } else if (pit && !pit.ok) {
-        outcome = "NO TRADE (input after lock)";
-      } else if (row.fillStatus === "THIN") {
-        outcome = "NO TRADE (thin book)";
-      } else if (row.fillStatus === "UNKNOWN") {
-        outcome = "NO TRADE (order book missing)";
-      } else if (row.fillStatus === "GATE_FAIL") {
-        outcome = "NO TRADE (fill price destroys net edge)";
-      } else if (quiet) {
-        outcome = "QUIET/WAIT — NO TRADE";
-      } else {
-        outcome = "NO TRADE";
-      }
-    } else {
-      const askDir = decisionAsk(m, brain.direction, snap.askLevels);
-      const dec = paperDecision(brain.probDir, askDir, brain.quiet, brain.coverage);
-      outcome = brain.quiet.active ? "QUIET/WAIT — NO TRADE" : "NO TRADE";
-      if (!brain.quiet.active && dec.trade && askDir != null) {
-        const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
-        const plan = planPaperFill(askDir, levels, 5, brain.probDir);
-        outcome = !plan.trade ? `NO TRADE (${plan.status === "UNKNOWN" ? "order book missing" : plan.status === "GATE_FAIL" ? "fill price destroys net edge" : "thin book"})`
-          : plan.status === "PARTIAL" ? `partial $${plan.stake.toFixed(2)} paper fill at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`
-            : `$${plan.stake.toFixed(2)} paper trade at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`;
-      }
-    }
-    pending.push({
-      kind: "call_lock", logKey: `${ticker}:call_lock`, pref: "minute5",
-      payload: {
-        title: "Kronos · Minute-5 call locked",
-        body: `${side} ${probDir.toFixed(1)}% · ${outcome}`,
-      },
-    });
-  }
-
-  const level = radar?.flip.level;
-  if (radar && (level === "High" || level === "Severe") && wants("flip")) {
-    const kind = `flip_${level.toLowerCase()}`;
-    if (!loggedKinds.has(kind)) {
-      const f = radar.flip;
-      const by11 = f.flipBy11Pct != null ? ` · ${f.flipBy11Pct.toFixed(1)}% by min 11` : "";
-      pending.push({
-        kind, logKey: `${ticker}:${kind}`, pref: "flip",
-        payload: {
-          title: `Kronos · Flip risk ${level.toUpperCase()}`,
-          body: `${f.leaderSide} leader · ${f.flipSettlePct.toFixed(1)}% flip by settlement${by11}`,
-        },
-      });
-    }
-  }
-
-  if (wants("quiet")) {
-    const quietRows = logRows.filter(
-      (r) => (r.kind === "quiet_on" || r.kind === "quiet_off") && r.status !== "failed",
-    );
-    const lastQuiet = quietRows[quietRows.length - 1]?.kind ?? null;
-    const nextKind = brain.quiet.active ? "quiet_on" : "quiet_off";
-    // Cap repeated Quiet Zone on/off alerts in one window (first on + first off).
-    if (quietRows.length < MAX_QUIET_TRANSITIONS && lastQuiet !== nextKind && !(lastQuiet == null && !brain.quiet.active)) {
-      const logKey = `${ticker}:quiet:${quietRows.length + 1}`;
-      if (brain.quiet.active) {
-        const labels = brain.quiet.reasons.map((r) => r.split(":")[0] ?? r.trim()).filter(Boolean).slice(0, 3).join(" + ");
-        pending.push({
-          kind: "quiet_on", logKey, pref: "quiet",
-          payload: {
-            title: "Kronos · Quiet Zone ON",
-            body: `QUIET/WAIT — confidence capped at ${brain.quiet.cap.toFixed(1)}, NO TRADE forced${labels ? ` · ${labels}` : ""}`,
-          },
-        });
-      } else {
-        pending.push({
-          kind: "quiet_off", logKey, pref: "quiet",
-          payload: {
-            title: "Kronos · Quiet Zone off",
-            body: `Quiet Zone cleared — live read ${brain.direction} ${brain.probDir.toFixed(1)}% is active again.`,
-          },
-        });
-      }
-    }
-  }
-
-  if (!pending.length) return;
-  const keys = await ensureVapid(ctx);
-  for (const alert of pending) {
-    // Targets first: if every interested device is snoozed/muted, do not
-    // claim — the event stays available for a later dispatch.
-    const targets = subs.filter((s) => prefsFromRow(s)[alert.pref] && !isSnoozed(s, now) && !isMutedFor(s, ticker));
-    if (!targets.length) continue;
-    const claimId = await claimPushEvent(ctx, alert.logKey, ticker, alert.kind);
-    if (claimId == null) continue;
-    // One tag per event: a later alert must never silently replace an earlier
-    // one (High -> Severe, Quiet on -> off).
-    const results = await deliverToTargets(ctx, targets, { ...alert.payload, tag: alert.logKey }, keys, alert.kind);
-    await finishPushClaim(ctx, claimId, results);
-  }
-}
-
-// Settlement alerts for locked $5 paper trades. Uses the same subscriptions,
-// VAPID setup, Web Push sender, and push_alert_log dedupe as window alerts.
-// Event key is <ticker>:trade_settled, so a ticker can alert only once even
-// when getState and the lock timer race to grade the same row.
-async function dispatchPaperSettlementAlert(ctx: Ctx, trade: {
-  ticker: string; direction: string | null; pnl: number; result: "UP" | "DOWN"; correct: number;
-}): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const subs = await db.select().from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
-  const prefTargets = subs.filter((s) => prefsFromRow(s).tradeSettled);
-  if (!prefTargets.length) return;
-  const now = Date.now();
-  const targets = prefTargets.filter((s) => !isSnoozed(s, now) && !isMutedFor(s, trade.ticker));
-  if (!targets.length) return;
-  const keys = await ensureVapid(ctx);
-  const eventKey = `${trade.ticker}:trade_settled`;
-  const claimId = await claimPushEvent(ctx, eventKey, trade.ticker, "trade_settled");
-  if (claimId == null) return;
-  const pnlAbs = Math.abs(trade.pnl).toFixed(2);
-  const pnlText = trade.pnl >= 0 ? `+$${pnlAbs}` : `−$${pnlAbs}`;
-  const outcome = trade.correct === 1 ? "RIGHT" : "WRONG";
-  const call = trade.direction ?? "—";
-  const payloadBase: PushPayload = {
-    title: "Kronos · Paper trade settled",
-    body: `Result ${trade.result} · call ${call} ${outcome} · P&L ${pnlText}`,
-    tag: eventKey,
-  };
-  const results = await deliverToTargets(ctx, targets, payloadBase, keys, "trade_settled");
-  await finishPushClaim(ctx, claimId, results);
-}
-
-/**
- * Retry settlement alerts whose claim ended "failed" (total delivery
- * failure at grade time). Rebuilds the payload from the graded window row;
- * snoozed/muted devices do not consume the claim. Bounded per sweep.
- */
-async function retryFailedSettlementAlerts(ctx: Ctx): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const failed = await db.select().from(schema.pushAlertLog)
-    .where(and(eq(schema.pushAlertLog.kind, "trade_settled"), eq(schema.pushAlertLog.status, "failed")))
-    .limit(10);
-  for (const claim of failed) {
-    const w = (await db.select().from(schema.windows)
-      .where(eq(schema.windows.ticker, claim.ticker)).limit(1))[0];
-    if (!w || w.trade !== 1 || w.pnl == null || (w.result !== "UP" && w.result !== "DOWN")) {
-      // Nothing deliverable remains; close the claim so it stops retrying.
-      await db.update(schema.pushAlertLog).set({ status: "sent" })
-        .where(eq(schema.pushAlertLog.id, claim.id)).catch(() => undefined);
-      continue;
-    }
-    await dispatchPaperSettlementAlert(ctx, {
-      ticker: w.ticker, direction: w.direction, pnl: w.pnl, result: w.result, correct: w.correct ?? 0,
-    });
-  }
-}
-
-// Fix 3: automated M10 review flag, recomputed from the shadow log after
-// grading on every scheduler tick and every state build. Flag only —
-// weight stays 0, nothing auto-promotes.
-async function m10ReviewFlag(ctx: Ctx): Promise<{ reviewDue: boolean; pairedN: number }> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select({
-    result: schema.methodologyShadowLog.result,
-    direction: schema.methodologyShadowLog.direction,
-    shadowProbUp: schema.methodologyShadowLog.shadowProbUp,
-    brainProbUp: schema.methodologyShadowLog.brainProbUp,
-    marketMidUp: schema.methodologyShadowLog.marketMidUp,
-    detailJson: schema.methodologyShadowLog.detailJson,
-  }).from(schema.methodologyShadowLog)
-    .where(eq(schema.methodologyShadowLog.kind, "m10-signs"))
-    .catch(() => [] as never[]);
-  const packet = buildM10ReviewPacket(rows.map((r) => ({
-    result: r.result, shadowProbUp: r.shadowProbUp, brainProbUp: r.brainProbUp,
-    marketMidUp: r.marketMidUp, direction: r.direction,
-    shadowAskDir: (() => {
-      try {
-        const d = JSON.parse(r.detailJson ?? "{}") as { shadowAskDir?: unknown };
-        return typeof d.shadowAskDir === "number" ? d.shadowAskDir : null;
-      } catch { return null; }
-    })(),
-  })));
-  return { reviewDue: packet.reviewDue, pairedN: packet.pairedN };
-}
-
-const recordMinute5Flights = new WeakMap<object, Promise<{
-  note: string; graded: number; voided: number; missed: number;
-  direction: string | null; probDir: number | null; errors: string[];
-  m10ReviewDue: boolean; m10PairedN: number;
-}>>();
-async function recordMinute5Inner(
-  ctx: Ctx, args: { dispatchAlerts?: boolean; intervalMs?: number },
-) {
-  const intervalMs = args.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
-  try {
-    const fetchStartedAt = Date.now();
-    const [snap, slow] = await Promise.all([
-      fetchSnapshot(true),
-      fetchSlow().catch(() => null),
+    const parts = await Promise.all([
+      fp(schema.windows),
+      fp(schema.quietZoneLog as unknown as FpTable),
+      fp(schema.radarShadowLog as unknown as FpTable),
+      fp(schema.tauLensLog as unknown as FpTable),
+      fp(schema.coverageShadowLog as unknown as FpTable),
+      fp(schema.factor16ShadowLog as unknown as FpTable),
+      fp(schema.factor4CoverageShadowLog as unknown as FpTable),
+      fp(schema.settlementShadowLog as unknown as FpTable),
+      fp(schema.signcheckShadowLog as unknown as FpTable),
     ]);
-    const fetchMs = Math.max(0, Date.now() - fetchStartedAt);
-    // H13: substep failures are collected, returned, and recorded on
-    // the scheduler heartbeat — a tick with failures is not "ok".
-    const errors: string[] = [];
-    const op = async <T,>(label: string, run: () => Promise<T>, fallback: T): Promise<T> => {
-      try { return await run(); } catch (e) {
-        const msg = `${label}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 240);
-        errors.push(msg);
-        console.error(`[kronos] ${msg}`);
-        return fallback;
-      }
-    };
-    const hist = await op("storeSnapshot", () => storeSnapshot(ctx, snap),
-      { prevImbalance: null, points: [] as BookPoint[] });
-    const brain = computeBrain(snap, hist, slow);
-    const radar = brain ? radarFor(snap, brain, []) : null;
-    const missed = await op("markMissedWindows", () => markMissedWindows(ctx, snap), 0);
-    const note = brain
-      ? await op("maybeRecord", () => maybeRecord(ctx, snap, brain, fetchMs), "record-error")
-      : "no-brain";
-    if (brain) await op("ensureQuietLog", () => ensureQuietLog(ctx, snap, brain), undefined);
-    if (brain && radar) await op("ensureRadarLog", () => ensureRadarLog(ctx, snap, brain, radar), undefined);
-    if (brain && radar) await op("ensureTauLog", () => ensureTauLog(ctx, snap, brain, radar), undefined);
-    if (brain) await op("ensureMethodologyShadowLog", () => ensureMethodologyShadowLog(ctx, snap, brain), undefined);
-    await op("observeQuietCounters", () => observeQuietCounters(ctx, snap, brain), undefined);
-    if (brain && args.dispatchAlerts !== false) {
-      await op("dispatchWindowAlerts",
-        () => dispatchWindowAlerts(ctx, snap, brain, radar, note === "recorded-minute-5" || note === "recorded-late"),
-        undefined);
-    }
-    const gradeResult = await op("gradePending",
-      () => gradePending(ctx, { dispatchAlerts: args.dispatchAlerts !== false }),
-      { graded: 0, voided: 0 });
-    const graded = gradeResult.graded;
-    const voided = gradeResult.voided;
-    await op("gradeQuietLog", () => gradeQuietLog(ctx), 0);
-    await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
-    await op("gradeTauLog", () => gradeTauLog(ctx), 0);
-    await op("gradeMethodologyShadowLog", () => gradeMethodologyShadowLog(ctx), 0);
-    const m10 = await op("m10ReviewFlag", () => m10ReviewFlag(ctx), { reviewDue: false, pairedN: 0 });
-    await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow, args.dispatchAlerts !== false), undefined);
-    await noteSchedulerTick(ctx, {
-      ok: errors.length === 0, note, ticker: snap.market?.ticker ?? null, intervalMs,
-      error: errors.length ? errors.join("; ").slice(0, 300) : null,
-    }).catch(() => undefined);
-    ctx.invalidateQueries();
-    return { note, graded, voided, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null, errors, m10ReviewDue: m10.reviewDue, m10PairedN: m10.pairedN };
-  } catch (error) {
-    await noteSchedulerTick(ctx, {
-      ok: false, intervalMs, error: error instanceof Error ? error.message : String(error),
-    }).catch(() => undefined);
-    throw error;
+    return parts.join("|");
+  } catch (err) {
+    logErr("aggregate fingerprint", err);
+    return null;
   }
 }
+
+let aggregateCache: {
+  fingerprint: string;
+  rows: WindowRows;
+  quietRows: QuietRows;
+  sections: AggregateSections;
+} | null = null;
+
+async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
+  const health: string[] = [];
+  const noteFailure = (scope: string, label: string) => (err: unknown) => {
+    logErr(scope, err);
+    if (!health.includes(label)) health.push(label);
+  };
+  // Fingerprint read runs beside the feed fetches (Batch 3): it is
+  // independent of the snapshot and decides whether the aggregate
+  // row sets below can come from cache.
+  const [snap, slow, fingerprintAtStart] = await Promise.all([
+    fetchSnapshot(),
+    fetchSlow().catch((err) => { logErr("slow proxy refresh", err); return null; }),
+    aggregateFingerprint(ctx),
+  ]);
+  const hist = await storeSnapshot(ctx, snap).catch((err) => {
+    noteFailure("book snapshot store", "book snapshot store failed")(err);
+    return { prevImbalance: null, prevImbalanceAgeSec: null, points: [] as BookPoint[], shadowPrior: null, currentSnapshotId: null };
+  });
+  // A malformed feed shape degrades to brain-unavailable, never a 500
+  // for the whole state (K-BUG-15). Factor math itself is untouched.
+  let brain29: Brain | null = null;
+  try {
+    brain29 = computeBrain(snap, hist, slow);
+  } catch (err) {
+    logErr("brain compute", err);
+    health.push("brain compute failed on this refresh — call unavailable, nothing guessed");
+  }
+  // Record-before-grade (K-BUG-08 reorder, owner-approved Batch A
+  // 2026-12-27): opportunistic grading runs only after the minute-5
+  // recording + shadow ensures below, so a Kalshi settlement lag or
+  // outage can never delay recording into late/missed. (The bounded/
+  // deduped grader queries were the earlier K-BUG-08-safe half.)
+  // Cumulative prospective stats (100 interim / 200 primary checkpoints
+  // must not roll off): fetch well past 200, slice only for display.
+  // Aggregate row sets (Batch 3): on a fingerprint match the cached
+  // rows are exactly what a re-read would return (see
+  // aggregateFingerprint), so the bias cohort below is identical
+  // without hauling 4,000 rows. On a miss both capped reads run in
+  // parallel (they are independent).
+  let rows: WindowRows;
+  let quietRows: QuietRows;
+  if (aggregateCache && fingerprintAtStart != null
+    && aggregateCache.fingerprint === fingerprintAtStart) {
+    rows = aggregateCache.rows;
+    quietRows = aggregateCache.quietRows;
+  } else {
+    [rows, quietRows] = await Promise.all([
+      loadWindowRows(ctx)
+        .catch((err) => { noteFailure("ledger read", "record read failed — ledger below may be incomplete")(err); return [] as WindowRows; }),
+      loadQuietRows(ctx)
+        .catch((err) => { noteFailure("quiet log read", "quiet shadow log read failed")(err); return [] as QuietRows; }),
+    ]);
+  }
+  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
+  // The 29-factor brain IS the call. Radar is computed from that read
+  // (flip leader = brain direction) as shadow/display weight 0 only;
+  // recording/quiet/radar logs all use the brain directly.
+  const brain = brain29;
+  let radar: Radar | null = null;
+  if (brain) {
+    try {
+      radar = radarFor(snap, brain, biasCohort(rows, quietByTicker));
+    } catch (err) {
+      logErr("radar compute", err);
+      health.push("radar shadow compute failed — 29-factor call unaffected");
+    }
+  }
+  const quietCounters = await updateQuietCounters(ctx, snap, brain)
+    .catch((err) => { noteFailure("quiet counters", "server Quiet counters update failed")(err); return null; });
+  if (brain) await maybeRecord(ctx, snap, brain, slow).catch((err) => {
+    noteFailure("minute-5 record", "minute-5 recording failed — this window may be missed")(err);
+    // Batch 1: if this window ends with no row, reconciliation stores
+    // this observed failure as the missed reason (existing-row check
+    // there prevents a missed row if the call did record).
+    if (snap.market?.ticker) rememberMissedReason(snap.market.ticker,
+      "Recording unavailable: minute-5 recording failed — no call recorded");
+    return "record-error";
+  });
+  else if (snap.market) {
+    // No brain (e.g. no fresh constituent) at eligibility end: missed
+    // row with reason, never a guessed call (K-BUG-03/04).
+    await ensureMissedRow(ctx, snap,
+      `Recording unavailable: no live brain — ${snap.errors.join("; ") || "live feeds unavailable"}`)
+      .catch(noteFailure("missed row write", "missed-row write failed"));
+  }
+  if (brain) await ensureQuietLog(ctx, snap, brain).catch(noteFailure("quiet log write", "quiet shadow log write failed"));
+  if (brain && radar) await ensureRadarLog(ctx, snap, brain, radar).catch(noteFailure("radar log write", "radar shadow log write failed"));
+  if (brain && radar) await ensureTauLog(ctx, snap, brain, radar).catch(noteFailure("tau log write", "tau shadow log write failed"));
+  // Batch 1 missed denominator: reconcile settled windows with no row
+  // as missed (observed Kalshi markets only) before grading/re-read,
+  // so this pass already shows the complete denominator.
+  await reconcileMissedWindows(ctx, snap)
+    .catch((err) => { noteFailure("missed reconciliation", "missed-window reconciliation failed — denominator may lag")(err); return 0; });
+  // All opportunistic grading after recording (K-BUG-08 reorder).
+  await gradePending(ctx).catch((err) => { noteFailure("grade pending", "grading failed — record may lag")(err); return 0; });
+  await gradeQuietLog(ctx).catch((err) => { noteFailure("grade quiet log", "quiet shadow grading failed")(err); return 0; });
+  await gradeRadarLog(ctx).catch((err) => { noteFailure("grade radar log", "radar shadow grading failed")(err); return 0; });
+  await gradeTauLog(ctx).catch((err) => { noteFailure("grade tau log", "tau shadow grading failed")(err); return 0; });
+  await gradeCoverageShadowLog(ctx).catch((err) => { noteFailure("grade coverage shadow log", "coverage shadow grading failed")(err); return 0; });
+  await gradeFactor16ShadowLog(ctx).catch((err) => { noteFailure("grade factor16 shadow log", "factor16 shadow grading failed")(err); return 0; });
+  await gradeFactor4CoverageShadowLog(ctx).catch((err) => { noteFailure("grade factor4 coverage shadow log", "factor4 coverage shadow grading failed")(err); return 0; });
+  await gradeSettlementShadowLog(ctx).catch((err) => { noteFailure("grade settlement shadow log", "settlement shadow grading failed")(err); return 0; });
+  await gradeSigncheckShadowLog(ctx).catch((err) => { noteFailure("grade signcheck shadow log", "signcheck shadow grading failed")(err); return 0; });
+  // Aggregate sections (Batch 3): re-fingerprint after the
+  // record/grade pass. A match means nothing the sections read has
+  // changed, so the cached sections are served verbatim — identical
+  // record/ledger/shadow aggregates with no 16k-row re-read. Any
+  // write above (record, missed, shadow ensure, grade) changes the
+  // fingerprint and this pass re-reads (independent capped reads in
+  // parallel) and recomputes exactly as before, then re-caches.
+  // A failed read never poisons the cache.
+  const fingerprintAfter = await aggregateFingerprint(ctx);
+  let sections: AggregateSections;
+  if (aggregateCache && fingerprintAfter != null
+    && aggregateCache.fingerprint === fingerprintAfter) {
+    rows = aggregateCache.rows;
+    quietRows = aggregateCache.quietRows;
+    sections = aggregateCache.sections;
+  } else {
+    let aggReadFailed = false;
+    const aggCatch = <T,>(scope: string, label: string, fallback: T) => (err: unknown): T => {
+      aggReadFailed = true;
+      noteFailure(scope, label)(err);
+      return fallback;
+    };
+    const [freshRows, freshQuiet, radarRowsAll, tauRows, coverageRowsAll, factor16RowsAll, factor4RowsAll, settlementRowsAll, signcheckRowsAll] = await Promise.all([
+      loadWindowRows(ctx).catch(aggCatch("ledger re-read", "record re-read failed — ledger may lag one refresh", rows)),
+      loadQuietRows(ctx).catch(aggCatch("quiet log re-read", "quiet shadow log re-read failed", quietRows)),
+      loadRadarAggRows(ctx).catch(aggCatch("radar log read", "radar shadow log read failed", [] as RadarAggRows)),
+      loadTauAggRows(ctx).catch(aggCatch("tau log read", "tau shadow log read failed", [] as TauAggRows)),
+      loadCoverageAggRows(ctx).catch(aggCatch("coverage shadow log read", "coverage shadow log read failed", [] as CoverageAggRows)),
+      loadFactor16AggRows(ctx).catch(aggCatch("factor16 shadow log read", "factor16 shadow log read failed", [] as Batch4AggRows)),
+      loadFactor4AggRows(ctx).catch(aggCatch("factor4 coverage shadow log read", "factor4 coverage shadow log read failed", [] as Batch4AggRows)),
+      loadSettlementAggRows(ctx).catch(aggCatch("settlement shadow log read", "settlement shadow log read failed", [] as Batch4AggRows)),
+      loadSigncheckAggRows(ctx).catch(aggCatch("signcheck shadow log read", "signcheck shadow log read failed", [] as Batch4AggRows)),
+    ]);
+    rows = freshRows;
+    quietRows = freshQuiet;
+    sections = computeAggregateSections(rows, quietRows, radarRowsAll, tauRows, coverageRowsAll, factor16RowsAll, factor4RowsAll, settlementRowsAll, signcheckRowsAll);
+    if (fingerprintAfter != null && !aggReadFailed) {
+      aggregateCache = { fingerprint: fingerprintAfter, rows, quietRows, sections };
+    }
+  }
+  const m = snap.market;
+  const currentRow = m ? rows.find((r) => r.ticker === m.ticker) : undefined;
+  const askDirRaw = brain && m
+    ? posOrNull(brain.direction === "UP" ? m.yes_ask_dollars : m.no_ask_dollars)
+    : null;
+  const askDir = askDirRaw != null && askDirRaw < 1 ? askDirRaw : null;
+  // Batch 2 freshness gate for the displayed verdict; snapshot age
+  // is re-measured at send time in the response below so the client
+  // can add receipt elapsed and gate on true age at receipt.
+  const gate = freshnessGate(snap, slow, brain, Date.now());
+  const dec = brain ? paperDecision(brain.probDir, askDir, brain.quiet, gate, askLevelsFor(snap, brain.direction)) : null;
+  const currentMissed = currentRow?.status === "missed" ? currentRow : undefined;
+
+  return {
+    ok: !!brain,
+    error: brain
+      ? (snap.errors.length ? snap.errors.join("; ") : null)
+      : (snap.errors.length ? snap.errors.join("; ") : "Live feeds unavailable right now — retry refresh."),
+    health: health.length ? health.join("; ") : null,
+    fetchedAt: new Date(snap.at).toISOString(),
+    window: m ? {
+      ticker: m.ticker,
+      openTime: new Date(m.open_time).toISOString(),
+      closeTime: new Date(m.close_time).toISOString(),
+      floorStrike: posOrNull(m.floor_strike) ?? 0,
+      yesAsk: posOrNull(m.yes_ask_dollars),
+      noAsk: posOrNull(m.no_ask_dollars),
+      yesBid: posOrNull(m.yes_bid_dollars),
+      noBid: posOrNull(m.no_bid_dollars),
+    } : null,
+    spot: snap.spot || null,
+    spots: snap.spots,
+    chart: snap.candles.filter((c) => isFinite(c.t) && c.t > 0 && isFinite(c.close)).slice(-45)
+      .map((c) => ({ t: new Date(c.t).toISOString(), close: c.close })),
+    brain: brain ? {
+      direction: brain.direction, probUp: brain.probUp, probDir: brain.probDir,
+      flipRisk: brain.flipRisk, buyersPct: brain.buyersPct, sellersPct: brain.sellersPct,
+      availableCount: brain.availableCount, staleWarning: brain.staleWarning,
+      uncappedProbUp: brain.uncappedProbUp, uncappedProbDir: brain.uncappedProbDir,
+      uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet,
+      version: brain.version, versionLabel: brain.versionLabel,
+      quality: brain.quality,
+      coverageShadow: brain.coverageShadow ? {
+        probUp: brain.coverageShadow.probUp,
+        cappedProbUp: brain.coverageShadow.cappedProbUp,
+        direction: brain.coverageShadow.direction,
+        probDir: brain.coverageShadow.probDir,
+        coveragePct: Math.round(brain.coverageShadow.coverage * 1000) / 10,
+        availableNonF1Weight: brain.coverageShadow.availableNonF1Weight,
+        totalNonF1Weight: brain.coverageShadow.totalNonF1Weight,
+        adjScore: Math.round(brain.coverageShadow.adjScore * 10000) / 10000,
+        scaledAdjScore: Math.round(brain.coverageShadow.scaledAdjScore * 10000) / 10000,
+      } : null,
+      factor16Shadow: {
+        available: brain.factor16Shadow.available,
+        unavailableReason: brain.factor16Shadow.unavailableReason,
+        probUp: brain.factor16Shadow.probUp,
+        cappedProbUp: brain.factor16Shadow.cappedProbUp,
+        direction: brain.factor16Shadow.direction,
+        probDir: brain.factor16Shadow.probDir,
+        coveragePct: Math.round(brain.factor16Shadow.coverage * 1000) / 10,
+        availableNonF1Weight: brain.factor16Shadow.availableNonF1Weight,
+        totalNonF1Weight: brain.factor16Shadow.totalNonF1Weight,
+        adjScore: Math.round(brain.factor16Shadow.adjScore * 10000) / 10000,
+        shadowAdjScore: brain.factor16Shadow.shadowAdjScore == null ? null
+          : Math.round(brain.factor16Shadow.shadowAdjScore * 10000) / 10000,
+        factor16Score: brain.factor16Shadow.factor16Score,
+        factor16Available: brain.factor16Shadow.factor16Available,
+      },
+      factor4CoverageShadow: {
+        available: brain.factor4CoverageShadow.available,
+        unavailableReason: brain.factor4CoverageShadow.unavailableReason,
+        probUp: brain.factor4CoverageShadow.probUp,
+        cappedProbUp: brain.factor4CoverageShadow.cappedProbUp,
+        direction: brain.factor4CoverageShadow.direction,
+        probDir: brain.factor4CoverageShadow.probDir,
+        coveragePct: Math.round(brain.factor4CoverageShadow.coverage * 1000) / 10,
+        availableNonF1Weight: brain.factor4CoverageShadow.availableNonF1Weight,
+        totalNonF1Weight: brain.factor4CoverageShadow.totalNonF1Weight,
+        adjScore: Math.round(brain.factor4CoverageShadow.adjScore * 10000) / 10000,
+        shadowAdjScore: brain.factor4CoverageShadow.shadowAdjScore == null ? null
+          : Math.round(brain.factor4CoverageShadow.shadowAdjScore * 10000) / 10000,
+        factor4LiveScore: brain.factor4CoverageShadow.factor4LiveScore,
+        factor4ShadowScore: brain.factor4CoverageShadow.factor4ShadowScore,
+        factor4Available: brain.factor4CoverageShadow.factor4Available,
+        priorSnapshotId: brain.factor4CoverageShadow.priorSnapshotId,
+        priorSnapshotAgeSec: brain.factor4CoverageShadow.priorSnapshotAgeSec,
+        shadowAvailableBaseWeight: brain.factor4CoverageShadow.shadowAvailableBaseWeight,
+        coverageFloor: brain.factor4CoverageShadow.coverageFloor,
+      },
+      settlementShadow: {
+        available: brain.settlementShadow.available,
+        unavailableReason: brain.settlementShadow.unavailableReason,
+        probUp: brain.settlementShadow.probUp,
+        cappedProbUp: brain.settlementShadow.cappedProbUp,
+        direction: brain.settlementShadow.direction,
+        probDir: brain.settlementShadow.probDir,
+        coveragePct: Math.round(brain.settlementShadow.coverage * 1000) / 10,
+        forecastAvg: brain.settlementShadow.forecastAvg,
+        tauEffSec: brain.settlementShadow.tauEffSec,
+        sigmaAvgPct: brain.settlementShadow.sigmaAvgPct,
+        driftPctMin: brain.settlementShadow.driftPctMin,
+        lockedPrintsEst: brain.settlementShadow.lockedPrintsEst,
+        lockedAvgEst: brain.settlementShadow.lockedAvgEst,
+        spreadUsd: brain.settlementShadow.spreadUsd,
+      },
+      signcheckShadow: {
+        available: brain.signcheckShadow.available,
+        unavailableReason: brain.signcheckShadow.unavailableReason,
+        probUp: brain.signcheckShadow.probUp,
+        cappedProbUp: brain.signcheckShadow.cappedProbUp,
+        direction: brain.signcheckShadow.direction,
+        probDir: brain.signcheckShadow.probDir,
+        coveragePct: Math.round(brain.signcheckShadow.coverage * 1000) / 10,
+        liveBuyersPct: brain.signcheckShadow.liveBuyersPct,
+        correctedBuyersPct: brain.signcheckShadow.correctedBuyersPct,
+        corrections: brain.signcheckShadow.corrections,
+        rssToneLive: brain.signcheckShadow.rssToneLive,
+        rssToneCorrected: brain.signcheckShadow.rssToneCorrected,
+      },
+      hmmUnderflow: brain.hmmUnderflow,
+      factors: brain.factors,
+    } : null,
+    decision: dec ? {
+      trade: dec.trade, edge: dec.edge, edgeBasis: dec.edgeBasis, stake: dec.stake,
+      reason: dec.reason, askDir: dec.askDir, contracts: dec.contracts, fee: dec.fee,
+      avgAsk: dec.avgAsk, levelsUsed: dec.levelsUsed, fillLabel: dec.fillLabel,
+      bookLevels: brain ? (askLevelsFor(snap, brain.direction) ?? []).slice(0, 20) : [],
+    } : null,
+    quietCounters: quietCounters ?? await readQuietCounters(ctx, m?.ticker ?? null).catch(() => null),
+    // Batch 2: gate state + snapshot age at send. The client adds
+    // time since receipt (dataUpdatedAt) to snapshotAgeSec — true
+    // age at receipt with no phone/server clock-skew term.
+    freshness: {
+      ...gate,
+      snapshotAgeSec: Math.round(Math.max(0, (Date.now() - snap.at) / 1000) * 10) / 10,
+    },
+    recorded: currentRow && currentRow.status !== "missed" ? {
+      direction: currentRow.direction, probDir: currentRow.probDir,
+      recordMinute: currentRow.recordMinute, late: currentRow.late === 1, trade: currentRow.trade === 1,
+      brainVersion: currentRow.brainVersion ?? null,
+    } : null,
+    missed: currentMissed ? { reason: currentMissed.missedReason ?? "Recording unavailable — data-quality floor not met" } : null,
+    record: sections.record,
+    ledger: sections.ledger,
+    quietLog: sections.quietLog,
+    radar,
+    radarLog: sections.radarLog,
+    coverageLog: sections.coverageLog,
+    factor16Log: sections.factor16Log,
+    factor4Log: sections.factor4Log,
+    settlementLog: sections.settlementLog,
+    signcheckLog: sections.signcheckLog,
+  };
+}
+
+// Single-flight state builds (Batch 3): concurrent getState polls
+// share one build — one snapshot fetch, one brain/radar compute, one
+// record/grade pass — instead of N duplicate builds stampeding feeds
+// and the DB. Joiners receive the build they joined (snapshot age is
+// still measured from snap.at at send, so the Batch 2 freshness gate
+// and client receipt-age math are unchanged); nothing is cached past
+// settle, so the next poll builds fresh. recordMinute5 stays a
+// separate forced-snapshot path, as before.
+const stateBuildInFlight = new Map<string, Promise<z.infer<typeof stateResponse>>>();
+async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
+  return coalesce(stateBuildInFlight, "state", () => buildStateInner(ctx));
+}
+
+// Test hooks (pure functions only; not actions, no DB/feed access).
+export const __test = { coalesce, computeAggregateSections, radarFor, numOrNull, posOrNull, isCurrentMarket, computeBrain, returns, marketMidUp, paperDecision, paperFillLevels, freshnessGate, FRESHNESS_GATE, SIGMA1M_MAX, RECORDING_FLOOR, TOTAL_BASE_WEIGHT, TOTAL_NON_F1_WEIGHT, COVERAGE_SHADOW_VERSION, FACTOR16_SHADOW_VERSION, FACTOR4_COVERAGE_SHADOW_VERSION, FACTOR4_COVERAGE_FLOOR, FACTOR4_PRIOR_MIN_AGE_SEC, FACTOR4_PRIOR_MAX_AGE_SEC, QUIET_SHADOW_VERSION, RADAR_SHADOW_VERSION, SETTLEMENT_SHADOW_VERSION, SIGNCHECK_SHADOW_VERSION, TAU_SHADOW_VERSION, QUIET_COUNTER_VERSION, BRAIN_VERSION, exactDirection, displayHalfUp1, brierMean, BRIER_DEFINITION, quietCounterTransition, quietCounterBucket, signcheckReview, M10_REVIEW_THRESHOLD, PRIOR_BRAIN_VERSION, newsWordHit, observedMarket, marketAsks, askPricingCounts };
 
 export const Actions = {
+  // Owner-only read-only audit export (2026-12-27). SELECT-only, isolated in
+  // exportReadOnly.ts; never wired into the UI or any cron. Removal restores
+  // the prior action list exactly (no schema/data change).
   exportReadOnly,
+
   getState: defineAction({
-    description: "Returns Kronos's live window, original 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; radar shadow weight 0), minute-5 call state, $5 paper decision, record totals, and recent ledger rows (latest 25, current window included) with settlement proof fields; full history is paged through getHistory. Records the minute-5 call and grades settled windows opportunistically.",
+    description: "Returns Kronos's live window and Methodology A era 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; HMM chop unavailable fails Quiet closed to WAIT, cap 58; exact-compare direction, display half-up; radar, coverage, Batch 4, settlement-shaped M9 and sign-correction M10 shadows weight 0), server-canonical Quiet counters, data-quality/recording-floor state, minute-5 call state, $5 paper decision (integer contracts, fees rounded up per walked book level), lifetime record/aggregates with era boundary and ledger; records the minute-5 call only when the data-quality floor passes, reconciles observed settled windows with no row as missed (never invented), shadow aggregates count only the current shadow-definition version, headline Record pools the entire record since creation with era breakdowns separate, and grades settled windows opportunistically on official yes/no only. Paper only, no orders.",
     request: z.object({}),
     response: stateResponse,
     async handler(ctx) {
@@ -4481,256 +4996,91 @@ export const Actions = {
     },
   }),
 
-  getHistory: defineAction({
-    description: "Returns one page of the full Kronos window history (newest first) with server-side filters (status, result, paper trade, flag including over-grace, date range, ticker search), totals across all history and matching filters, audit summary over all rows, lock timing summary over the matching rows, and filtered record totals including over-grace count. Pages are limited to 100 rows and use cursor+snapshot pagination (nextCursor/snapshotMaxId) so concurrent recordings cannot duplicate or skip rows; no live feed fetch.",
-    request: historyRequest,
-    response: historyResponse,
-    async handler(ctx, args) {
-      return buildHistory(ctx, args);
-    },
-  }),
-
   recordMinute5: defineAction({
-    description: "Scheduled lock/grade job: records Kronos's original 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; QUIET/WAIT caps confidence at 58.0 and forces NO TRADE) for the current BTC 15-minute window, marks missed settled windows, grades any settled windows, and records a scheduler heartbeat. The standalone server runs this itself on a minute-aligned timer. Paper only, no orders.",
-    request: z.object({
-      dispatchAlerts: z.boolean().optional(),
-      intervalMs: z.number().int().min(0).max(3_600_000).optional(),
-    }),
-    response: z.object({ note: z.string(), graded: z.number(), voided: z.number(), missed: z.number(), direction: z.string().nullable(), probDir: z.number().nullable(), errors: z.array(z.string()), m10ReviewDue: z.boolean(), m10PairedN: z.number() }),
-    async handler(ctx, args) {
-      // H3: concurrent scheduler/poll ticks join one lock/grade pass.
-      return singleFlight(recordMinute5Flights, ctx.db<typeof schema>(),
-        () => recordMinute5Inner(ctx, args));
-    }
-  }),
-
-  getPushKey: defineAction({
-    description: "Returns the Space's Web Push (VAPID) public key for enabling device alerts. Creates the key pair once and stores it in the Space database.",
+    description: "Scheduled minute-5 job: records Kronos's Methodology A era 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; QUIET/WAIT caps confidence at 58.0 and forces NO TRADE; HMM chop unavailable fails Quiet closed; exact-compare direction) for the current BTC 15-minute window only when the data-quality floor passes (below floor: no call recorded and no shadow rows, missed row with reason at eligibility end; settled windows with no row reconcile as missed from Kalshi's settled list, never invented), updates server-canonical Quiet counters, logs the weight-0 coverage, Batch 4, settlement-shaped M9, and sign-correction M10 shadows for recorded windows (unavailable shadows stored with reason, never invented), and grades any settled windows/shadow rows on official yes/no only. Paper only, no orders.",
     request: z.object({}),
-    response: z.object({ publicKey: z.string() }),
+    response: z.object({ note: z.string(), graded: z.number(), direction: z.string().nullable(), probDir: z.number().nullable(), health: z.string().nullable() }),
     async handler(ctx) {
-      const keys = await ensureVapid(ctx);
-      return { publicKey: keys.publicKey };
-    },
-  }),
-
-  subscribePush: defineAction({
-    description: "Registers or refreshes this device's Web Push alert subscription (endpoint, encryption keys, app URL, icon) and returns its alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades, stale-feed warnings), snooze/mute state, last delivery result, and the per-device owner token. The owner token is issued at registration (store it on the device; only its hash is kept server-side) and is required for prefs/snooze/mute/test/unsubscribe once bound. Legacy subscriptions without a token bind one on refresh when the presented keys match the stored keys.",
-    request: z.object({
-      endpoint: z.string().max(2000), p256dh: z.string().max(200), auth: z.string().max(100),
-      openUrl: z.string().max(1000).optional(), iconUrl: z.string().max(1000).optional(),
-      prefs: pushPrefsSchema.optional(),
-      ownerToken: z.string().max(200).optional(),
-    }),
-    response: z.object({
-      ok: z.boolean(), prefs: pushPrefsSchema, status: pushStatusSchema.nullable(),
-      ownerToken: z.string().nullable(),
-    }),
-    async handler(ctx, args) {
-      const endpoint = validPushEndpoint(args.endpoint);
-      const openUrl = safeHttpUrl(args.openUrl) ?? "";
-      const iconUrl = safeHttpUrl(args.iconUrl);
-      const fallbackPrefs: PushPrefs = args.prefs ?? { minute5: true, flip: true, quiet: true, tradeSettled: true, feedHealth: true };
-      const denied = { ok: false, prefs: fallbackPrefs, status: null, ownerToken: null };
-      if (!endpoint || !validPushKeys(args.p256dh, args.auth)) return denied;
-      if (pushActionRateLimited("subscribePush", endpoint)) return denied;
-      const db = ctx.db<typeof schema>();
-      await ensureVapid(ctx);
-      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      let existing = await selectExisting();
-      if (!existing) {
-        if (newRegistrationRateLimited()) return denied;
-        const ownerToken = generateOwnerToken();
-        const nowMs = Date.now();
-        // Atomic cap: the count check lives inside the INSERT, so concurrent
-        // registrations cannot race past MAX_PUSH_SUBSCRIPTIONS.
-        const inserted = await db.all<{ id: number }>(sql`
-          INSERT INTO push_subscriptions
-            (endpoint, owner_token_hash, p256dh, auth, open_url, icon_url,
-             minute5, flip, quiet, trade_settled, feed_health, created_at, updated_at)
-          SELECT ${endpoint}, ${hashOwnerToken(ownerToken)}, ${args.p256dh}, ${args.auth},
-                 ${openUrl}, ${iconUrl},
-                 ${fallbackPrefs.minute5 ? 1 : 0}, ${fallbackPrefs.flip ? 1 : 0},
-                 ${fallbackPrefs.quiet ? 1 : 0}, ${fallbackPrefs.tradeSettled ? 1 : 0},
-                 ${fallbackPrefs.feedHealth ? 1 : 0}, ${nowMs}, ${nowMs}
-          WHERE (SELECT COUNT(*) FROM push_subscriptions) < ${MAX_PUSH_SUBSCRIPTIONS}
-          ON CONFLICT(endpoint) DO NOTHING
-          RETURNING id`);
-        if (inserted.length) {
-          const row = await selectExisting();
-          return {
-            ok: true, prefs: row ? prefsFromRow(row) : fallbackPrefs,
-            status: row ? pushStatusOf(row) : null, ownerToken,
-          };
+      const health: string[] = [];
+      const noteFailure = (scope: string, label: string) => (err: unknown) => {
+        logErr(scope, err);
+        if (!health.includes(label)) health.push(label);
+      };
+      const [snap, slow] = await Promise.all([
+        fetchSnapshot(true),
+        fetchSlow().catch((err) => { logErr("slow proxy refresh", err); return null; }),
+      ]);
+      const hist = await storeSnapshot(ctx, snap).catch((err) => {
+        noteFailure("book snapshot store", "book snapshot store failed")(err);
+        return { prevImbalance: null, prevImbalanceAgeSec: null, points: [] as BookPoint[], shadowPrior: null, currentSnapshotId: null };
+      });
+      let brain: Brain | null = null;
+      try {
+        brain = computeBrain(snap, hist, slow);
+      } catch (err) {
+        logErr("brain compute", err);
+        health.push("brain compute failed — no call recorded, nothing guessed");
+      }
+      let radar: Radar | null = null;
+      if (brain) {
+        try {
+          // Bias-cohort rows from the aggregate cache on a
+          // fingerprint match (Batch 3) — identical cohort, no
+          // 4,000-row re-read on the cron path either.
+          const fpNow = await aggregateFingerprint(ctx);
+          const [wRows, qRows] = aggregateCache && fpNow != null
+            && aggregateCache.fingerprint === fpNow
+            ? [aggregateCache.rows, aggregateCache.quietRows]
+            : await Promise.all([
+              loadWindowRows(ctx).catch(() => [] as WindowRows),
+              loadQuietRows(ctx).catch(() => [] as QuietRows),
+            ]);
+          radar = radarFor(snap, brain, biasCohort(wRows, new Map(qRows.map((q) => [q.ticker, q]))));
+        } catch (err) {
+          logErr("radar compute", err);
+          health.push("radar shadow compute failed — 29-factor call unaffected");
         }
-        // Cap reached, or a concurrent subscribe inserted this endpoint first.
-        existing = await selectExisting();
-        if (!existing) return denied;
       }
-      // Existing subscription: refresh requires the owner token once bound.
-      // Legacy unbound rows bind a fresh token only when the presented
-      // encryption keys match the stored keys (endpoint knowledge alone
-      // cannot hijack the binding).
-      let ownerToken: string | null = null;
-      if (existing.ownerTokenHash) {
-        if (!ownerTokenMatches(args.ownerToken, existing.ownerTokenHash)) return denied;
-        ownerToken = args.ownerToken ?? null;
-      } else if (args.p256dh === existing.p256dh && args.auth === existing.auth) {
-        ownerToken = generateOwnerToken();
+      // A recording race/failure must never abort the shadow logs or
+      // grading below (K-BUG-09); the failure is logged + surfaced.
+      let note: string;
+      if (brain) {
+        note = await maybeRecord(ctx, snap, brain, slow).catch((err) => {
+          noteFailure("minute-5 record", "minute-5 recording failed — this window may be missed")(err);
+          if (snap.market?.ticker) rememberMissedReason(snap.market.ticker,
+            "Recording unavailable: minute-5 recording failed — no call recorded");
+          return "record-error";
+        });
+      } else if (!snap.market) {
+        note = "no-current-market";
       } else {
-        return denied;
+        const reason = `Recording unavailable: no live brain — ${snap.errors.join("; ") || "live feeds unavailable"}`;
+        const wrote = await ensureMissedRow(ctx, snap, reason)
+          .catch((err) => { noteFailure("missed row write", "missed-row write failed")(err); return false; });
+        note = wrote ? `missed-${reason}` : "no-brain";
       }
-      if (!ownerToken) return denied;
-      const prefs = args.prefs ?? prefsFromRow(existing);
-      await db.update(schema.pushSubscriptions)
-        .set({
-          p256dh: args.p256dh, auth: args.auth,
-          ownerTokenHash: hashOwnerToken(ownerToken),
-          openUrl: openUrl || existing.openUrl, iconUrl: iconUrl ?? existing.iconUrl,
-          minute5: prefs.minute5 ? 1 : 0, flip: prefs.flip ? 1 : 0, quiet: prefs.quiet ? 1 : 0,
-          tradeSettled: prefs.tradeSettled ? 1 : 0, feedHealth: prefs.feedHealth ? 1 : 0,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.pushSubscriptions.id, existing.id));
-      const updated = await selectExisting();
-      return {
-        ok: true, prefs: updated ? prefsFromRow(updated) : prefs,
-        status: updated ? pushStatusOf(updated) : null, ownerToken,
-      };
-    },
-  }),
-
-  updatePushPrefs: defineAction({
-    description: "Updates this device's alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades, stale-feed warnings) for an existing push subscription. Returns ok=false when the subscription is not registered.",
-    request: z.object({ endpoint: z.string().max(2000), prefs: pushPrefsSchema, ownerToken: z.string().max(200).optional() }),
-    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema, status: pushStatusSchema.nullable() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (pushActionRateLimited("updatePushPrefs", endpoint)) return { ok: false, prefs: args.prefs, status: null };
-      const existing = await selectExisting();
-      if (!existing || !pushAuthorized(existing, args.ownerToken)) return { ok: false, prefs: args.prefs, status: null };
-      await db.update(schema.pushSubscriptions)
-        .set({
-          minute5: args.prefs.minute5 ? 1 : 0, flip: args.prefs.flip ? 1 : 0, quiet: args.prefs.quiet ? 1 : 0,
-          tradeSettled: args.prefs.tradeSettled ? 1 : 0, feedHealth: args.prefs.feedHealth ? 1 : 0,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.pushSubscriptions.id, existing.id));
-      const updated = await selectExisting();
-      return { ok: true, prefs: updated ? prefsFromRow(updated) : args.prefs, status: updated ? pushStatusOf(updated) : null };
-    },
-  }),
-
-  unsubscribePush: defineAction({
-    description: "Removes this device's Web Push alert subscription. No more notifications are sent to it.",
-    request: z.object({ endpoint: z.string().max(2000), ownerToken: z.string().max(200).optional() }),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      if (pushActionRateLimited("unsubscribePush", endpoint)) return { ok: false };
-      const existing = (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (!existing) return { ok: true };
-      if (!pushAuthorized(existing, args.ownerToken)) return { ok: false };
-      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, existing.id));
-      return { ok: true };
-    },
-  }),
-
-  getPushStatus: defineAction({
-    description: "Returns this device's push preferences, active snooze and current-window mute, and last delivery result. Returns ok=false when the subscription is not registered.",
-    request: z.object({ endpoint: z.string().max(2000), ownerToken: z.string().max(200).optional() }),
-    response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      if (pushActionRateLimited("getPushStatus", endpoint)) return { ok: false, status: null };
-      const sub = (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      return sub && pushAuthorized(sub, args.ownerToken)
-        ? { ok: true, status: pushStatusOf(sub) } : { ok: false, status: null };
-    },
-  }),
-
-  snoozePush: defineAction({
-    description: "Snoozes all push alerts for this device for the given minutes (0 clears the snooze). Test alerts still work.",
-    request: z.object({ endpoint: z.string().max(2000), minutes: z.number().int().min(0).max(10080), ownerToken: z.string().max(200).optional() }),
-    response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (pushActionRateLimited("snoozePush", endpoint)) return { ok: false, status: null };
-      const existing = await selectExisting();
-      if (!existing || !pushAuthorized(existing, args.ownerToken)) return { ok: false, status: null };
-      const snoozeUntil = args.minutes > 0 ? new Date(Date.now() + args.minutes * 60_000) : null;
-      await db.update(schema.pushSubscriptions)
-        .set({ snoozeUntil, updatedAt: new Date() })
-        .where(eq(schema.pushSubscriptions.id, existing.id));
-      const updated = await selectExisting();
-      return { ok: true, status: updated ? pushStatusOf(updated) : null };
-    },
-  }),
-
-  mutePushWindow: defineAction({
-    description: "Mutes live alerts and the settlement alert for one ticker on this device (empty ticker clears the mute).",
-    request: z.object({ endpoint: z.string().max(2000), ticker: z.string().max(100), ownerToken: z.string().max(200).optional() }),
-    response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (pushActionRateLimited("mutePushWindow", endpoint)) return { ok: false, status: null };
-      const existing = await selectExisting();
-      if (!existing || !pushAuthorized(existing, args.ownerToken)) return { ok: false, status: null };
-      const mutedTicker = args.ticker.trim() ? args.ticker.trim() : null;
-      await db.update(schema.pushSubscriptions)
-        .set({ mutedTicker, updatedAt: new Date() })
-        .where(eq(schema.pushSubscriptions.id, existing.id));
-      const updated = await selectExisting();
-      return { ok: true, status: updated ? pushStatusOf(updated) : null };
-    },
-  }),
-
-  sendTestPush: defineAction({
-    description: "Sends one test Web Push notification to this device's subscription only (ignores alert preferences, snooze and mute and does not log a window alert), retries one failed send, and saves the delivery result.",
-    request: z.object({ endpoint: z.string().max(2000), ownerToken: z.string().max(200).optional() }),
-    response: z.object({ ok: z.boolean(), message: z.string(), status: pushStatusSchema.nullable() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      if (pushActionRateLimited("sendTestPush", endpoint)) {
-        return { ok: false, message: "Too many test alerts. Wait a minute and try again.", status: null };
-      }
-      const sub = (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (!sub || !pushAuthorized(sub, args.ownerToken)) return { ok: false, message: "This device's subscription was not found. Turn alerts off, then on again.", status: null };
-      const keys = await ensureVapid(ctx);
-      const payload: PushPayload = {
-        title: "Kronos · Test alert",
-        body: "Push alerts work on this device.",
-        tag: `kronos-test-${Date.now()}`,
-      };
-      const res = await deliverPush(ctx, sub, payload, keys, "test");
-      if (res.gone) {
-        return { ok: false, message: "This device's subscription has expired. Turn alerts off, then on again.", status: null };
-      }
-      const current = (await db.select().from(schema.pushSubscriptions)
-        .where(eq(schema.pushSubscriptions.id, sub.id)).limit(1))[0];
-      const status = current ? pushStatusOf(current) : null;
-      if (!res.ok) {
-        return { ok: false, message: res.status === 0
-          ? "The push service did not answer after one retry. Check the connection and try again."
-          : `The push service refused the test alert after one retry (HTTP ${res.status}).`, status };
-      }
-      return { ok: true, message: "Test alert sent. Check this device's notifications.", status };
+      await updateQuietCounters(ctx, snap, brain)
+        .catch(noteFailure("quiet counters", "server Quiet counters update failed"));
+      if (brain) await ensureQuietLog(ctx, snap, brain).catch(noteFailure("quiet log write", "quiet shadow log write failed"));
+      if (brain && radar) await ensureRadarLog(ctx, snap, brain, radar).catch(noteFailure("radar log write", "radar shadow log write failed"));
+      if (brain && radar) await ensureTauLog(ctx, snap, brain, radar).catch(noteFailure("tau log write", "tau shadow log write failed"));
+      // Batch 1 missed denominator (see buildState): settled windows
+      // with no row reconcile as missed, never invented, never a call.
+      await reconcileMissedWindows(ctx, snap)
+        .catch((err) => { noteFailure("missed reconciliation", "missed-window reconciliation failed — denominator may lag")(err); return 0; });
+      // Record-before-grade (K-BUG-08 reorder): grading only after
+      // recording + shadow ensures, same as buildState.
+      const graded = await gradePending(ctx).catch((err) => { noteFailure("grade pending", "grading failed — record may lag")(err); return 0; });
+      await gradeQuietLog(ctx).catch((err) => { noteFailure("grade quiet log", "quiet shadow grading failed")(err); return 0; });
+      await gradeRadarLog(ctx).catch((err) => { noteFailure("grade radar log", "radar shadow grading failed")(err); return 0; });
+      await gradeTauLog(ctx).catch((err) => { noteFailure("grade tau log", "tau shadow grading failed")(err); return 0; });
+      await gradeCoverageShadowLog(ctx).catch((err) => { noteFailure("grade coverage shadow log", "coverage shadow grading failed")(err); return 0; });
+  await gradeFactor16ShadowLog(ctx).catch((err) => { noteFailure("grade factor16 shadow log", "factor16 shadow grading failed")(err); return 0; });
+  await gradeFactor4CoverageShadowLog(ctx).catch((err) => { noteFailure("grade factor4 coverage shadow log", "factor4 coverage shadow grading failed")(err); return 0; });
+  await gradeSettlementShadowLog(ctx).catch((err) => { noteFailure("grade settlement shadow log", "settlement shadow grading failed")(err); return 0; });
+  await gradeSigncheckShadowLog(ctx).catch((err) => { noteFailure("grade signcheck shadow log", "signcheck shadow grading failed")(err); return 0; });
+      ctx.invalidateQueries();
+      return { note, graded, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null, health: health.length ? health.join("; ") : null };
     },
   }),
 } satisfies ActionsModule;

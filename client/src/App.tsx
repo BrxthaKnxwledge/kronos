@@ -1,11 +1,15 @@
 import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
-import { api } from "./api";
-import { adaptState, type State } from "./spaceState";
+import { api, type ApiResponse } from "./api";
+// Standalone/Pages-only divergence from the Space client: when the
+// actions endpoint is unreachable (GitHub Pages static preview), show
+// the labeled public-spot preview instead of the Space retry card.
+// With a reachable server this never renders and the app is the Space app.
 import { PublicFeed } from "./PublicFeed";
 import kronosLogo from "./assets/kronos-logo.png";
 
+type State = ApiResponse<typeof api, "getState">;
 type Factor = NonNullable<State["brain"]>["factors"][number];
 type LedgerRow = State["ledger"][number];
 type Radar = NonNullable<State["radar"]>;
@@ -2873,7 +2877,7 @@ export function App() {
   }, []);
   const state = useQuery({
     queryKey: ["kronos-state"],
-    queryFn: async () => adaptState(await api.getState({})),
+    queryFn: () => api.getState({}),
     refetchInterval: display.refreshSecs * 1000,
   });
   // Pull/button refresh (K-BUG-34): the mutation alone — no parallel

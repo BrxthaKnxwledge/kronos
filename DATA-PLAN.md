@@ -5,8 +5,10 @@
 > true when they were written and is no longer the current state. Kronos
 > is now also published as the public GitHub repository
 > `BrxthaKnxwledge/kronos` (see `GITHUB-BUILD.md`); the Space remains the
-> canonical live app, and the GitHub Pages static preview is separate and
-> is not merged into or reconciled with the Space. Paper-only, no orders,
+> canonical live app; the hosted standalone server from this repo now
+> functions exactly like the Space app with its own separate record,
+> and the GitHub Pages static preview is separate and is not merged
+> into or reconciled with the Space. Paper-only, no orders,
 > no keys — that part never changed. Read "Space only, no GitHub" below
 > as history, not as current policy.
 
@@ -184,3 +186,27 @@ Gate E1: owner-only exportReadOnly (ExportSpec v2 standalone, 7
 evidence tables; push/secret + ops tables never exported).
 Pages remains a static preview (PublicFeed fallback, no invented
 call/record); brain/Quiet 58/recording/grading/history untouched.
+
+## Exact Space parity (2026-12-28, supersedes the sync entry above)
+Owner goal: the GitHub standalone functions EXACTLY like the Kronos
+Space app. `server/src/actions.ts`, `radar.ts`, and
+`exportReadOnly.ts` (11 tables) are ported verbatim from the Space;
+the client is the Space App/theme/api verbatim except the labeled
+PublicFeed fallback when actions are unreachable (Pages static
+preview only; PWA/pull-to-refresh/logo retained). The client adapter
+(`spaceState.ts`, fake zero shadows) is removed — shadow logs are the
+real Space logs. Action surface is exactly the Space three:
+`exportReadOnly`, `getState`, `recordMinute5` (era `kronos29-methA`);
+repo-only push/history/audit actions and their modules/tests are
+removed. Schema is a union: Space tables/fields first in Space order,
+repo-only tables/columns retained after them for migration safety
+(brain never reads/writes them; export is exactly the 11 Space
+tables). Migration 0022 (additive only) adds
+coverage/factor16/factor4_coverage/settlement/signcheck shadow logs
++ `quiet_counters`, `windows.missed_reason`, and `shadow_version` on
+quiet/radar/tau logs; old rows untouched, nothing backfilled, merged,
+or imported. Standalone keeps fail-closed Basic auth (authenticated =
+owner for export; scheduler ctx non-owner), minute-aligned
+`recordMinute5` timer (Space request/response shape), backups,
+`/healthz`, Docker. Space record canonical and separate; the hosted
+server's record is its own. Brain/record history never rewritten.

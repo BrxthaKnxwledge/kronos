@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { defineAction, z } from "@hatch/space-sdk";
 import {
   AUTH_FAIL_LIMIT, createApp, loadConfig, redactDatabaseUrl, sendUptimePing,
-  startAlertLoop, startSchedulerLoop,
+  startIntervalLoop, startSchedulerLoop,
   type ActionTable, type AppDb, type Logger,
 } from "../src/standalone";
 
@@ -67,9 +67,7 @@ describe("loadConfig", () => {
     expect(config.hostname).toBe("127.0.0.1");
     expect(config.allowUnauthenticated).toBe(true);
     expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", HOST: "0.0.0.0" }).hostname).toBe("0.0.0.0");
-    expect(config.alertIntervalMs).toBe(60_000);
     expect(config.lockIntervalMs).toBe(60_000);
-    expect(config.alertsEnabled).toBe(true);
     expect(config.auth).toBeUndefined();
     expect(config.basePath).toBe("");
     expect(config.databaseUrl).toBe(`file:${resolve("./data/kronos.db")}`);
@@ -104,26 +102,25 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ALLOW_UNAUTHENTICATED: "1", TRUST_PROXY: "maybe" })).toThrow("TRUST_PROXY");
   });
 
-  test("keeps the lock timer on when alerts are off and normalizes auth/base path", () => {
+  test("lock timer defaults/caps and auth/base path normalize; ALERT_INTERVAL_MS ignored", () => {
     const config = loadConfig({
       ALERT_INTERVAL_MS: "0",
       AUTH_USER: "kronos",
       AUTH_PASSWORD: "secret",
       BASE_PATH: "kronos/",
     });
-    expect(config.alertIntervalMs).toBe(0);
-    expect(config.alertsEnabled).toBe(false);
     expect(config.lockIntervalMs).toBe(60_000);
     expect(config.auth).toEqual({ user: "kronos", password: "secret" });
     expect(config.basePath).toBe("/kronos");
 
-    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", ALERT_INTERVAL_MS: "30000" }).lockIntervalMs).toBe(30_000);
-    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", ALERT_INTERVAL_MS: "0", LOCK_INTERVAL_MS: "15000" }).lockIntervalMs).toBe(15_000);
+    // Pre-parity ALERT_INTERVAL_MS no longer drives the lock timer.
+    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", ALERT_INTERVAL_MS: "30000" }).lockIntervalMs).toBe(60_000);
+    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", LOCK_INTERVAL_MS: "15000" }).lockIntervalMs).toBe(15_000);
+    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", LOCK_INTERVAL_MS: "300000" }).lockIntervalMs).toBe(60_000);
   });
 
   test("rejects invalid ports, intervals, and half-configured auth", () => {
     expect(() => loadConfig({ PORT: "70000" })).toThrow("PORT");
-    expect(() => loadConfig({ ALERT_INTERVAL_MS: "100" })).toThrow("ALERT_INTERVAL_MS");
     expect(() => loadConfig({ LOCK_INTERVAL_MS: "100" })).toThrow("LOCK_INTERVAL_MS");
     expect(() => loadConfig({ AUTH_USER: "kronos" })).toThrow("AUTH_PASSWORD");
     expect(() => loadConfig({ AUTH_PASSWORD: "secret" })).toThrow("AUTH_USER");
@@ -317,10 +314,10 @@ describe("timer loops", () => {
     expect(calls).toBe(1);
   });
 
-  test("alert loop catches task errors and keeps state idle", async () => {
+  test("interval loop catches task errors and keeps state idle", async () => {
     let calls = 0;
     const errors: unknown[] = [];
-    const loop = startAlertLoop(async () => {
+    const loop = startIntervalLoop(async () => {
       calls++;
       throw new Error("boom");
     }, 60_000, { error: (...args: unknown[]) => errors.push(args) }, false);

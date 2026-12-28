@@ -5,8 +5,8 @@
 // the live file (set BACKUP_DIR to another disk in production) so one lost
 // disk does not erase both the record and its copies.
 //
-// Backups contain secrets (the VAPID private key and push subscription keys
-// live in the database), so backup files are chmod 0600 and the backup
+// Backups may contain secrets (legacy pre-parity push tables are retained
+// in the database), so backup files are chmod 0600 and the backup
 // directory 0700. They are still plaintext: keep BACKUP_DIR on an encrypted
 // disk / access-controlled volume. Restore refuses while the standalone
 // server lock/pid file exists or a non-empty WAL sits beside the target

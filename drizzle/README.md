@@ -25,6 +25,13 @@ scaffold `entries` migrations remain in history, and `push_config`'s
 singleton shape is enforced by application code rather than a database
 constraint. Dropping columns/tables or rebuilding tables to remove them
 would touch recorded history for cosmetic gain, so they stay until a
-separately approved schema migration. Likewise the client imports pure
-helpers from `server/src/audit.ts`; that coupling is documented and
-intentionally not refactored in passing.
+separately approved schema migration. The pre-parity audit module and its client coupling were removed in
+the 2026-12-28 exact-parity port; the retained columns above stay.
+
+`0022_space_parity_shadow_logs_quiet_counters.sql` (2026-12-28) is
+additive only: the six Space tables the repo lacked
+(coverage/factor16/factor4_coverage/settlement/signcheck shadow logs
++ `quiet_counters`, final Space form incl. Gate E2 asks) plus
+`windows.missed_reason` and `shadow_version` on
+quiet/radar/tau logs. Repo-only tables/columns are retained untouched;
+nothing is backfilled, merged, or imported from the Space.

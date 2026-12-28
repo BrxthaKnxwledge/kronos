@@ -6,8 +6,12 @@
 //   - Exposes POST ./actions using the same request/response shape as the Space
 //     host: request { action, args, actionCallId }, success { data }, error { error }.
 //   - Runs its own minute-aligned lock/grade timer (LOCK_INTERVAL_MS, default
-//     60s). It calls recordMinute5 without needing any browser request, even
-//     when push alerts are off. Missed windows are marked and reported.
+//     60s). It calls the Space recordMinute5 action (no args) without
+//     needing any browser request. Missed windows are marked and reported.
+//   - The action surface is exactly the Space's three actions
+//     (exportReadOnly, getState, recordMinute5). This server's database
+//     is its OWN record, separate from the canonical Kronos Space
+//     record — never merged or imported.
 //   - HTTP Basic auth with AUTH_USER + AUTH_PASSWORD is REQUIRED (fail-closed):
 //     the server refuses to start without it unless ALLOW_UNAUTHENTICATED=1 is
 //     set explicitly (local development only). Binds 127.0.0.1 by default;
@@ -26,15 +30,11 @@ import { migrate } from "drizzle-orm/libsql/migrator";
 import { Actions } from "./actions";
 import { backupDirFromEnv, createBackup, databaseFilePath, serverLockPath } from "./backups";
 import * as schema from "./schema";
-import { catchUpDue, nextBoundaryDelayMs, rateLimitClientKey } from "./robustness";
-export { catchUpDue, nextBoundaryDelayMs, rateLimitClientKey };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(HERE, "..", "..");
 const MAX_ACTION_BODY_BYTES = 64 * 1024;
-const MIN_ALERT_INTERVAL_MS = 5_000;
 const MIN_LOCK_INTERVAL_MS = 5_000;
-const DEFAULT_ALERT_INTERVAL_MS = 60_000;
 const DEFAULT_LOCK_INTERVAL_MS = 60_000;
 // Fix 5: the scheduler tick is also the server Quiet-counter pass, so it
 // runs at least every minute whenever it is on. A configured interval
@@ -114,9 +114,7 @@ function migrationsDirFromEnv(env: Env): string {
 export type ServerConfig = {
   port: number;
   hostname: string;
-  alertIntervalMs: number;
   lockIntervalMs: number;
-  alertsEnabled: boolean;
   databaseUrl: string;
   migrationsFolder: string;
   clientDist: string;
@@ -156,21 +154,16 @@ export function loadConfig(env: Env = process.env): ServerConfig {
     throw new Error("PORT must be an integer from 0 to 65535.");
   }
   const hostname = env.HOST?.trim() || "127.0.0.1";
-  const intervalRaw = env.ALERT_INTERVAL_MS?.trim();
-  const alertIntervalMs = intervalRaw === undefined || intervalRaw === "" ? DEFAULT_ALERT_INTERVAL_MS : Number(intervalRaw);
-  if (!Number.isInteger(alertIntervalMs) || alertIntervalMs < 0
-    || (alertIntervalMs > 0 && alertIntervalMs < MIN_ALERT_INTERVAL_MS)) {
-    throw new Error(`ALERT_INTERVAL_MS must be 0 (push alerts off) or an integer of at least ${MIN_ALERT_INTERVAL_MS} milliseconds.`);
-  }
-  // The lock/grade scheduler is independent from push alerts. ALERT_INTERVAL_MS=0
-  // turns push alerts off but keeps the lock timer running (60s default).
-  // LOCK_INTERVAL_MS=0 is only for local tests and turns the lock timer off.
-  // Fix 5: any positive interval is capped at 60s so the server
-  // Quiet-counter pass runs every minute even with no browser open.
+  // The lock/grade scheduler runs recordMinute5 on a minute-aligned
+  // timer. LOCK_INTERVAL_MS=0 is only for local tests and turns it off.
+  // Any positive interval is capped at 60s so the server Quiet-counter
+  // pass runs every minute even with no browser open (Space parity:
+  // the Space cron + polls drive the same counters there).
+  // ALERT_INTERVAL_MS (pre-parity push alerts) is no longer read.
   const lockRaw = env.LOCK_INTERVAL_MS?.trim();
   let lockIntervalMs: number;
   if (lockRaw === undefined || lockRaw === "") {
-    lockIntervalMs = alertIntervalMs > 0 ? alertIntervalMs : DEFAULT_LOCK_INTERVAL_MS;
+    lockIntervalMs = DEFAULT_LOCK_INTERVAL_MS;
   } else {
     lockIntervalMs = Number(lockRaw);
     if (!Number.isInteger(lockIntervalMs) || lockIntervalMs < 0
@@ -179,7 +172,6 @@ export function loadConfig(env: Env = process.env): ServerConfig {
     }
   }
   if (lockIntervalMs > MAX_LOCK_INTERVAL_MS) lockIntervalMs = MAX_LOCK_INTERVAL_MS;
-  const alertsEnabled = alertIntervalMs > 0;
   const user = env.AUTH_USER?.trim() ?? "";
   const password = env.AUTH_PASSWORD ?? "";
   if ((user.length > 0) !== (password.length > 0)) {
@@ -211,9 +203,7 @@ export function loadConfig(env: Env = process.env): ServerConfig {
   return {
     port,
     hostname,
-    alertIntervalMs,
     lockIntervalMs,
-    alertsEnabled,
     databaseUrl,
     migrationsFolder: migrationsDirFromEnv(env),
     clientDist: resolve(clientDistRaw || join(ROOT_DIR, "client/dist")),
@@ -226,6 +216,53 @@ export function loadConfig(env: Env = process.env): ServerConfig {
     uptimePingUrl: parseUptimeUrl(env.UPTIME_PING_URL),
     trustProxy: parseBoolEnv(env.TRUST_PROXY, "TRUST_PROXY"),
   };
+}
+
+
+// ---------- scheduler / rate-limit helpers ----------
+// (Moved verbatim from the pre-parity robustness.ts when its
+// history/audit helpers were removed with those actions.)
+
+export function nextBoundaryDelayMs(nowMs: number, intervalMs: number): number {
+  if (!Number.isFinite(nowMs) || !Number.isFinite(intervalMs) || intervalMs <= 0) return 0;
+  const next = Math.ceil((nowMs + 1) / intervalMs) * intervalMs;
+  return Math.max(0, next - nowMs);
+}
+
+/**
+ * A boundary missed while a tick was in flight is caught up immediately
+ * only inside the grace window; older misses are skipped (the next aligned
+ * tick still runs) rather than replayed stale.
+ */
+export function catchUpDue(missedBoundaryMs: number | null, nowMs: number, graceMs: number): boolean {
+  return missedBoundaryMs != null && Number.isFinite(missedBoundaryMs)
+    && nowMs >= missedBoundaryMs && nowMs - missedBoundaryMs <= graceMs;
+}
+
+const IPISH = /^[0-9a-fA-F:.]{2,64}$/;
+
+/**
+ * Rate-limit client key (M13). With TRUST_PROXY on, exactly one trusted
+ * appending proxy is assumed: it appends the client address it saw as the
+ * LAST X-Forwarded-For entry, so earlier (client-spoofable) entries are
+ * ignored. X-Real-IP is the fallback when XFF is absent/invalid. With
+ * trust off, forwarding headers are ignored entirely.
+ */
+export function rateLimitClientKey(
+  headers: { get(name: string): string | null },
+  fallback: string,
+  trustProxy: boolean,
+): string {
+  if (!trustProxy) return fallback;
+  const forwarded = headers.get("x-forwarded-for");
+  if (forwarded) {
+    const entries = forwarded.split(",").map((s) => s.trim()).filter(Boolean);
+    const last = entries[entries.length - 1];
+    if (last && IPISH.test(last)) return `xff:${last}`;
+  }
+  const real = headers.get("x-real-ip")?.trim();
+  if (real && IPISH.test(real)) return `real:${real}`;
+  return fallback;
 }
 
 // ---------- database + migrations ----------
@@ -287,7 +324,9 @@ export function createActionTable(): ActionTable {
 
 // The action handlers only use ctx.db and ctx.invalidateQueries. Fill the rest
 // of Ctx with no-op / unavailable stubs so the same handlers run unchanged.
-function createStandaloneCtx(db: AppDb, isOwner = false): Ctx {
+// Exported for parity tests: scheduler ctx is non-owner (isOwner=false),
+// authenticated HTTP requests are the owner.
+export function createStandaloneCtx(db: AppDb, isOwner = false): Ctx {
   const unavailable = (what: string): never => {
     throw new Error(`${what} is not available in the standalone server.`);
   };
@@ -600,7 +639,7 @@ export function createApp(config: StandaloneConfig): AppHandler {
 
 // ---------- timers ----------
 
-export type AlertLoop = {
+export type IntervalLoop = {
   stop: () => void;
   runNow: () => Promise<void>;
   idle: () => Promise<void>;
@@ -622,7 +661,7 @@ export function startSchedulerLoop(
   intervalMs: number,
   log: Pick<Logger, "error"> = console,
   runOnStart = true,
-): AlertLoop {
+): IntervalLoop {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
@@ -684,13 +723,13 @@ export function startSchedulerLoop(
   };
 }
 
-export function startAlertLoop(
+export function startIntervalLoop(
   task: () => Promise<void>,
   intervalMs: number,
   log: Pick<Logger, "error"> = console,
   runOnStart = true,
-  label = "alerts",
-): AlertLoop {
+  label = "interval",
+): IntervalLoop {
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | null = null;
   let inFlight: Promise<void> | null = null;
@@ -818,7 +857,7 @@ async function main(): Promise<void> {
   console.log(`[server] HTTP Basic auth: ${config.auth ? "on" : "OFF (ALLOW_UNAUTHENTICATED=1; local development only)"}`);
   console.log(`[server] proxy trust: ${config.trustProxy ? "on" : "off"} · backups: ${config.backupIntervalMs > 0 ? `${config.backupDir} (keep ${config.backupKeep}, every ${Math.round(config.backupIntervalMs / 3600_000)}h)` : "off"}`);
 
-  let backupLoop: AlertLoop | null = null;
+  let backupLoop: IntervalLoop | null = null;
   const runBackup = async () => {
     const result = await createBackup({ client, url, backupDir: config.backupDir, keep: config.backupKeep });
     console.log(`[backup] ${result.filename} · ${result.kept} kept${result.removed.length ? ` · removed ${result.removed.length} old` : ""}`);
@@ -826,22 +865,22 @@ async function main(): Promise<void> {
   };
   if (config.backupIntervalMs > 0) {
     try { await runBackup(); } catch (error) { console.error("[backup] startup backup failed", error); }
-    backupLoop = startAlertLoop(async () => { await runBackup(); }, config.backupIntervalMs, console, false, "backup");
+    backupLoop = startIntervalLoop(async () => { await runBackup(); }, config.backupIntervalMs, console, false, "backup");
   } else {
     console.log("[backup] automatic backups are off (BACKUP_INTERVAL_MS=0; tests only)");
   }
 
-  let scheduler: AlertLoop | null = null;
+  let scheduler: IntervalLoop | null = null;
   if (config.lockIntervalMs > 0) {
     const tick = async () => {
       const started = Date.now();
+      // Scheduler ctx is non-owner: recordMinute5 needs no owner, and
+      // owner-only exportReadOnly stays fail-closed on this path.
+      // Space request/response shape: no args; health surfaces failures.
       const ctx = createStandaloneCtx(db);
-      const result = await runAction(table, ctx, "recordMinute5", {
-        dispatchAlerts: config.alertsEnabled,
-        intervalMs: config.lockIntervalMs,
-      }) as {
-        note?: string; graded?: number; missed?: number; direction?: string | null; probDir?: number | null;
-        m10ReviewDue?: boolean; m10PairedN?: number;
+      const result = await runAction(table, ctx, "recordMinute5", {}) as {
+        note?: string; graded?: number; direction?: string | null; probDir?: number | null;
+        health?: string | null;
       };
       const call = result.direction
         ? `${result.direction} ${result.probDir != null ? result.probDir.toFixed(1) : "?"}%`
@@ -850,11 +889,11 @@ async function main(): Promise<void> {
         const pinged = await sendUptimePing(config.uptimePingUrl);
         if (!pinged) console.error("[uptime] external ping failed");
       }
-      console.log(`[lock] tick ${Date.now() - started}ms · ${result.note ?? "?"} · graded ${result.graded ?? 0} · missed ${result.missed ?? 0} · ${call}`
-        + (result.m10ReviewDue ? ` · ⚑ M10 SIGN SHADOW REVIEW DUE (paired n=${result.m10PairedN ?? "?"}; weight 0, no auto-promote)` : ""));
+      console.log(`[lock] tick ${Date.now() - started}ms · ${result.note ?? "?"} · graded ${result.graded ?? 0} · ${call}`
+        + (result.health ? ` · health: ${result.health}` : ""));
     };
     scheduler = startSchedulerLoop(tick, config.lockIntervalMs, console, true);
-    console.log(`[server] lock scheduler every ${Math.round(config.lockIntervalMs / 1000)}s, aligned to clock boundaries (Quiet-counter pass every minute); push alerts ${config.alertsEnabled ? "on" : "off"}`);
+    console.log(`[server] lock scheduler every ${Math.round(config.lockIntervalMs / 1000)}s, aligned to clock boundaries (Quiet-counter pass every minute)`);
   } else {
     console.log("[server] lock scheduler is off (LOCK_INTERVAL_MS=0)");
   }

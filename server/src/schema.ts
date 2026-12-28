@@ -1,3 +1,14 @@
+// Union schema: the 11 Kronos Space tables/fields verbatim and first
+// (Space field order, so exportReadOnly's explicit Space field lists are
+// a prefix of each shared table), PLUS the pre-parity standalone repo's
+// extra tables/columns retained after them for migration safety
+// (migration 0022 is additive only; nothing is dropped or rewritten).
+// The Space brain/actions never read or write the repo extras; legacy
+// rows/values in them are preserved untouched. One deliberate widening:
+// windows.status keeps the repo's legacy 'void' value in its enum (and
+// DB check) so pre-parity void rows stay representable — the Space code
+// never writes it. Index/check declarations on shared tables keep the
+// repo names that exist in standalone databases.
 import { check, index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 
@@ -7,7 +18,7 @@ export const windows = sqliteTable("windows", {
   openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
   closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
   floorStrike: real("floor_strike").notNull(),
-  status: text("status", { enum: ["pending", "graded", "missed", "void"] }).notNull(),
+  status: text("status", { enum: ["pending", "graded", "missed", "void"] }).notNull(), // + legacy repo-only "void" (see header)
   direction: text("direction", { enum: ["UP", "DOWN"] }),
   probUp: real("prob_up"),
   probDir: real("prob_dir"),
@@ -22,65 +33,44 @@ export const windows = sqliteTable("windows", {
   buyersPct: real("buyers_pct"),
   sellersPct: real("sellers_pct"),
   recordedAt: integer("recorded_at", { mode: "timestamp_ms" }),
-  // Fixed lock receipt (migration 0011): the actual lock time and the stored
-  // entry cost. Together with askDir/contracts/fee/brainVersion these values
-  // never change after recording. Null on missed rows and old untraded rows.
-  lockedAt: integer("locked_at", { mode: "timestamp_ms" }),
-  entryCost: real("entry_cost"),
   recordMinute: real("record_minute"),
   late: integer("late").notNull().default(0),
-  // Lock timing (migration 0016): fetch_ms is the data fetch duration for the
-  // lock attempt; lock_delay_ms is locked_at minus the scheduled minute-5
-  // time (open_time + 5 minutes). Null on old and missed rows; never backfilled.
-  fetchMs: integer("fetch_ms"),
-  lockDelayMs: integer("lock_delay_ms"),
-  // Lock grace (migration 0017): the fetch grace used by this row's input
-  // check at lock time. Null on old and missed rows; never backfilled.
-  graceMs: integer("grace_ms"),
-  // Prospective gate cohort (migration 0019, audit K2): null = pre-K2 rows
-  // graded/audited under the legacy stake convention; new rows carry the
-  // gate version that decided them (net-edge/VWAP/coverage, stake = cost).
-  gateVersion: text("gate_version"),
-  // Lock-receipt provenance (migration 0019, audit H14): 'captured' = locked_at/
-  // entry_cost recorded at lock time; 'legacy-backfilled-or-unknown' = rows
-  // predating receipt capture whose locked_at/entry_cost may have been
-  // backfilled by migration 0011 and are indistinguishable from captured.
-  // History is never rewritten to pretend otherwise.
-  lockReceiptSource: text("lock_receipt_source"),
   factorsJson: text("factors_json"),
-  // Point-in-time input receipt (migration 0015): per-factor newest input
-  // timestamp and SHA-256 input fingerprint captured at the minute-5 lock.
-  // Null on old rows; history is never backfilled or rewritten.
-  factorInputsJson: text("factor_inputs_json"),
-  // Recorded-call Quiet Zone state + uncapped read at minute-5 recording
-  // (migration 0009). Nullable: rows recorded before the column exist fall
-  // back to the quiet shadow log for display only — never backfilled.
-  quiet: integer("quiet"),
-  uncappedProbDir: real("uncapped_prob_dir"),
   // Brain version tag: null = original 29-factor v1 rows, 'extreme-v2' =
   // preserved Extreme-era rows (removed 2026-12-26; separately tagged,
   // component breakdown kept in extreme_json), 'kronos29' = 29-factor
   // rows recorded after the removal. History is never rewritten/regraded.
   brainVersion: text("brain_version"),
   extremeJson: text("extreme_json"),
-  // Paper fill check (migration 0014). Null on old rows; new traded rows store
-  // FILLED, PARTIAL, THIN, or UNKNOWN when the order book was unavailable.
+  result: text("result", { enum: ["UP", "DOWN"] }),
+  expirationValue: real("expiration_value"),
+  correct: integer("correct"),
+  pnl: real("pnl"),
+  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
+  // K-BUG-03 (2026-12-27): status='missed' rows carry why no call was
+  // recorded (data-quality floor / no fresh spot at eligibility end).
+  // Nullable; historical rows stay null, never rewritten.
+  missedReason: text("missed_reason"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  // ---- Repo-only extras (pre-parity standalone; retained, unused by
+  // the Space brain, never exported, never backfilled) ----
+  lockedAt: integer("locked_at", { mode: "timestamp_ms" }),
+  entryCost: real("entry_cost"),
+  fetchMs: integer("fetch_ms"),
+  lockDelayMs: integer("lock_delay_ms"),
+  graceMs: integer("grace_ms"),
+  gateVersion: text("gate_version"),
+  lockReceiptSource: text("lock_receipt_source"),
+  factorInputsJson: text("factor_inputs_json"),
+  quiet: integer("quiet"),
+  uncappedProbDir: real("uncapped_prob_dir"),
   fillStatus: text("fill_status"),
   fillAskDepth: real("fill_ask_depth"),
   fillPlannedContracts: real("fill_planned_contracts"),
-  result: text("result", { enum: ["UP", "DOWN"] }),
-  expirationValue: real("expiration_value"),
-  // Official Kalshi settlement proof captured at grade time (migration 0013).
-  // Null on rows graded before proof capture; audit rebuilds proof from the
-  // stored result and expiration value and labels those rows as legacy.
   settlementResultRaw: text("settlement_result_raw"),
   settlementValue: real("settlement_value"),
   settlementStatus: text("settlement_status"),
   settlementTs: text("settlement_ts"),
-  correct: integer("correct"),
-  pnl: real("pnl"),
-  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (t) => [
   index("windows_status_close_time").on(t.status, t.closeTime),
   index("windows_close_time").on(t.closeTime),
@@ -106,7 +96,9 @@ export const snapshots = sqliteTable("snapshots", {
   bidNear: real("bid_near"),
   bestAsk: real("best_ask"),
   bestBid: real("best_bid"),
-}, (t) => [index("snapshots_taken_at").on(t.takenAt)]);
+}, (t) => [
+  index("snapshots_taken_at").on(t.takenAt),
+]);
 
 // Quiet Zone shadow log: one row per window that entered QUIET/WAIT at or
 // after minute 5. Separate from `windows` so the graded record rules and
@@ -141,16 +133,19 @@ export const quietZoneLog = sqliteTable("quiet_zone_log", {
   // Market-mid UP at entry instant: paired Brier comparator (null on
   // pre-comparator rows; those are excluded from paired Brier only).
   marketMidUp: real("market_mid_up"),
+  // Shadow definition version (K-BUG-25/42 honesty fixes): null = v1 rows
+  // recorded before 2026-12-27, 'quiet-shadow-v2' = new rows only.
+  // History is never rewritten or retagged.
+  shadowVersion: text("shadow_version"),
   spot: real("spot"),
   result: text("result", { enum: ["UP", "DOWN"] }),
-  // Terminal explicit-void marker (migration 0019): set only on a void/
-  // cancelled market status, never on determined-with-no-result.
-  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
   expirationValue: real("expiration_value"),
   correct: integer("correct"),
   wouldPnl: real("would_pnl"),
   gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  // Repo-only extra (retained, unused by Space brain, not exported):
+  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
 }, (t) => [
   index("quiet_zone_log_result_close_time").on(t.result, t.closeTime),
   index("quiet_zone_log_close_time").on(t.closeTime),
@@ -180,16 +175,24 @@ export const radarShadowLog = sqliteTable("radar_shadow_log", {
   brainUncappedProbUp: real("brain_uncapped_prob_up"),
   brainCappedProbUp: real("brain_capped_prob_up"),
   marketMidUp: real("market_mid_up"),
-  // Gate E2 (migration 0021): same-instant executable asks, percent.
+  // Gate E2 (2026-12-28): stored executable asks (percent) at the
+  // radar logged instant (labeled radar instant, not a minute-5
+  // lock if different), same market read as the row. Null on
+  // pre-E2 rows / absent or >=100% quotes = unpriced, never
+  // derived (100 - UP ask forbidden). No backfill.
   marketAskUp: real("market_ask_up"),
   marketAskDown: real("market_ask_down"),
   shadow12Agreeing: integer("shadow12_agreeing"),
   shadow12Available: integer("shadow12_available"),
+  // Shadow definition version (K-BUG-26/27/28/31/45/46): null = v1 rows
+  // recorded before 2026-12-27, 'radar-shadow-v2' = new rows only.
+  shadowVersion: text("shadow_version"),
   result: text("result", { enum: ["UP", "DOWN"] }),
-  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
   expirationValue: real("expiration_value"),
   gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  // Repo-only extra (retained, unused by Space brain, not exported):
+  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
 }, (t) => [
   index("radar_shadow_log_result_close_time").on(t.result, t.closeTime),
   index("radar_shadow_log_close_time").on(t.closeTime),
@@ -219,11 +222,16 @@ export const tauLensLog = sqliteTable("tau_lens_log", {
   kronos29ProbUp: real("kronos29_prob_up"),
   marketMidUp: real("market_mid_up"),
   lockedPrintsEst: integer("locked_prints_est"),
+  // Methodology A (2026-12-28): new tau rows are version-tagged so
+  // aggregates never pool the pre-era brain comparator with the new
+  // era; pre-existing rows stay null, never rewritten.
+  shadowVersion: text("shadow_version"),
   result: text("result", { enum: ["UP", "DOWN"] }),
-  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
   expirationValue: real("expiration_value"),
   gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  // Repo-only extra (retained, unused by Space brain, not exported):
+  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
 }, (t) => [
   // Created by migration 0008; declared here so schema and DB no longer drift (H14).
   uniqueIndex("tau_lens_log_ticker_stratum").on(t.ticker, t.stratum),
@@ -231,6 +239,321 @@ export const tauLensLog = sqliteTable("tau_lens_log", {
   index("tau_lens_log_close_time").on(t.closeTime),
   check("tau_lens_log_result_check", sql`${t.result} IS NULL OR ${t.result} IN ('UP','DOWN')`),
 ]);
+
+// Coverage-scaled adjScore shadow log (K-BUG-05, owner-approved
+// 2026-12-27, recommendation A): one row per RECORDED window, written
+// in the same pass as the windows row from the identical brain read.
+// Shadow variant scales adjScore by available non-factor-1 base
+// weight fraction; otherwise identical equation/inputs. Weight 0:
+// never moves live probability, call, Quiet, trade, record, grading,
+// or headline. Below the recording floor no window records and no
+// shadow row is written. Graded on official yes/no only; paired
+// same-window Brier vs live kronos29 primary cohort + market.
+export const coverageShadowLog = sqliteTable("coverage_shadow_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticker: text("ticker").notNull().unique(),
+  openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
+  closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
+  floorStrike: real("floor_strike").notNull(),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+  recordMinute: real("record_minute").notNull(),
+  late: integer("late").notNull().default(0),
+  direction: text("direction", { enum: ["UP", "DOWN"] }).notNull(),
+  shadowDirection: text("shadow_direction", { enum: ["UP", "DOWN"] }).notNull(),
+  quiet: integer("quiet").notNull().default(0),
+  liveUncappedProbUp: real("live_uncapped_prob_up").notNull(),
+  liveCappedProbUp: real("live_capped_prob_up").notNull(),
+  shadowUncappedProbUp: real("shadow_uncapped_prob_up").notNull(),
+  shadowCappedProbUp: real("shadow_capped_prob_up").notNull(),
+  marketMidUp: real("market_mid_up"),
+  // Gate E2 (2026-12-28): stored executable asks (percent) from
+  // the same market read/instant as the row; neither existed
+  // before. Null on pre-E2 rows / absent or >=100% quotes =
+  // unpriced, never derived. No backfill.
+  marketAskUp: real("market_ask_up"),
+  marketAskDown: real("market_ask_down"),
+  coverage: real("coverage").notNull(),
+  availableNonF1Weight: real("available_non_f1_weight").notNull(),
+  totalNonF1Weight: real("total_non_f1_weight").notNull(),
+  availableBaseWeight: real("available_base_weight").notNull(),
+  adjScore: real("adj_score").notNull(),
+  scaledAdjScore: real("scaled_adj_score").notNull(),
+  shadowVersion: text("shadow_version").notNull(),
+  result: text("result", { enum: ["UP", "DOWN"] }),
+  expirationValue: real("expiration_value"),
+  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (t) => [
+  index("coverage_shadow_log_close_time_idx").on(t.closeTime),
+  index("coverage_shadow_log_result_close_time_idx").on(t.result, t.closeTime),
+]);
+
+// Batch 4 shadow 3a (owner-authorized 2026-12-27): factor-16
+// market-free, weight 0. Same 29 legs/equation/inputs as live
+// kronos29 with factor 16 (Prediction-market gap, the Kalshi-price
+// import) removed: treated unavailable (weight 0) and the adjustment
+// renormalizes over the remaining available non-factor-1 weight —
+// exactly the live coverage semantics for an unavailable factor, no
+// other renormalization. Coverage is reported identical to live and
+// the live Quiet state/cap 58 applies identically, so any difference
+// from live attributes to factor 16 alone. One row per recorded
+// window (same pass/instant as the windows row; below the recording
+// floor no window and no shadow row), status='unavailable' with a
+// reason when the shadow itself cannot compute — never invented.
+// Graded on official yes/no only; paired Brier vs live + market.
+// Separate identity/storage/aggregates from every other shadow and
+// from the live record/headline/$5 book, which it never moves.
+export const factor16ShadowLog = sqliteTable("factor16_shadow_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticker: text("ticker").notNull().unique(),
+  openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
+  closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
+  floorStrike: real("floor_strike").notNull(),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+  recordMinute: real("record_minute").notNull(),
+  late: integer("late").notNull().default(0),
+  status: text("status", { enum: ["available", "unavailable"] }).notNull(),
+  unavailableReason: text("unavailable_reason"),
+  direction: text("direction", { enum: ["UP", "DOWN"] }).notNull(),
+  shadowDirection: text("shadow_direction", { enum: ["UP", "DOWN"] }),
+  quiet: integer("quiet").notNull().default(0),
+  liveUncappedProbUp: real("live_uncapped_prob_up").notNull(),
+  liveCappedProbUp: real("live_capped_prob_up").notNull(),
+  shadowUncappedProbUp: real("shadow_uncapped_prob_up"),
+  shadowCappedProbUp: real("shadow_capped_prob_up"),
+  marketMidUp: real("market_mid_up"),
+  marketAskUp: real("market_ask_up"),
+  // Gate E2 (2026-12-28): stored NO ask (percent), same instant
+  // and rule as marketAskUp. Null on pre-E2 rows / absent or
+  // >=100% quote = unpriced, never derived. No backfill.
+  marketAskDown: real("market_ask_down"),
+  coverage: real("coverage").notNull(),
+  availableNonF1Weight: real("available_non_f1_weight").notNull(),
+  totalNonF1Weight: real("total_non_f1_weight").notNull(),
+  availableBaseWeight: real("available_base_weight").notNull(),
+  adjScore: real("adj_score").notNull(),
+  shadowAdjScore: real("shadow_adj_score"),
+  factor16Score: real("factor16_score"),
+  factor16Available: integer("factor16_available").notNull().default(0),
+  shadowVersion: text("shadow_version").notNull(),
+  result: text("result", { enum: ["UP", "DOWN"] }),
+  expirationValue: real("expiration_value"),
+  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (t) => [
+  index("factor16_shadow_log_close_time_idx").on(t.closeTime),
+  index("factor16_shadow_log_result_close_time_idx").on(t.result, t.closeTime),
+]);
+
+// Batch 4 shadow 3b (owner-authorized 2026-12-27): factor-4
+// genuinely-prior snapshot + no-renormalization coverage, weight 0.
+// Factor 4's decay compares current imbalance only against a stored
+// snapshot with a distinct identity, age 45-300s at the brain as-of
+// (self/near-self comparison impossible by construction); with no
+// such prior, shadow factor 4 is unavailable (weight 0). The shadow
+// adjScore divides by the TOTAL non-factor-1 base weight (96.5),
+// never renormalizing over available weight; coverage is reported
+// and the shadow is unavailable below the stated floor (shadow
+// available base weight >= 75, the recording floor). Factor 16 and
+// the live Quiet state/cap 58 are identical to live. Reconciliation
+// with the K-BUG-05 coverage-scaled shadow: no-renorm adjScore is
+// adjScore x coverage given identical factor scores (up to live
+// adjScore's rounded factor-1 weight, ~1e-4),
+// so 3b differs from K-BUG-05 essentially only through the genuine-prior
+// factor-4 score/availability — separate log/aggregates, evidence
+// counts are never pooled or double-counted across the two.
+// Prior snapshot identity/taken-at/imbalance are stored on the row
+// so the comparison stays auditable after snapshots prune (48h).
+export const factor4CoverageShadowLog = sqliteTable("factor4_coverage_shadow_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticker: text("ticker").notNull().unique(),
+  openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
+  closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
+  floorStrike: real("floor_strike").notNull(),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+  recordMinute: real("record_minute").notNull(),
+  late: integer("late").notNull().default(0),
+  status: text("status", { enum: ["available", "unavailable"] }).notNull(),
+  unavailableReason: text("unavailable_reason"),
+  direction: text("direction", { enum: ["UP", "DOWN"] }).notNull(),
+  shadowDirection: text("shadow_direction", { enum: ["UP", "DOWN"] }),
+  quiet: integer("quiet").notNull().default(0),
+  liveUncappedProbUp: real("live_uncapped_prob_up").notNull(),
+  liveCappedProbUp: real("live_capped_prob_up").notNull(),
+  shadowUncappedProbUp: real("shadow_uncapped_prob_up"),
+  shadowCappedProbUp: real("shadow_capped_prob_up"),
+  marketMidUp: real("market_mid_up"),
+  marketAskUp: real("market_ask_up"),
+  // Gate E2 (2026-12-28): stored NO ask (percent), same instant
+  // and rule as marketAskUp. Null on pre-E2 rows / absent or
+  // >=100% quote = unpriced, never derived. No backfill.
+  marketAskDown: real("market_ask_down"),
+  coverage: real("coverage").notNull(),
+  availableNonF1Weight: real("available_non_f1_weight").notNull(),
+  totalNonF1Weight: real("total_non_f1_weight").notNull(),
+  availableBaseWeight: real("available_base_weight").notNull(),
+  shadowAvailableBaseWeight: real("shadow_available_base_weight").notNull(),
+  coverageFloor: real("coverage_floor").notNull(),
+  adjScore: real("adj_score").notNull(),
+  shadowAdjScore: real("shadow_adj_score"),
+  factor4LiveScore: real("factor4_live_score"),
+  factor4ShadowScore: real("factor4_shadow_score"),
+  factor4Available: integer("factor4_available").notNull().default(0),
+  currentImbalance: real("current_imbalance"),
+  priorSnapshotId: integer("prior_snapshot_id"),
+  priorSnapshotTakenAt: integer("prior_snapshot_taken_at", { mode: "timestamp_ms" }),
+  priorSnapshotAgeSec: real("prior_snapshot_age_sec"),
+  priorImbalance: real("prior_imbalance"),
+  shadowVersion: text("shadow_version").notNull(),
+  result: text("result", { enum: ["UP", "DOWN"] }),
+  expirationValue: real("expiration_value"),
+  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (t) => [
+  index("factor4_coverage_shadow_log_close_time_idx").on(t.closeTime),
+  index("factor4_coverage_shadow_log_result_close_time_idx").on(t.result, t.closeTime),
+]);
+
+// Methodology A M9 settlement-shaped shadow (owner-approved
+// 2026-12-28, weight 0): standalone settlement-average probability
+// with exact Brownian final-60s-average variance (tau_eff), drift-
+// adjusted forecast average, final-minute locked-print estimate
+// labeled (observed 1s prints unavailable), and constituent-spread
+// uncertainty. Separate identity/storage/aggregates/display from
+// radar lens/tau and every other shadow; logged in the same pass as
+// the recorded window, graded official yes/no only, paired Brier vs
+// live brain + market on identical primary windows. Never moves the
+// live call, Quiet, $5 book, record, or headline.
+export const settlementShadowLog = sqliteTable("settlement_shadow_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticker: text("ticker").notNull().unique(),
+  openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
+  closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
+  floorStrike: real("floor_strike").notNull(),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+  recordMinute: real("record_minute").notNull(),
+  late: integer("late").notNull().default(0),
+  status: text("status", { enum: ["available", "unavailable"] }).notNull(),
+  unavailableReason: text("unavailable_reason"),
+  direction: text("direction", { enum: ["UP", "DOWN"] }).notNull(),
+  shadowDirection: text("shadow_direction", { enum: ["UP", "DOWN"] }),
+  quiet: integer("quiet").notNull().default(0),
+  liveUncappedProbUp: real("live_uncapped_prob_up").notNull(),
+  liveCappedProbUp: real("live_capped_prob_up").notNull(),
+  shadowUncappedProbUp: real("shadow_uncapped_prob_up"),
+  shadowCappedProbUp: real("shadow_capped_prob_up"),
+  marketMidUp: real("market_mid_up"),
+  marketAskUp: real("market_ask_up"),
+  // Gate E2 (2026-12-28): stored NO ask (percent), same instant
+  // and rule as marketAskUp. Null on pre-E2 rows / absent or
+  // >=100% quote = unpriced, never derived. No backfill.
+  marketAskDown: real("market_ask_down"),
+  coverage: real("coverage").notNull(),
+  availableNonF1Weight: real("available_non_f1_weight").notNull(),
+  totalNonF1Weight: real("total_non_f1_weight").notNull(),
+  availableBaseWeight: real("available_base_weight").notNull(),
+  adjScore: real("adj_score").notNull(),
+  shadowAdjScore: real("shadow_adj_score"),
+  forecastAvg: real("forecast_avg"),
+  tauEffSec: real("tau_eff_sec"),
+  sigmaAvgPct: real("sigma_avg_pct"),
+  driftPctMin: real("drift_pct_min"),
+  lockedPrintsEst: integer("locked_prints_est"),
+  lockedAvgEst: real("locked_avg_est"),
+  spreadUsd: real("spread_usd"),
+  shadowVersion: text("shadow_version").notNull(),
+  result: text("result", { enum: ["UP", "DOWN"] }),
+  expirationValue: real("expiration_value"),
+  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (t) => [
+  index("settlement_shadow_log_close_time_idx").on(t.closeTime),
+  index("settlement_shadow_log_result_close_time_idx").on(t.result, t.closeTime),
+]);
+
+// Methodology A M10 sign-correction shadow (owner-approved
+// 2026-12-28, weight 0): verified Coinbase trade `side` is the MAKER
+// side (official docs + live tape), so live factors 5/13/15/17 and
+// buyers% read the tape inverted; Kraken/OKX sides are taker side
+// and stay as-is. This shadow recomputes the identical 29-factor
+// equation with only the Coinbase-side signs corrected (5/13/15,
+// Coinbase leg of 17, buyers%) plus word-boundary RSS tone for
+// factor 24 (substring matching false-fires, e.g. "bank" -> "ban").
+// Factor 16 double-count is covered by the separate 3a shadow.
+// Live brain unchanged by M10; corrections earn weight only via
+// paired-Brier evidence + owner approval + a new era.
+export const signcheckShadowLog = sqliteTable("signcheck_shadow_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticker: text("ticker").notNull().unique(),
+  openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
+  closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
+  floorStrike: real("floor_strike").notNull(),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+  recordMinute: real("record_minute").notNull(),
+  late: integer("late").notNull().default(0),
+  status: text("status", { enum: ["available", "unavailable"] }).notNull(),
+  unavailableReason: text("unavailable_reason"),
+  direction: text("direction", { enum: ["UP", "DOWN"] }).notNull(),
+  shadowDirection: text("shadow_direction", { enum: ["UP", "DOWN"] }),
+  quiet: integer("quiet").notNull().default(0),
+  liveUncappedProbUp: real("live_uncapped_prob_up").notNull(),
+  liveCappedProbUp: real("live_capped_prob_up").notNull(),
+  shadowUncappedProbUp: real("shadow_uncapped_prob_up"),
+  shadowCappedProbUp: real("shadow_capped_prob_up"),
+  marketMidUp: real("market_mid_up"),
+  marketAskUp: real("market_ask_up"),
+  // Fixes 1-6 (2026-12-28): stored NO ask (percent) so the M10
+  // review packet after-fee book prices DOWN shadow calls from a
+  // stored executable ask, never derived/invented. Null on rows
+  // recorded before this column — excluded from after-fee, counted.
+  marketAskDown: real("market_ask_down"),
+  coverage: real("coverage").notNull(),
+  availableNonF1Weight: real("available_non_f1_weight").notNull(),
+  totalNonF1Weight: real("total_non_f1_weight").notNull(),
+  availableBaseWeight: real("available_base_weight").notNull(),
+  adjScore: real("adj_score").notNull(),
+  shadowAdjScore: real("shadow_adj_score"),
+  liveBuyersPct: real("live_buyers_pct"),
+  correctedBuyersPct: real("corrected_buyers_pct"),
+  correctionsJson: text("corrections_json"),
+  rssToneLive: real("rss_tone_live"),
+  rssToneCorrected: real("rss_tone_corrected"),
+  shadowVersion: text("shadow_version").notNull(),
+  result: text("result", { enum: ["UP", "DOWN"] }),
+  expirationValue: real("expiration_value"),
+  gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (t) => [
+  index("signcheck_shadow_log_close_time_idx").on(t.closeTime),
+  index("signcheck_shadow_log_result_close_time_idx").on(t.result, t.closeTime),
+]);
+
+// Methodology A M18 canonical server-side Quiet counters
+// (owner-approved 2026-12-28): brain-zone calling/observing state
+// entries observed by server passes (polls + 1-minute cron) for the
+// current window, validated inputs only (live brain + current
+// market + data-quality floor). Replaces device-observed counters;
+// flips between server passes can still be missed and are labeled
+// as such. One row per window; history rows are never rewritten
+// except the live window's own counter transitions.
+export const quietCounters = sqliteTable("quiet_counters", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticker: text("ticker").notNull().unique(),
+  openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
+  closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
+  calls: integer("calls").notNull().default(0),
+  observing: integer("observing").notNull().default(0),
+  observations: integer("observations").notNull().default(0),
+  lastCategory: text("last_category", { enum: ["calling", "observing"] }),
+  counterVersion: text("counter_version").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (t) => [
+  index("quiet_counters_close_time_idx").on(t.closeTime),
+]);
+
+// ---- Repo-only tables (pre-parity standalone; retained for migration
+// safety, unused by the Space brain/actions, never exported) ----
 
 // Web Push alerts (migration 0010). Device subscriptions are per browser /
 // Home Screen app; the VAPID key pair is generated once by the Space and

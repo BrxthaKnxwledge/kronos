@@ -42,7 +42,7 @@ const buildVersion = (() => {
 })();
 const builtAt = new Date().toISOString();
 
-// ---- Kronos PWA files (iOS Home Screen + Web Push) -------------------------
+// ---- Kronos PWA files (iOS Home Screen installability) -------------------------
 // The Space daemon serves index.html at the document base and built files
 // only under ./assets/* — a root-level manifest.webmanifest or sw.js 404s
 // (see the comment in @hatch/space-sdk/build). So the manifest, icons, and
@@ -50,9 +50,7 @@ const builtAt = new Date().toISOString();
 // (assets are immutable-cached). The manifest uses relative start_url/scope
 // ("../../" from assets/pwa/ = the Space document base), so it works at
 // /spaces/v2/<slug>/ and behind a reverse-proxy prefix. The service worker
-// is scoped to assets/pwa/; the page is outside that scope, so the client
-// subscribes through the registration returned by register() and never
-// waits on navigator.serviceWorker.ready.
+// is scoped to assets/pwa/ (offline shell only; no push handlers).
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, "pwa");
@@ -130,14 +128,15 @@ await writeFile(join(outDir, manifestFile), manifestBytes);
 // M19 offline shell: the service worker precaches the manifest + icons
 // (app document is added at install). The precache list and a cache
 // version derived from it are injected here; unreplaced placeholders or a
-// missing same-origin validation fail the build, not the phone.
+// missing fetch handler fail the build, not the phone.
 const precache = [manifestFile, icon180, icon192, icon512, iconMaskable]
   .map((file) => `./${file}`);
 const cacheVersion = shortHash(Buffer.from(precache.join("|"), "utf8"));
 const swText = (await readFile(join(srcDir, "sw.js"), "utf8"))
   .replace("/*__KRONOS_PRECACHE__*/[]", JSON.stringify(precache))
   .replace('/*__KRONOS_CACHE_VERSION__*/"dev"', JSON.stringify(cacheVersion));
-if (swText.includes("__KRONOS_") || !swText.includes("sameOriginIconUrl")
+if (swText.includes("__KRONOS_")
+  || swText.includes('addEventListener("push"')
   || !swText.includes('addEventListener("fetch"')) {
   throw new Error("service worker precache/validation injection failed");
 }

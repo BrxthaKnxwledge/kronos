@@ -35,11 +35,22 @@ async function main(): Promise<number> {
     no_bid_dollars: "0.46",
     status: "active",
   };
-  const candles = Array.from({ length: 30 }, (_, i) => {
-    const t = Math.floor((now - (30 - i) * 60_000) / 1000);
-    const close = 49995 + i * 0.9;
+  // Space recording floor: >=60 fresh candles, >=2 fresh constituents,
+  // available base weight >=75 — mock enough legs for a real recorded
+  // row so History exports render (empty ledger hides them honestly).
+  const candles = Array.from({ length: 180 }, (_, i) => {
+    const t = Math.floor((now - (180 - i) * 60_000) / 1000);
+    const close = 49900 + i * 0.7 + Math.sin(i / 9) * 8;
     return [t, close - 3, close + 3, close - 1, close, 10];
   });
+  const ethCandles = candles.map(([t, lo, hi, open, close, vol]) =>
+    [t, lo / 20, hi / 20, open / 20, close / 20, vol]);
+  const krakenCandles = candles.map(([t, lo, hi, open, close, vol]) =>
+    [t, String(open), String(hi), String(lo), String(close), String(close), String(vol), 10]);
+  const cbTrades = Array.from({ length: 120 }, (_, i) => ({
+    side: i % 3 === 0 ? "sell" : "buy", size: "0.05", price: "50020",
+    time: new Date(now - i * 1000).toISOString(),
+  }));
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request) => {
@@ -57,14 +68,46 @@ async function main(): Promise<number> {
     }
     if (url.includes("api.gemini.com/v1/pubticker/btcusd")) return Response.json({ last: "50020.0" });
     if (url.includes("/products/BTC-USD/candles")) return Response.json(candles);
-    if (url.includes("/products/ETH-USD/candles")) return Response.json([]);
+    if (url.includes("/products/ETH-USD/candles")) return Response.json(ethCandles);
+    if (url.includes("api.kraken.com/0/public/OHLC")) {
+      return Response.json({ result: { XXBTZUSD: krakenCandles } });
+    }
+    if (url.includes("api.kraken.com/0/public/Trades")) {
+      return Response.json({ result: { XXBTZUSD: Array.from({ length: 60 }, (_, i) =>
+        ["50021", "0.05", Math.floor(now / 1000) - i, i % 3 === 0 ? "s" : "b"]) } });
+    }
+    if (url.includes("okx.com/api/v5/market/ticker")) {
+      return Response.json({ data: [{ last: "50025" }] });
+    }
+    if (url.includes("okx.com/api/v5/public/funding-rate")) {
+      return Response.json({ data: [{ fundingRate: "0.0001" }] });
+    }
+    if (url.includes("okx.com/api/v5/public/open-interest")) {
+      return Response.json({ data: [{ oiUsd: "1000000000" }] });
+    }
+    if (url.includes("long-short-account-ratio")) {
+      return Response.json({ data: [[String(now), "1.1"]] });
+    }
+    if (url.includes("okx.com/api/v5/market/trades")) {
+      return Response.json({ data: Array.from({ length: 60 }, (_, i) =>
+        ({ side: i % 3 === 0 ? "sell" : "buy", sz: "1" })) });
+    }
+    if (url.includes("deribit.com/api/v2/public/get_book_summary_by_currency")) {
+      return Response.json({ result: [
+        { instrument_name: "BTC-28DEC26-50000-C", open_interest: 100, mark_iv: 40 },
+        { instrument_name: "BTC-28DEC26-51000-P", open_interest: 80, mark_iv: 42 },
+      ] });
+    }
+    if (url.includes("get_volatility_index_data")) {
+      return Response.json({ result: { data: [[now - 3600_000, 40, 41, 39, 40]] } });
+    }
     if (url.includes("/products/BTC-USD/book")) {
       return Response.json({
         bids: [["50019.0", "2.0"], ["50000.0", "3.0"]],
         asks: [["50021.0", "1.5"], ["50040.0", "2.0"]],
       });
     }
-    if (url.includes("/products/BTC-USD/trades")) return Response.json([]);
+    if (url.includes("/products/BTC-USD/trades")) return Response.json(cbTrades);
     if (url.includes("/orderbook")) {
       return Response.json({
         orderbook_fp: { yes_dollars: [["0.55", "100"]], no_dollars: [["0.45", "100"]] },
