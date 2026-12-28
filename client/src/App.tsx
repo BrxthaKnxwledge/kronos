@@ -558,6 +558,20 @@ async function registerKronosWorker(cfg: PwaConfig): Promise<ServiceWorkerRegist
   return reg;
 }
 
+// Per-device push owner token: issued by the server at registration, stored
+// only on this device, required for prefs/snooze/mute/test/unsubscribe so
+// the endpoint string alone does not authorize changes.
+const PUSH_OWNER_TOKEN_KEY = "kronos-push-owner-token";
+function readPushOwnerToken(): string | undefined {
+  try { return localStorage.getItem(PUSH_OWNER_TOKEN_KEY) ?? undefined; } catch { return undefined; }
+}
+function storePushOwnerToken(token: string | null | undefined): void {
+  try {
+    if (token) localStorage.setItem(PUSH_OWNER_TOKEN_KEY, token);
+    else localStorage.removeItem(PUSH_OWNER_TOKEN_KEY);
+  } catch { /* storage unavailable: token lasts for this page only via refs */ }
+}
+
 function pushKeysOf(sub: PushSubscription): { p256dh: string; auth: string } {
   const keys = sub.toJSON().keys;
   return { p256dh: keys?.p256dh ?? "", auth: keys?.auth ?? "" };
@@ -619,13 +633,17 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
             const res = await api.subscribePush({
               endpoint: sub.endpoint, p256dh: keys.p256dh, auth: keys.auth,
               openUrl: cfg.openUrl, iconUrl: cfg.iconUrl,
+              ownerToken: readPushOwnerToken(),
             });
             if (cancelled) return;
             if (res.ok) {
+              storePushOwnerToken(res.ownerToken);
               endpointRef.current = sub.endpoint;
               setActive(true);
               setPrefs(res.prefs);
               setDeliveryStatus(res.status ?? null);
+            } else {
+              setError("This device's alert registration was rejected. Turn alerts off, then on again to re-register this device.");
             }
           }
         }
@@ -689,8 +707,9 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       if (sub) {
         const current = sub.options?.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
         if (current && !bytesEqual(current, keyBytes)) {
-          await api.unsubscribePush({ endpoint: sub.endpoint }).catch(() => undefined);
+          await api.unsubscribePush({ endpoint: sub.endpoint, ownerToken: readPushOwnerToken() }).catch(() => undefined);
           await sub.unsubscribe();
+          storePushOwnerToken(null);
           sub = null;
         }
       }
@@ -702,8 +721,10 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
       const res = await api.subscribePush({
         endpoint: sub.endpoint, p256dh: keys.p256dh, auth: keys.auth,
         openUrl: cfg.openUrl, iconUrl: cfg.iconUrl,
+        ownerToken: readPushOwnerToken(),
       });
-      if (!res.ok) throw new Error("The Space did not accept this subscription");
+      if (!res.ok) throw new Error("The Space did not accept this subscription. Turn alerts off, then on again to re-register this device.");
+      storePushOwnerToken(res.ownerToken);
       endpointRef.current = sub.endpoint;
       setActive(true);
       setPrefs(res.prefs);
@@ -726,11 +747,12 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
         const reg = regRef.current ?? await navigator.serviceWorker.getRegistration(cfg.scope);
         const sub = reg ? await reg.pushManager.getSubscription() : null;
         if (sub) {
-          await api.unsubscribePush({ endpoint: sub.endpoint }).catch(() => undefined);
+          await api.unsubscribePush({ endpoint: sub.endpoint, ownerToken: readPushOwnerToken() }).catch(() => undefined);
           await sub.unsubscribe();
         }
       }
-      if (known) await api.unsubscribePush({ endpoint: known }).catch(() => undefined);
+      if (known) await api.unsubscribePush({ endpoint: known, ownerToken: readPushOwnerToken() }).catch(() => undefined);
+      storePushOwnerToken(null);
       endpointRef.current = null;
       setActive(false);
       setDeliveryStatus(null);
@@ -751,7 +773,7 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
     const endpoint = endpointRef.current;
     if (!endpoint) return;
     try {
-      const res = await api.updatePushPrefs({ endpoint, prefs: next });
+      const res = await api.updatePushPrefs({ endpoint, prefs: next, ownerToken: readPushOwnerToken() });
       if (!res.ok) {
         setPrefs(prev);
         setError("This device's subscription was not found on the Space. Turn alerts off, then on again.");
@@ -770,7 +792,7 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
     if (!endpoint || busy) return;
     setError(null); setNote(null);
     try {
-      const res = await api.snoozePush({ endpoint, minutes });
+      const res = await api.snoozePush({ endpoint, minutes, ownerToken: readPushOwnerToken() });
       if (!res.ok) {
         setError("This device's subscription was not found on the Space. Turn alerts off, then on again.");
         return;
@@ -788,7 +810,7 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
     const mute = deliveryStatus?.mutedTicker !== ticker;
     setError(null); setNote(null);
     try {
-      const res = await api.mutePushWindow({ endpoint, ticker: mute ? ticker : "" });
+      const res = await api.mutePushWindow({ endpoint, ticker: mute ? ticker : "", ownerToken: readPushOwnerToken() });
       if (!res.ok) {
         setError("This device's subscription was not found on the Space. Turn alerts off, then on again.");
         return;
@@ -810,7 +832,7 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
     }
     setTesting(true);
     try {
-      const res = await api.sendTestPush({ endpoint });
+      const res = await api.sendTestPush({ endpoint, ownerToken: readPushOwnerToken() });
       if (res.status) setDeliveryStatus(res.status);
       if (res.ok) setNote(res.message); else setError(res.message);
     } catch (e) {

@@ -75,6 +75,10 @@ describe("SQLite migrations", () => {
         "minute5", "flip", "quiet", "trade_settled", "feed_health",
         "snooze_until", "muted_ticker",
         "last_delivery_at", "last_delivery_ok", "last_delivery_status", "last_delivery_error", "last_delivery_kind",
+        "owner_token_hash",
+      ]));
+      expect(await columnNames("push_alert_log")).toEqual(expect.arrayContaining([
+        "event_key", "ticker", "kind", "status", "attempts", "sent_at",
       ]));
       expect(await columnNames("feed_health")).toEqual(expect.arrayContaining([
         "feed_key", "name", "critical", "last_ok_at", "failing_since", "last_zero_reason",
@@ -86,7 +90,7 @@ describe("SQLite migrations", () => {
       ]));
 
       const migrationsResult = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsResult.rows[0]?.n)).toBe(17);
+      expect(Number(migrationsResult.rows[0]?.n)).toBe(18);
 
       await opened.db.insert(schema.windows).values({
         ticker: "KXBTC15M-PERSIST-00",
@@ -101,7 +105,7 @@ describe("SQLite migrations", () => {
       const rows = await opened.db.select().from(schema.windows);
       expect(rows.map((r) => r.ticker)).toEqual(["KXBTC15M-PERSIST-00"]);
       const migrationsAgain = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsAgain.rows[0]?.n)).toBe(17);
+      expect(Number(migrationsAgain.rows[0]?.n)).toBe(18);
     } finally {
       try { opened.client.close(); } catch { /* already closed */ }
       await rm(tempDir, { recursive: true, force: true });

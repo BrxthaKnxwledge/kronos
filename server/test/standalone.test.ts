@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { defineAction, z } from "@hatch/space-sdk";
 import {
-  createApp, loadConfig, sendUptimePing, startAlertLoop, startSchedulerLoop,
+  AUTH_FAIL_LIMIT, createApp, loadConfig, redactDatabaseUrl, sendUptimePing,
+  startAlertLoop, startSchedulerLoop,
   type ActionTable, type AppDb, type Logger,
 } from "../src/standalone";
 
@@ -58,10 +59,14 @@ function actionRequest(body: unknown, headers: Record<string, string> = {}): Req
 }
 
 describe("loadConfig", () => {
-  test("uses safe standalone defaults", () => {
-    const config = loadConfig({});
+  test("fails closed without auth; explicit opt-out binds loopback by default", () => {
+    expect(() => loadConfig({})).toThrow("ALLOW_UNAUTHENTICATED");
+    expect(() => loadConfig({ HOST: "0.0.0.0" })).toThrow("Refusing to start without authentication");
+    const config = loadConfig({ ALLOW_UNAUTHENTICATED: "1" });
     expect(config.port).toBe(3000);
-    expect(config.hostname).toBe("0.0.0.0");
+    expect(config.hostname).toBe("127.0.0.1");
+    expect(config.allowUnauthenticated).toBe(true);
+    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", HOST: "0.0.0.0" }).hostname).toBe("0.0.0.0");
     expect(config.alertIntervalMs).toBe(60_000);
     expect(config.lockIntervalMs).toBe(60_000);
     expect(config.alertsEnabled).toBe(true);
@@ -77,6 +82,7 @@ describe("loadConfig", () => {
 
   test("parses backup, uptime ping, and proxy trust settings", () => {
     const config = loadConfig({
+      ALLOW_UNAUTHENTICATED: "1",
       BACKUP_DIR: "/tmp/kronos-backups",
       BACKUP_KEEP: "3",
       BACKUP_INTERVAL_MS: "0",
@@ -88,14 +94,14 @@ describe("loadConfig", () => {
     expect(config.backupIntervalMs).toBe(0);
     expect(config.uptimePingUrl).toBe("https://hc-ping.com/abc");
     expect(config.trustProxy).toBe(true);
-    expect(loadConfig({ TRUST_PROXY: "false" }).trustProxy).toBe(false);
+    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", TRUST_PROXY: "false" }).trustProxy).toBe(false);
 
-    expect(() => loadConfig({ BACKUP_KEEP: "0" })).toThrow("BACKUP_KEEP");
-    expect(() => loadConfig({ BACKUP_KEEP: "51" })).toThrow("BACKUP_KEEP");
-    expect(() => loadConfig({ BACKUP_INTERVAL_MS: "1000" })).toThrow("BACKUP_INTERVAL_MS");
-    expect(() => loadConfig({ UPTIME_PING_URL: "ftp://example.test/ping" })).toThrow("UPTIME_PING_URL");
-    expect(() => loadConfig({ UPTIME_PING_URL: "not a url" })).toThrow("UPTIME_PING_URL");
-    expect(() => loadConfig({ TRUST_PROXY: "maybe" })).toThrow("TRUST_PROXY");
+    expect(() => loadConfig({ ALLOW_UNAUTHENTICATED: "1", BACKUP_KEEP: "0" })).toThrow("BACKUP_KEEP");
+    expect(() => loadConfig({ ALLOW_UNAUTHENTICATED: "1", BACKUP_KEEP: "51" })).toThrow("BACKUP_KEEP");
+    expect(() => loadConfig({ ALLOW_UNAUTHENTICATED: "1", BACKUP_INTERVAL_MS: "1000" })).toThrow("BACKUP_INTERVAL_MS");
+    expect(() => loadConfig({ ALLOW_UNAUTHENTICATED: "1", UPTIME_PING_URL: "ftp://example.test/ping" })).toThrow("UPTIME_PING_URL");
+    expect(() => loadConfig({ ALLOW_UNAUTHENTICATED: "1", UPTIME_PING_URL: "not a url" })).toThrow("UPTIME_PING_URL");
+    expect(() => loadConfig({ ALLOW_UNAUTHENTICATED: "1", TRUST_PROXY: "maybe" })).toThrow("TRUST_PROXY");
   });
 
   test("keeps the lock timer on when alerts are off and normalizes auth/base path", () => {
@@ -111,8 +117,8 @@ describe("loadConfig", () => {
     expect(config.auth).toEqual({ user: "kronos", password: "secret" });
     expect(config.basePath).toBe("/kronos");
 
-    expect(loadConfig({ ALERT_INTERVAL_MS: "30000" }).lockIntervalMs).toBe(30_000);
-    expect(loadConfig({ ALERT_INTERVAL_MS: "0", LOCK_INTERVAL_MS: "15000" }).lockIntervalMs).toBe(15_000);
+    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", ALERT_INTERVAL_MS: "30000" }).lockIntervalMs).toBe(30_000);
+    expect(loadConfig({ ALLOW_UNAUTHENTICATED: "1", ALERT_INTERVAL_MS: "0", LOCK_INTERVAL_MS: "15000" }).lockIntervalMs).toBe(15_000);
   });
 
   test("rejects invalid ports, intervals, and half-configured auth", () => {
@@ -137,7 +143,8 @@ describe("standalone HTTP app", () => {
 
     const health = await app(new Request("https://example.test/kronos/healthz"));
     expect(health.status).toBe(200);
-    expect(await health.json()).toEqual({ ok: true, dbBytes: null, snapshotRetentionHours: 48, backups: null, uptimePing: false });
+    // Minimal liveness only: no DB/backup/config details leak unauthenticated.
+    expect(await health.json()).toEqual({ ok: true });
     expect(health.headers.get("cache-control")).toBe("no-store");
 
     const head = await app(new Request("https://example.test/healthz", { method: "HEAD" }));
@@ -168,28 +175,39 @@ describe("standalone HTTP app", () => {
     expect(home.headers.get("x-content-type-options")).toBe("nosniff");
   });
 
-  test("reports database size, backup count, and uptime ping state on healthz", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "kronos-health-test-"));
-    try {
-      const dbPath = join(dir, "kronos.db");
-      const backupDir = join(dir, "backups");
-      await writeFile(dbPath, "12345");
-      await writeFile(`${dbPath}-wal`, "123");
-      await mkdir(backupDir, { recursive: true });
-      await writeFile(join(backupDir, "kronos-20261228-000000-000.db"), "backup");
-      await writeFile(join(backupDir, "notes.txt"), "ignore");
-      const app = createApp({
-        db: fakeDb, table, clientDist, logger: silentLogger,
-        databasePath: dbPath, backupDir, uptimePingEnabled: true,
-      });
-      const health = await app(new Request("https://example.test/healthz"));
-      expect(health.status).toBe(200);
-      expect(await health.json()).toEqual({
-        ok: true, dbBytes: 8, snapshotRetentionHours: 48, backups: 1, uptimePing: true,
-      });
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+  test("rate limits failed Basic auth attempts, including GET /", async () => {
+    const app = createApp({
+      db: fakeDb, table, clientDist, logger: silentLogger,
+      auth: { user: "kronos", password: "secret" },
+    });
+    const wrong = () => app(new Request("https://example.test/", {
+      headers: { Authorization: authHeader("kronos", "wrong") },
+    }), "10.9.9.9");
+    for (let i = 0; i < AUTH_FAIL_LIMIT; i++) expect((await wrong()).status).toBe(401);
+    const limited = await wrong();
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    // A different client is unaffected; credential-less probes never count.
+    const other = await app(new Request("https://example.test/", {
+      headers: { Authorization: authHeader("kronos", "wrong") },
+    }), "10.9.9.10");
+    expect(other.status).toBe(401);
+    for (let i = 0; i < AUTH_FAIL_LIMIT + 5; i++) {
+      expect((await app(new Request("https://example.test/"), "10.9.9.11")).status).toBe(401);
     }
+    const ok = await app(new Request("https://example.test/", {
+      headers: { Authorization: authHeader("kronos", "secret") },
+    }), "10.9.9.11");
+    expect(ok.status).toBe(200);
+  });
+
+  test("redacts database URL credentials for logs", () => {
+    expect(redactDatabaseUrl("libsql://db.example.test?authToken=sekrit"))
+      .toBe("libsql://db.example.test");
+    expect(redactDatabaseUrl("postgres://user:pass@db.example.test:5432/kronos?sslmode=require"))
+      .toBe("postgres://db.example.test:5432/kronos");
+    expect(redactDatabaseUrl("file:/data/kronos.db")).toBe("file:/data/kronos.db");
+    expect(redactDatabaseUrl("file::memory:")).toBe("file:(memory)");
   });
 
   test("uses the first X-Forwarded-For or X-Real-IP only when TRUST_PROXY is on", async () => {

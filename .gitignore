@@ -5,3 +5,12 @@ client/dist/
 server/dist/
 data/
 .env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite*
+backups/
+*.zip
+*.bundle
+*.db.*

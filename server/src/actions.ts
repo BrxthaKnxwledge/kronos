@@ -29,10 +29,14 @@
 // flows have no keyless source and are never included). Any proxy fetch
 // failure → that factor is UNAVAILABLE at weight 0, never invented.
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, lt } from "drizzle-orm";
+import { and, desc, eq, lt, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
-import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, type VapidKeys } from "./push";
+import {
+  generateOwnerToken, generateVapidKeys, hashOwnerToken, mapWithConcurrency,
+  ownerTokenMatches, sendWebPush, validPushEndpoint,
+  type PushPayload, type VapidKeys,
+} from "./push";
 import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
 import {
   MINUTE_5_FETCH_GRACE_MS, MINUTE_5_LOCK_OFFSET_MS, isOverGrace, minute5InputCutoffMs,
@@ -1440,7 +1444,10 @@ async function syncFeedHealth(ctx: Ctx, snap: Snapshot, slow: SlowData | null, d
     await recordFeedHealth(ctx, [...snap.feeds, ...slowFeedProbes(slow)]);
     snap.feedsRecorded = true;
   }
-  if (dispatchAlerts) await dispatchFeedHealthAlerts(ctx);
+  if (dispatchAlerts) {
+    await dispatchFeedHealthAlerts(ctx);
+    await retryFailedSettlementAlerts(ctx).catch(() => undefined);
+  }
 }
 
 // ---------- record + grade ----------
@@ -2683,7 +2690,17 @@ async function ensureVapid(ctx: Ctx): Promise<VapidKeys> {
   return row ? { publicKey: row.publicKey, privateKey: row.privateKey } : keys;
 }
 
-const MAX_PUSH_SUBSCRIPTIONS = 500;
+// Registry cap: owner devices only. Lowered from 500 so a flood of junk
+// registrations cannot crowd out the owner or fan out to hundreds of
+// endpoints; the cap is enforced atomically inside the INSERT below.
+const MAX_PUSH_SUBSCRIPTIONS = 50;
+const PUSH_FANOUT_CONCURRENCY = 20;
+// A claim stuck in "claimed" longer than this (process died mid-send) may be
+// reclaimed by a later dispatch.
+const PUSH_CLAIM_STALE_MS = 10 * 60_000;
+// Backoff before a failed claim may be retried, so a down push service is
+// not hammered on every 10s poll.
+const PUSH_CLAIM_RETRY_MS = 60_000;
 type PendingAlert = { kind: string; logKey: string; pref: keyof PushPrefs; payload: PushPayload };
 
 // Send one push, retry a non-gone failure once, save the result on the device
@@ -2721,6 +2738,131 @@ async function deliverPush(
   return res;
 }
 
+type PushDeliveryResult = { ok: boolean; status: number; gone: boolean };
+
+/** Deliver to all targets with bounded concurrency (never 500-at-once). */
+async function deliverToTargets(
+  ctx: Ctx,
+  targets: PushSubscriptionRow[],
+  payloadBase: PushPayload,
+  keys: VapidKeys,
+  kind: string,
+): Promise<PushDeliveryResult[]> {
+  return mapWithConcurrency(targets, PUSH_FANOUT_CONCURRENCY, (sub) =>
+    deliverPush(ctx, sub, payloadBase, keys, kind));
+}
+
+/**
+ * Claim one alert event for delivery. Returns the log row id when this caller
+ * owns the claim, or null when another caller already sent/owns it. A row
+ * left "failed" by a total delivery failure (or "claimed" by a process that
+ * died mid-send) is reclaimed atomically, so the alert is retried on the
+ * next dispatch instead of being lost. Callers must compute targets first:
+ * snoozed/muted/preference-off devices never cause a claim.
+ */
+async function claimPushEvent(
+  ctx: Ctx, eventKey: string, ticker: string, kind: string,
+): Promise<number | null> {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  const inserted = await db.insert(schema.pushAlertLog)
+    .values({ eventKey, ticker, kind, status: "claimed", attempts: 1, sentAt: now })
+    .onConflictDoNothing()
+    .returning({ id: schema.pushAlertLog.id });
+  if (inserted.length) return inserted[0]!.id;
+  const row = (await db.select().from(schema.pushAlertLog)
+    .where(eq(schema.pushAlertLog.eventKey, eventKey)).limit(1))[0];
+  if (!row || row.status === "sent") return null;
+  const staleClaim = row.status === "claimed"
+    && Date.now() - row.sentAt.getTime() > PUSH_CLAIM_STALE_MS;
+  const retryReady = row.status === "failed"
+    && Date.now() - row.sentAt.getTime() >= PUSH_CLAIM_RETRY_MS;
+  if (!retryReady && !staleClaim) return null;
+  const reclaimed = await db.update(schema.pushAlertLog)
+    .set({ status: "claimed", attempts: row.attempts + 1, sentAt: now })
+    .where(and(
+      eq(schema.pushAlertLog.id, row.id),
+      eq(schema.pushAlertLog.status, row.status),
+      eq(schema.pushAlertLog.attempts, row.attempts),
+    ))
+    .returning({ id: schema.pushAlertLog.id });
+  return reclaimed.length ? row.id : null;
+}
+
+/**
+ * Close a claim after delivery: "sent" when at least one target accepted (or
+ * every target was gone and removed); "failed" on total failure so the next
+ * dispatch retries. Never throws.
+ */
+async function finishPushClaim(
+  ctx: Ctx, claimId: number, results: PushDeliveryResult[],
+): Promise<void> {
+  const delivered = results.some((r) => r.ok) || results.every((r) => r.gone);
+  const db = ctx.db<typeof schema>();
+  await db.update(schema.pushAlertLog)
+    .set({ status: delivered ? "sent" : "failed" })
+    .where(eq(schema.pushAlertLog.id, claimId))
+    .catch(() => undefined);
+}
+
+// Per-endpoint action rate limits (in-memory, per process). The endpoint is
+// hashed into the bucket key so raw endpoints are not kept in a map. Test
+// sends are the tightest: each one makes the server POST to a push service.
+const pushActionBuckets = new Map<string, { start: number; count: number }>();
+const PUSH_ACTION_LIMITS: Record<string, number> = {
+  subscribePush: 20, updatePushPrefs: 60, unsubscribePush: 60,
+  getPushStatus: 60, snoozePush: 60, mutePushWindow: 60, sendTestPush: 5,
+};
+// New registrations are also capped globally per process, so rotating
+// endpoints cannot fill the registry in one burst.
+const PUSH_NEW_REGISTRATION_LIMIT = 20;
+const PUSH_NEW_REGISTRATION_WINDOW_MS = 3600_000;
+let newRegistrationBucket = { start: 0, count: 0 };
+
+function pushActionRateLimited(action: string, endpoint: string): boolean {
+  const limit = PUSH_ACTION_LIMITS[action] ?? 60;
+  const key = `${action}:${hashOwnerToken(endpoint).slice(0, 24)}`;
+  const now = Date.now();
+  let bucket = pushActionBuckets.get(key);
+  if (!bucket || now - bucket.start >= 60_000) {
+    if (pushActionBuckets.size >= 5000) {
+      for (const [k, b] of pushActionBuckets) {
+        if (now - b.start >= 60_000) pushActionBuckets.delete(k);
+      }
+      while (pushActionBuckets.size >= 5000) {
+        const oldest = pushActionBuckets.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        pushActionBuckets.delete(oldest);
+      }
+    }
+    bucket = { start: now, count: 0 };
+    pushActionBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  return bucket.count > limit;
+}
+
+function newRegistrationRateLimited(): boolean {
+  const now = Date.now();
+  if (now - newRegistrationBucket.start >= PUSH_NEW_REGISTRATION_WINDOW_MS) {
+    newRegistrationBucket = { start: now, count: 0 };
+  }
+  newRegistrationBucket.count += 1;
+  return newRegistrationBucket.count > PUSH_NEW_REGISTRATION_LIMIT;
+}
+
+/**
+ * Authorize a push action on an existing subscription. Once an owner token
+ * is bound, the token is required (endpoint alone is not enough). Legacy
+ * rows with no token yet stay endpoint-authorized until their next subscribe
+ * refresh binds one — documented backward compatibility, closed on the
+ * client's next mount.
+ */
+function pushAuthorized(sub: PushSubscriptionRow, ownerToken: string | undefined): boolean {
+  if (!sub.ownerTokenHash) return true;
+  return ownerTokenMatches(ownerToken, sub.ownerTokenHash);
+}
+
 // Push a stale-feed warning for each critical feed that has had no good
 // reading for FEED_STALE_MS. One event per feed and per outage (key includes
 // the last good time or the start of the failure).
@@ -2743,11 +2885,8 @@ async function dispatchFeedHealthAlerts(ctx: Ctx): Promise<void> {
   for (const f of stale) {
     const ref = f.lastOkAt?.getTime() ?? f.failingSince?.getTime() ?? now;
     const eventKey = `feed:${f.key}:stale:${ref}`;
-    const claimed = await db.insert(schema.pushAlertLog)
-      .values({ eventKey, ticker: `feed:${f.key}`, kind: "feed_stale" })
-      .onConflictDoNothing()
-      .returning({ id: schema.pushAlertLog.id });
-    if (!claimed.length) continue;
+    const claimId = await claimPushEvent(ctx, eventKey, `feed:${f.key}`, "feed_stale");
+    if (claimId == null) continue;
     const mins = Math.max(1, Math.round((now - ref) / 60_000));
     const reason = f.lastZeroReason ?? "Dependent factors show UNAVAILABLE and weight 0.";
     const payloadBase: PushPayload = {
@@ -2755,7 +2894,8 @@ async function dispatchFeedHealthAlerts(ctx: Ctx): Promise<void> {
       body: `${f.name} has no good reading for ${mins} min. ${reason}`.slice(0, 300),
       tag: eventKey,
     };
-    await Promise.all(targets.map((s) => deliverPush(ctx, s, payloadBase, keys, "feed_stale")));
+    const results = await deliverToTargets(ctx, targets, payloadBase, keys, "feed_stale");
+    await finishPushClaim(ctx, claimId, results);
   }
 }
 
@@ -2776,15 +2916,21 @@ export async function dispatchWindowAlerts(
   const wants = (pref: keyof PushPrefs) => subs.some((s) => prefsFromRow(s)[pref]);
   const logRows = await db.select().from(schema.pushAlertLog)
     .where(eq(schema.pushAlertLog.ticker, ticker)).orderBy(schema.pushAlertLog.id);
-  const loggedKinds = new Set(logRows.map((r) => r.kind));
+  // A "failed" claim is retryable: it must not count as already-alerted.
+  const loggedKinds = new Set(logRows.filter((r) => r.status !== "failed").map((r) => r.kind));
   const pending: PendingAlert[] = [];
 
-  if (justRecorded && wants("minute5") && !loggedKinds.has("call_lock")) {
+  const recordedRow = wants("minute5") && !loggedKinds.has("call_lock")
+    ? (await db.select().from(schema.windows)
+      .where(eq(schema.windows.ticker, ticker)).limit(1))[0]
+    : undefined;
+  if ((justRecorded || recordedRow?.direction) && wants("minute5") && !loggedKinds.has("call_lock")) {
     // Read the recorded row so the alert matches what was locked: the fill
     // status, paper terms, quiet state, and point-in-time block come from the
-    // stored row, not a fresh decision.
-    const row = (await db.select().from(schema.windows)
-      .where(eq(schema.windows.ticker, ticker)).limit(1))[0];
+    // stored row, not a fresh decision. Recovery path: a failed claim, or a
+    // lock where every device was snoozed/muted (nothing claimed), alerts on
+    // a later dispatch inside the same window.
+    const row = recordedRow;
     const side = (row?.direction ?? brain.direction) === "UP" ? "▲ UP" : "▼ DOWN";
     const probDir = row?.probDir ?? brain.probDir;
     let outcome: string;
@@ -2844,7 +2990,9 @@ export async function dispatchWindowAlerts(
   }
 
   if (wants("quiet")) {
-    const quietRows = logRows.filter((r) => r.kind === "quiet_on" || r.kind === "quiet_off");
+    const quietRows = logRows.filter(
+      (r) => (r.kind === "quiet_on" || r.kind === "quiet_off") && r.status !== "failed",
+    );
     const lastQuiet = quietRows[quietRows.length - 1]?.kind ?? null;
     const nextKind = brain.quiet.active ? "quiet_on" : "quiet_off";
     // Cap repeated Quiet Zone on/off alerts in one window (first on + first off).
@@ -2874,19 +3022,16 @@ export async function dispatchWindowAlerts(
   if (!pending.length) return;
   const keys = await ensureVapid(ctx);
   for (const alert of pending) {
-    if (logRows.some((r) => r.eventKey === alert.logKey)) continue;
+    // Targets first: if every interested device is snoozed/muted, do not
+    // claim — the event stays available for a later dispatch.
     const targets = subs.filter((s) => prefsFromRow(s)[alert.pref] && !isSnoozed(s, now) && !isMutedFor(s, ticker));
     if (!targets.length) continue;
-    // Claim the event atomically: a concurrent poll or the scheduled job that
-    // inserted the same event_key first gets the row, this caller sends nothing.
-    const claimed = await db.insert(schema.pushAlertLog)
-      .values({ eventKey: alert.logKey, ticker, kind: alert.kind })
-      .onConflictDoNothing()
-      .returning({ id: schema.pushAlertLog.id });
-    if (!claimed.length) continue;
+    const claimId = await claimPushEvent(ctx, alert.logKey, ticker, alert.kind);
+    if (claimId == null) continue;
     // One tag per event: a later alert must never silently replace an earlier
     // one (High -> Severe, Quiet on -> off).
-    await Promise.all(targets.map((s) => deliverPush(ctx, s, { ...alert.payload, tag: alert.logKey }, keys, alert.kind)));
+    const results = await deliverToTargets(ctx, targets, { ...alert.payload, tag: alert.logKey }, keys, alert.kind);
+    await finishPushClaim(ctx, claimId, results);
   }
 }
 
@@ -2906,11 +3051,8 @@ async function dispatchPaperSettlementAlert(ctx: Ctx, trade: {
   if (!targets.length) return;
   const keys = await ensureVapid(ctx);
   const eventKey = `${trade.ticker}:trade_settled`;
-  const claimed = await db.insert(schema.pushAlertLog)
-    .values({ eventKey, ticker: trade.ticker, kind: "trade_settled" })
-    .onConflictDoNothing()
-    .returning({ id: schema.pushAlertLog.id });
-  if (!claimed.length) return;
+  const claimId = await claimPushEvent(ctx, eventKey, trade.ticker, "trade_settled");
+  if (claimId == null) return;
   const pnlAbs = Math.abs(trade.pnl).toFixed(2);
   const pnlText = trade.pnl >= 0 ? `+$${pnlAbs}` : `−$${pnlAbs}`;
   const outcome = trade.correct === 1 ? "RIGHT" : "WRONG";
@@ -2920,7 +3062,33 @@ async function dispatchPaperSettlementAlert(ctx: Ctx, trade: {
     body: `Result ${trade.result} · call ${call} ${outcome} · P&L ${pnlText}`,
     tag: eventKey,
   };
-  await Promise.all(targets.map((s) => deliverPush(ctx, s, payloadBase, keys, "trade_settled")));
+  const results = await deliverToTargets(ctx, targets, payloadBase, keys, "trade_settled");
+  await finishPushClaim(ctx, claimId, results);
+}
+
+/**
+ * Retry settlement alerts whose claim ended "failed" (total delivery
+ * failure at grade time). Rebuilds the payload from the graded window row;
+ * snoozed/muted devices do not consume the claim. Bounded per sweep.
+ */
+async function retryFailedSettlementAlerts(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const failed = await db.select().from(schema.pushAlertLog)
+    .where(and(eq(schema.pushAlertLog.kind, "trade_settled"), eq(schema.pushAlertLog.status, "failed")))
+    .limit(10);
+  for (const claim of failed) {
+    const w = (await db.select().from(schema.windows)
+      .where(eq(schema.windows.ticker, claim.ticker)).limit(1))[0];
+    if (!w || w.trade !== 1 || w.pnl == null || (w.result !== "UP" && w.result !== "DOWN")) {
+      // Nothing deliverable remains; close the claim so it stops retrying.
+      await db.update(schema.pushAlertLog).set({ status: "sent" })
+        .where(eq(schema.pushAlertLog.id, claim.id)).catch(() => undefined);
+      continue;
+    }
+    await dispatchPaperSettlementAlert(ctx, {
+      ticker: w.ticker, direction: w.direction, pnl: w.pnl, result: w.result, correct: w.correct ?? 0,
+    });
+  }
 }
 
 export const Actions = {
@@ -3002,47 +3170,78 @@ export const Actions = {
   }),
 
   subscribePush: defineAction({
-    description: "Registers or refreshes this device's Web Push alert subscription (endpoint, encryption keys, app URL, icon) and returns its alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades, stale-feed warnings), snooze/mute state, and last delivery result.",
+    description: "Registers or refreshes this device's Web Push alert subscription (endpoint, encryption keys, app URL, icon) and returns its alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades, stale-feed warnings), snooze/mute state, last delivery result, and the per-device owner token. The owner token is issued at registration (store it on the device; only its hash is kept server-side) and is required for prefs/snooze/mute/test/unsubscribe once bound. Legacy subscriptions without a token bind one on refresh when the presented keys match the stored keys.",
     request: z.object({
-      endpoint: z.string(), p256dh: z.string(), auth: z.string(),
-      openUrl: z.string().optional(), iconUrl: z.string().optional(),
+      endpoint: z.string().max(2000), p256dh: z.string().max(200), auth: z.string().max(100),
+      openUrl: z.string().max(1000).optional(), iconUrl: z.string().max(1000).optional(),
       prefs: pushPrefsSchema.optional(),
+      ownerToken: z.string().max(200).optional(),
     }),
-    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema, status: pushStatusSchema.nullable() }),
+    response: z.object({
+      ok: z.boolean(), prefs: pushPrefsSchema, status: pushStatusSchema.nullable(),
+      ownerToken: z.string().nullable(),
+    }),
     async handler(ctx, args) {
       const endpoint = validPushEndpoint(args.endpoint);
       const openUrl = safeHttpUrl(args.openUrl) ?? "";
       const iconUrl = safeHttpUrl(args.iconUrl);
       const fallbackPrefs: PushPrefs = args.prefs ?? { minute5: true, flip: true, quiet: true, tradeSettled: true, feedHealth: true };
-      if (!endpoint || !validPushKeys(args.p256dh, args.auth)) {
-        return { ok: false, prefs: fallbackPrefs, status: null };
-      }
+      const denied = { ok: false, prefs: fallbackPrefs, status: null, ownerToken: null };
+      if (!endpoint || !validPushKeys(args.p256dh, args.auth)) return denied;
+      if (pushActionRateLimited("subscribePush", endpoint)) return denied;
       const db = ctx.db<typeof schema>();
       await ensureVapid(ctx);
       const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
       let existing = await selectExisting();
       if (!existing) {
-        const current = await db.select({ id: schema.pushSubscriptions.id })
-          .from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
-        if (current.length >= MAX_PUSH_SUBSCRIPTIONS) return { ok: false, prefs: fallbackPrefs, status: null };
-        const inserted = await db.insert(schema.pushSubscriptions).values({
-          endpoint, p256dh: args.p256dh, auth: args.auth, openUrl, iconUrl,
-          minute5: fallbackPrefs.minute5 ? 1 : 0, flip: fallbackPrefs.flip ? 1 : 0, quiet: fallbackPrefs.quiet ? 1 : 0,
-          tradeSettled: fallbackPrefs.tradeSettled ? 1 : 0, feedHealth: fallbackPrefs.feedHealth ? 1 : 0,
-        }).onConflictDoNothing().returning({ id: schema.pushSubscriptions.id });
+        if (newRegistrationRateLimited()) return denied;
+        const ownerToken = generateOwnerToken();
+        const nowMs = Date.now();
+        // Atomic cap: the count check lives inside the INSERT, so concurrent
+        // registrations cannot race past MAX_PUSH_SUBSCRIPTIONS.
+        const inserted = await db.all<{ id: number }>(sql`
+          INSERT INTO push_subscriptions
+            (endpoint, owner_token_hash, p256dh, auth, open_url, icon_url,
+             minute5, flip, quiet, trade_settled, feed_health, created_at, updated_at)
+          SELECT ${endpoint}, ${hashOwnerToken(ownerToken)}, ${args.p256dh}, ${args.auth},
+                 ${openUrl}, ${iconUrl},
+                 ${fallbackPrefs.minute5 ? 1 : 0}, ${fallbackPrefs.flip ? 1 : 0},
+                 ${fallbackPrefs.quiet ? 1 : 0}, ${fallbackPrefs.tradeSettled ? 1 : 0},
+                 ${fallbackPrefs.feedHealth ? 1 : 0}, ${nowMs}, ${nowMs}
+          WHERE (SELECT COUNT(*) FROM push_subscriptions) < ${MAX_PUSH_SUBSCRIPTIONS}
+          ON CONFLICT(endpoint) DO NOTHING
+          RETURNING id`);
         if (inserted.length) {
           const row = await selectExisting();
-          return { ok: true, prefs: row ? prefsFromRow(row) : fallbackPrefs, status: row ? pushStatusOf(row) : null };
+          return {
+            ok: true, prefs: row ? prefsFromRow(row) : fallbackPrefs,
+            status: row ? pushStatusOf(row) : null, ownerToken,
+          };
         }
-        // A concurrent subscribe from another tab inserted this endpoint first.
+        // Cap reached, or a concurrent subscribe inserted this endpoint first.
         existing = await selectExisting();
-        if (!existing) return { ok: false, prefs: fallbackPrefs, status: null };
+        if (!existing) return denied;
       }
+      // Existing subscription: refresh requires the owner token once bound.
+      // Legacy unbound rows bind a fresh token only when the presented
+      // encryption keys match the stored keys (endpoint knowledge alone
+      // cannot hijack the binding).
+      let ownerToken: string | null = null;
+      if (existing.ownerTokenHash) {
+        if (!ownerTokenMatches(args.ownerToken, existing.ownerTokenHash)) return denied;
+        ownerToken = args.ownerToken ?? null;
+      } else if (args.p256dh === existing.p256dh && args.auth === existing.auth) {
+        ownerToken = generateOwnerToken();
+      } else {
+        return denied;
+      }
+      if (!ownerToken) return denied;
       const prefs = args.prefs ?? prefsFromRow(existing);
       await db.update(schema.pushSubscriptions)
         .set({
           p256dh: args.p256dh, auth: args.auth,
+          ownerTokenHash: hashOwnerToken(ownerToken),
           openUrl: openUrl || existing.openUrl, iconUrl: iconUrl ?? existing.iconUrl,
           minute5: prefs.minute5 ? 1 : 0, flip: prefs.flip ? 1 : 0, quiet: prefs.quiet ? 1 : 0,
           tradeSettled: prefs.tradeSettled ? 1 : 0, feedHealth: prefs.feedHealth ? 1 : 0,
@@ -3050,21 +3249,25 @@ export const Actions = {
         })
         .where(eq(schema.pushSubscriptions.id, existing.id));
       const updated = await selectExisting();
-      return { ok: true, prefs: updated ? prefsFromRow(updated) : prefs, status: updated ? pushStatusOf(updated) : null };
+      return {
+        ok: true, prefs: updated ? prefsFromRow(updated) : prefs,
+        status: updated ? pushStatusOf(updated) : null, ownerToken,
+      };
     },
   }),
 
   updatePushPrefs: defineAction({
     description: "Updates this device's alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades, stale-feed warnings) for an existing push subscription. Returns ok=false when the subscription is not registered.",
-    request: z.object({ endpoint: z.string(), prefs: pushPrefsSchema }),
+    request: z.object({ endpoint: z.string().max(2000), prefs: pushPrefsSchema, ownerToken: z.string().max(200).optional() }),
     response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema, status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
       const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      if (pushActionRateLimited("updatePushPrefs", endpoint)) return { ok: false, prefs: args.prefs, status: null };
       const existing = await selectExisting();
-      if (!existing) return { ok: false, prefs: args.prefs, status: null };
+      if (!existing || !pushAuthorized(existing, args.ownerToken)) return { ok: false, prefs: args.prefs, status: null };
       await db.update(schema.pushSubscriptions)
         .set({
           minute5: args.prefs.minute5 ? 1 : 0, flip: args.prefs.flip ? 1 : 0, quiet: args.prefs.quiet ? 1 : 0,
@@ -3079,40 +3282,48 @@ export const Actions = {
 
   unsubscribePush: defineAction({
     description: "Removes this device's Web Push alert subscription. No more notifications are sent to it.",
-    request: z.object({ endpoint: z.string() }),
+    request: z.object({ endpoint: z.string().max(2000), ownerToken: z.string().max(200).optional() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, endpoint));
+      if (pushActionRateLimited("unsubscribePush", endpoint)) return { ok: false };
+      const existing = (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      if (!existing) return { ok: true };
+      if (!pushAuthorized(existing, args.ownerToken)) return { ok: false };
+      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, existing.id));
       return { ok: true };
     },
   }),
 
   getPushStatus: defineAction({
     description: "Returns this device's push preferences, active snooze and current-window mute, and last delivery result. Returns ok=false when the subscription is not registered.",
-    request: z.object({ endpoint: z.string() }),
+    request: z.object({ endpoint: z.string().max(2000), ownerToken: z.string().max(200).optional() }),
     response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      if (pushActionRateLimited("getPushStatus", endpoint)) return { ok: false, status: null };
       const sub = (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      return sub ? { ok: true, status: pushStatusOf(sub) } : { ok: false, status: null };
+      return sub && pushAuthorized(sub, args.ownerToken)
+        ? { ok: true, status: pushStatusOf(sub) } : { ok: false, status: null };
     },
   }),
 
   snoozePush: defineAction({
     description: "Snoozes all push alerts for this device for the given minutes (0 clears the snooze). Test alerts still work.",
-    request: z.object({ endpoint: z.string(), minutes: z.number().int().min(0).max(10080) }),
+    request: z.object({ endpoint: z.string().max(2000), minutes: z.number().int().min(0).max(10080), ownerToken: z.string().max(200).optional() }),
     response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
       const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      if (pushActionRateLimited("snoozePush", endpoint)) return { ok: false, status: null };
       const existing = await selectExisting();
-      if (!existing) return { ok: false, status: null };
+      if (!existing || !pushAuthorized(existing, args.ownerToken)) return { ok: false, status: null };
       const snoozeUntil = args.minutes > 0 ? new Date(Date.now() + args.minutes * 60_000) : null;
       await db.update(schema.pushSubscriptions)
         .set({ snoozeUntil, updatedAt: new Date() })
@@ -3124,15 +3335,16 @@ export const Actions = {
 
   mutePushWindow: defineAction({
     description: "Mutes live alerts and the settlement alert for one ticker on this device (empty ticker clears the mute).",
-    request: z.object({ endpoint: z.string(), ticker: z.string().max(100) }),
+    request: z.object({ endpoint: z.string().max(2000), ticker: z.string().max(100), ownerToken: z.string().max(200).optional() }),
     response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
       const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      if (pushActionRateLimited("mutePushWindow", endpoint)) return { ok: false, status: null };
       const existing = await selectExisting();
-      if (!existing) return { ok: false, status: null };
+      if (!existing || !pushAuthorized(existing, args.ownerToken)) return { ok: false, status: null };
       const mutedTicker = args.ticker.trim() ? args.ticker.trim() : null;
       await db.update(schema.pushSubscriptions)
         .set({ mutedTicker, updatedAt: new Date() })
@@ -3144,14 +3356,17 @@ export const Actions = {
 
   sendTestPush: defineAction({
     description: "Sends one test Web Push notification to this device's subscription only (ignores alert preferences, snooze and mute and does not log a window alert), retries one failed send, and saves the delivery result.",
-    request: z.object({ endpoint: z.string() }),
+    request: z.object({ endpoint: z.string().max(2000), ownerToken: z.string().max(200).optional() }),
     response: z.object({ ok: z.boolean(), message: z.string(), status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      if (pushActionRateLimited("sendTestPush", endpoint)) {
+        return { ok: false, message: "Too many test alerts. Wait a minute and try again.", status: null };
+      }
       const sub = (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (!sub) return { ok: false, message: "This device's subscription was not found. Turn alerts off, then on again.", status: null };
+      if (!sub || !pushAuthorized(sub, args.ownerToken)) return { ok: false, message: "This device's subscription was not found. Turn alerts off, then on again.", status: null };
       const keys = await ensureVapid(ctx);
       const payload: PushPayload = {
         title: "Kronos · Test alert",

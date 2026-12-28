@@ -42,10 +42,10 @@ bun run start
 - creates the database folder and opens SQLite at `DATABASE_PATH`;
 - applies all Drizzle migrations in `drizzle/` (0001–0017); running again is safe. The server stops with a clear error if the migrations folder is missing;
 - serves the built app from `client/dist` at `/` and handles `POST /actions` (JSON only, 64 KB body limit);
-- serves `GET /healthz` (stays open when auth is on, for host health checks). It returns JSON with `ok`, `dbBytes` (SQLite file plus WAL/SHM), `snapshotRetentionHours` (48), `backups` (count of backup files, or `null` when automatic backups are off), and `uptimePing` (whether `UPTIME_PING_URL` is set);
+- serves `GET /healthz` (stays open when auth is on, for host health checks). It returns only `{"ok":true}` — no database size, backup count, or config state leaks to unauthenticated callers;
 - writes an automatic SQLite backup with `VACUUM INTO` at startup and then every `BACKUP_INTERVAL_MS` (default 24 hours), keeping the newest `BACKUP_KEEP` files (default 5) in `BACKUP_DIR` (default `backups` beside the database). Set `BACKUP_INTERVAL_MS=0` only for tests. Restore with the server stopped: `bun run restore -- <backup-file>` or `bun run restore -- --dir <backup-dir> --list`. Restore validates SQLite integrity and the `windows` table, saves the old database as `*.before-restore-<stamp>.db`, and removes stale WAL/SHM files;
 - starts its own minute-aligned lock/grade timer (`LOCK_INTERVAL_MS`, default 60 seconds): it runs `recordMinute5` at startup and on clock boundaries, so the minute-5 lock lands at :05/:20/:35/:50 UTC without a browser request. Each run records the minute-5 call, marks missed windows, grades settled windows, updates feed health, and sends timer-driven push alerts when enabled. After a successful scheduler tick it sends one GET to `UPTIME_PING_URL` when set. No browser tab, refresh, or external cron is needed. `ALERT_INTERVAL_MS=0` makes timer ticks skip push alert checks; the lock timer keeps running. `getState` can still check alerts when a browser polls.
-- can require HTTP Basic auth when `AUTH_USER` and `AUTH_PASSWORD` are set.
+- requires HTTP Basic auth (`AUTH_USER` + `AUTH_PASSWORD`) and refuses to start without it unless `ALLOW_UNAUTHENTICATED=1` is set explicitly (local development only); failed auth attempts are rate-limited on every route;
 
 `SIGINT` / `SIGTERM` stops the timer, waits for any running alert check to finish, then closes the server and database.
 
@@ -58,13 +58,13 @@ Copy `.env.example` to `.env` if you want to change defaults. Bun loads `.env` a
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3000` | HTTP port. Hosts usually set this for you. |
-| `HOST` | `0.0.0.0` | Network address to listen on. |
+| `HOST` | `127.0.0.1` | Network address to listen on. Set `0.0.0.0` only behind a trusted reverse proxy / with auth on (the Docker image sets it inside the container). |
 | `DATABASE_PATH` | `./data/kronos.db` | SQLite database file. Put it on a persistent disk. `DATABASE_URL` can be set instead. |
 | `BASE_PATH` | empty | URL path prefix when served under a subpath, for example `/kronos`. |
 | `LOCK_INTERVAL_MS` | `60000` | Milliseconds between the server's own minute-aligned lock/grade ticks. Minimum `5000`; `0` turns the lock timer off for local tests only. |
 | `ALERT_INTERVAL_MS` | `60000` | Timer-driven alert check setting. Set `0` to make timer ticks skip push alert checks while the lock/grade timer keeps running. When positive and `LOCK_INTERVAL_MS` is unset, it also sets the lock timer interval. Minimum when on is `5000`. |
-| `AUTH_USER` | empty | Username for optional HTTP Basic auth. Set it together with `AUTH_PASSWORD` to protect the app and `/actions` (except `/healthz`). |
-| `AUTH_PASSWORD` | empty | Password for optional HTTP Basic auth. Set it together with `AUTH_USER`. Use HTTPS. |
+| `AUTH_USER` | empty | Username for required HTTP Basic auth. Set it together with `AUTH_PASSWORD`; without both the server refuses to start unless `ALLOW_UNAUTHENTICATED=1`. |
+| `AUTH_PASSWORD` | empty | Password for required HTTP Basic auth. Set it together with `AUTH_USER`. Use HTTPS. |
 | `BACKUP_DIR` | `backups` beside `DATABASE_PATH` | Folder for automatic backup files. Put it on a separate disk in production when possible. |
 | `BACKUP_KEEP` | `5` | Number of newest backup files to keep (1–50). Older ones are deleted after each new backup. |
 | `BACKUP_INTERVAL_MS` | `86400000` | Milliseconds between automatic backups (24 hours). Minimum when on is `60000`; `0` turns automatic backups off for tests only. A startup backup runs when on. |
@@ -80,9 +80,9 @@ Copy `.env.example` to `.env` if you want to change defaults. Bun loads `.env` a
 - Use a persistent disk for `DATABASE_PATH`; otherwise each deploy loses the database. Use one server instance with file SQLite.
 - The server needs outbound HTTPS access to the market data feeds and to the push services (Apple, Google, Mozilla, Microsoft).
 - Use an HTTPS address (a reverse proxy or the host's HTTPS URL) for iPhone Home Screen install and Web Push. The server itself listens on plain HTTP.
-- The standalone server has no login by default. Anyone with the URL can open the app and call its actions. For a public deployment, set `AUTH_USER` and `AUTH_PASSWORD` (the browser asks once with an HTTP Basic auth prompt), or put your own auth proxy in front. Use HTTPS either way.
+- The standalone server fails closed: without `AUTH_USER` + `AUTH_PASSWORD` it refuses to start, unless `ALLOW_UNAUTHENTICATED=1` is set explicitly for local development (then anyone with the URL can call write actions — never expose that). Use HTTPS for any public deployment.
 - `POST /actions` requires `Content-Type: application/json` and rejects bodies over 64 KB. It is limited to 60 requests per minute per client address; extra requests get HTTP 429 with `Retry-After`. Behind a trusted reverse proxy, set `TRUST_PROXY=true` so the limit uses the first forwarded client address instead of the proxy address. Leave it off when clients connect directly, because clients can spoof those headers. With auth off, anyone can still call the endpoint, so avoid exposing it unprotected.
-- Snapshot rows older than 48 hours are pruned on the next snapshot write. Ledger rows are kept. `/healthz` reports `dbBytes` and the backup count so database growth is visible.
+- Snapshot rows older than 48 hours are pruned on the next snapshot write. Ledger rows are kept. Backup files are `0600` in a `0700` directory (they contain the VAPID private key and push secrets — still plaintext, keep them on an encrypted/access-controlled disk), and restore refuses while the server lock/pid file exists or a non-empty WAL sits beside the target.
 - iPhone push alerts need a Home Screen install on iOS 16.4 or newer, and the server must keep running so its timer can send alerts. Real delivery to a physical iPhone cannot be verified by automated tests; use the Alerts card's Delivery status line and Send test alert on the device.
 
 ## GitHub Actions

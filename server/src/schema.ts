@@ -205,6 +205,11 @@ export const pushConfig = sqliteTable("push_config", {
 export const pushSubscriptions = sqliteTable("push_subscriptions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   endpoint: text("endpoint").notNull().unique(),
+  // SHA-256 hash of the per-device owner token issued at registration
+  // (migration 0018). Prefs/snooze/mute/test/unsubscribe require the token
+  // once set; the endpoint string alone no longer authorizes. Null only on
+  // legacy rows, which bind a token on their next subscribe refresh.
+  ownerTokenHash: text("owner_token_hash"),
   p256dh: text("p256dh").notNull(),
   auth: text("auth").notNull(),
   openUrl: text("open_url").notNull(),
@@ -232,6 +237,12 @@ export const pushAlertLog = sqliteTable("push_alert_log", {
   eventKey: text("event_key").notNull().unique(),
   ticker: text("ticker").notNull(),
   kind: text("kind").notNull(),
+  // Claim lifecycle (migration 0018): claimed -> sent (at least one delivery
+  // accepted, or every target gone) or failed (total failure; the claim is
+  // released so the next dispatch retries instead of losing the alert).
+  // Legacy rows default to sent. sent_at is the latest claim time.
+  status: text("status", { enum: ["claimed", "sent", "failed"] }).notNull().default("sent"),
+  attempts: integer("attempts").notNull().default(1),
   sentAt: integer("sent_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 

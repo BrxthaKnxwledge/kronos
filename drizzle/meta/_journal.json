@@ -120,6 +120,13 @@
       "when": 1798460000000,
       "tag": "0017_lock_grace",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798470000000,
+      "tag": "0018_push_owner_token_claim_status",
+      "breakpoints": true
     }
   ]
 }

@@ -4,8 +4,15 @@
 // even while the database is in WAL mode. The backup folder is separate from
 // the live file (set BACKUP_DIR to another disk in production) so one lost
 // disk does not erase both the record and its copies.
+//
+// Backups contain secrets (the VAPID private key and push subscription keys
+// live in the database), so backup files are chmod 0600 and the backup
+// directory 0700. They are still plaintext: keep BACKUP_DIR on an encrypted
+// disk / access-controlled volume. Restore refuses while the standalone
+// server lock/pid file exists or a non-empty WAL sits beside the target
+// (a running or uncleanly-stopped server), instead of deleting the WAL.
 import { createClient } from "@libsql/client";
-import { copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export type BackupClient = { execute(query: string): Promise<unknown> };
@@ -36,6 +43,11 @@ function sqlQuote(value: string): string {
 function stamp(date: Date): string {
   const pad = (n: number, w = 2) => String(n).padStart(w, "0");
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}-${pad(date.getUTCMilliseconds(), 3)}`;
+}
+
+/** Lock/pid file the standalone server holds beside a file database. */
+export function serverLockPath(dbPath: string): string {
+  return `${dbPath}.lock`;
 }
 
 export function backupDirFromEnv(env: Record<string, string | undefined>, dbPath: string | null): string {
@@ -90,7 +102,8 @@ export async function createBackup(options: {
   if (!dbPath) throw new Error("Backups need a local file database (file: URL).");
   const keep = Math.max(1, Math.floor(options.keep ?? 5));
   const dir = resolve(options.backupDir);
-  await mkdir(dir, { recursive: true });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700).catch(() => undefined);
   const base = `${BACKUP_PREFIX}${stamp(options.now ?? new Date())}`;
   let filePath = join(dir, `${base}${BACKUP_SUFFIX}`);
   for (let n = 1; ; n++) {
@@ -103,6 +116,7 @@ export async function createBackup(options: {
   }
   try {
     await options.client.execute(`VACUUM INTO ${sqlQuote(filePath)}`);
+    await chmod(filePath, 0o600);
     const info = await stat(filePath);
     if (!info.isFile() || info.size <= 0) throw new Error("Backup file was not created.");
   } catch (error) {
@@ -120,7 +134,9 @@ export async function validateBackup(backupPath: string): Promise<void> {
   let info;
   try { info = await stat(path); } catch { throw new Error(`Backup file not found: ${path}`); }
   if (!info.isFile() || info.size <= 0) throw new Error(`Backup file is empty or not a file: ${path}`);
-  const client = createClient({ url: `file:${path}` });
+  // Encode the path: a raw file: URL breaks (or points elsewhere) when the
+  // path contains ?, #, or % characters.
+  const client = createClient({ url: `file:${encodeURIComponent(path)}` });
   try {
     const integrity = await client.execute("PRAGMA integrity_check");
     const verdict = String(integrity.rows[0]?.integrity_check ?? "");
@@ -151,9 +167,36 @@ export async function restoreDatabase(options: {
   const backupPath = resolve(options.backupPath);
   const targetPath = resolve(options.targetPath);
   if (backupPath === targetPath) throw new Error("Backup path and target path must be different files.");
+  // Fail closed against a live or uncleanly-stopped server: replacing the
+  // main file under it (or deleting its WAL) can corrupt both copies.
+  const lockPath = serverLockPath(targetPath);
+  try {
+    await stat(lockPath);
+    throw new Error(
+      `Server lock present at ${lockPath}: stop the Kronos server first. `
+      + "If it is already stopped (crash), remove the lock file, then restore.",
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Server lock present")) throw error;
+    // No lock file: safe to continue.
+  }
+  try {
+    const wal = await stat(`${targetPath}-wal`);
+    if (wal.isFile() && wal.size > 0) {
+      throw new Error(
+        `Non-empty WAL beside the target (${targetPath}-wal, ${wal.size} bytes): `
+        + "the server may still be running or stopped uncleanly. Stop it and let "
+        + "SQLite checkpoint the WAL (clean shutdown), then restore. The WAL is "
+        + "never deleted by restore.",
+      );
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Non-empty WAL")) throw error;
+    // No WAL: safe to continue.
+  }
   await validateBackup(backupPath);
   const targetDir = dirname(targetPath);
-  await mkdir(targetDir, { recursive: true });
+  await mkdir(targetDir, { recursive: true, mode: 0o700 });
 
   let savedPrevious: string | null = null;
   try {
@@ -161,14 +204,17 @@ export async function restoreDatabase(options: {
     if (existing.isFile()) {
       savedPrevious = join(targetDir, `${basename(targetPath)}.before-restore-${stamp(options.now ?? new Date())}`);
       await copyFile(targetPath, savedPrevious);
+      await chmod(savedPrevious, 0o600).catch(() => undefined);
     }
   } catch { /* no live file: fresh restore after a lost disk */ }
 
   const tmpPath = join(targetDir, `.${basename(targetPath)}.restore-${process.pid}-${Date.now()}.tmp`);
   try {
     await copyFile(backupPath, tmpPath);
+    await chmod(tmpPath, 0o600).catch(() => undefined);
     await validateBackup(tmpPath);
-    // A stale WAL next to the replaced file would corrupt the restored view.
+    // Only empty sidecars may remain here (a non-empty WAL refused above);
+    // remove them so they cannot shadow the restored file.
     await rm(`${targetPath}-wal`, { force: true }).catch(() => undefined);
     await rm(`${targetPath}-shm`, { force: true }).catch(() => undefined);
     try {
@@ -181,5 +227,6 @@ export async function restoreDatabase(options: {
     await rm(tmpPath, { force: true }).catch(() => undefined);
     throw error;
   }
+  await chmod(targetPath, 0o600).catch(() => undefined);
   return { restoredFrom: backupPath, targetPath, savedPrevious };
 }

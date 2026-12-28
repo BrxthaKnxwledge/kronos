@@ -8,19 +8,23 @@
 //   - Runs its own minute-aligned lock/grade timer (LOCK_INTERVAL_MS, default
 //     60s). It calls recordMinute5 without needing any browser request, even
 //     when push alerts are off. Missed windows are marked and reported.
-//   - Optional HTTP Basic auth with AUTH_USER + AUTH_PASSWORD.
+//   - HTTP Basic auth with AUTH_USER + AUTH_PASSWORD is REQUIRED (fail-closed):
+//     the server refuses to start without it unless ALLOW_UNAUTHENTICATED=1 is
+//     set explicitly (local development only). Binds 127.0.0.1 by default;
+//     set HOST=0.0.0.0 only behind a trusted reverse proxy / with auth on.
 //
 // Run: bun run start
 import { createClient } from "@libsql/client";
 import { isAction, type ActionDefinition, type Ctx } from "@hatch/space-sdk";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { access, mkdir, stat } from "node:fs/promises";
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { hostname as osHostname } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Actions } from "./actions";
-import { backupDirFromEnv, createBackup, databaseFilePath, listBackups } from "./backups";
+import { backupDirFromEnv, createBackup, databaseFilePath, serverLockPath } from "./backups";
 import * as schema from "./schema";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -31,6 +35,10 @@ const MIN_LOCK_INTERVAL_MS = 5_000;
 const DEFAULT_ALERT_INTERVAL_MS = 60_000;
 const DEFAULT_LOCK_INTERVAL_MS = 60_000;
 const ACTION_RATE_LIMIT = 60;
+// Failed Basic-auth attempts (credentials presented but wrong), per client:
+// brute force against GET / or /actions is capped, not just action volume.
+export const AUTH_FAIL_LIMIT = 20;
+export const AUTH_FAIL_WINDOW_MS = 5 * 60_000;
 const ACTION_RATE_WINDOW_MS = 60_000;
 const MAX_RATE_LIMIT_CLIENTS = 5_000;
 const DEFAULT_BACKUP_KEEP = 5;
@@ -77,6 +85,20 @@ function databaseUrlFromEnv(env: Env): string {
   return `file:${resolve(raw)}`;
 }
 
+/** Database URL safe to log: never includes credentials or query secrets. */
+export function redactDatabaseUrl(url: string): string {
+  if (url.startsWith("file:")) {
+    const path = databaseFilePath(url);
+    return path ? `file:${path}` : "file:(memory)";
+  }
+  try {
+    const parsed = new URL(url);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return "(database url hidden)";
+  }
+}
+
 function migrationsDirFromEnv(env: Env): string {
   const explicit = env.MIGRATIONS_DIR?.trim();
   return explicit ? resolve(explicit) : join(ROOT_DIR, "drizzle");
@@ -93,6 +115,7 @@ export type ServerConfig = {
   clientDist: string;
   basePath: string;
   auth?: BasicAuth;
+  allowUnauthenticated: boolean;
   backupDir: string;
   backupKeep: number;
   backupIntervalMs: number;
@@ -125,7 +148,7 @@ export function loadConfig(env: Env = process.env): ServerConfig {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error("PORT must be an integer from 0 to 65535.");
   }
-  const hostname = env.HOST?.trim() || "0.0.0.0";
+  const hostname = env.HOST?.trim() || "127.0.0.1";
   const intervalRaw = env.ALERT_INTERVAL_MS?.trim();
   const alertIntervalMs = intervalRaw === undefined || intervalRaw === "" ? DEFAULT_ALERT_INTERVAL_MS : Number(intervalRaw);
   if (!Number.isInteger(alertIntervalMs) || alertIntervalMs < 0
@@ -151,6 +174,14 @@ export function loadConfig(env: Env = process.env): ServerConfig {
   const password = env.AUTH_PASSWORD ?? "";
   if ((user.length > 0) !== (password.length > 0)) {
     throw new Error("Set both AUTH_USER and AUTH_PASSWORD to turn on HTTP Basic auth, or leave both empty.");
+  }
+  const allowUnauthenticated = parseBoolEnv(env.ALLOW_UNAUTHENTICATED, "ALLOW_UNAUTHENTICATED");
+  if (user.length === 0 && !allowUnauthenticated) {
+    throw new Error(
+      "Refusing to start without authentication: set AUTH_USER and AUTH_PASSWORD, "
+      + "or set ALLOW_UNAUTHENTICATED=1 for local development only (anyone who can "
+      + "reach the port could then call write actions).",
+    );
   }
   const clientDistRaw = env.CLIENT_DIST?.trim();
   const databaseUrl = databaseUrlFromEnv(env);
@@ -178,6 +209,7 @@ export function loadConfig(env: Env = process.env): ServerConfig {
     clientDist: resolve(clientDistRaw || join(ROOT_DIR, "client/dist")),
     basePath: normalizeBasePath(env.BASE_PATH),
     auth: user.length > 0 ? { user, password } : undefined,
+    allowUnauthenticated,
     backupDir,
     backupKeep,
     backupIntervalMs,
@@ -298,9 +330,11 @@ function jsonResponse(body: unknown, status: number, headers: Record<string, str
 }
 
 // Drop expired clients, then the oldest entries, so the map stays bounded.
-function pruneRateLimitBuckets(buckets: Map<string, { start: number }>, now: number): void {
+function pruneRateLimitBuckets(
+  buckets: Map<string, { start: number }>, now: number, windowMs = ACTION_RATE_WINDOW_MS,
+): void {
   for (const [key, bucket] of buckets) {
-    if (now - bucket.start >= ACTION_RATE_WINDOW_MS) buckets.delete(key);
+    if (now - bucket.start >= windowMs) buckets.delete(key);
   }
   while (buckets.size >= MAX_RATE_LIMIT_CLIENTS) {
     const oldest = buckets.keys().next().value as string | undefined;
@@ -370,25 +404,7 @@ export type StandaloneConfig = {
   // Trust X-Forwarded-For / X-Real-IP for the per-client rate limit when the
   // server sits behind a reverse proxy that sets them. Default off.
   trustProxy?: boolean;
-  // Visibility only: local DB path and backup folder shown on /healthz.
-  databasePath?: string | null;
-  backupDir?: string;
-  uptimePingEnabled?: boolean;
 };
-
-// File size of the SQLite file plus its WAL/SHM sidecars, when present.
-async function databaseSizeBytes(path: string | null | undefined): Promise<number | null> {
-  if (!path) return null;
-  let total = 0;
-  let found = false;
-  for (const suffix of ["", "-wal", "-shm"]) {
-    try {
-      const info = await stat(`${path}${suffix}`);
-      if (info.isFile()) { total += info.size; found = true; }
-    } catch { /* sidecar not present */ }
-  }
-  return found ? total : null;
-}
 
 export type AppHandler = (req: Request, clientAddress?: string) => Promise<Response>;
 
@@ -401,6 +417,7 @@ export function createApp(config: StandaloneConfig): AppHandler {
   const basePath = normalizeBasePath(config.basePath);
   // One fixed window per client address: 60 action requests per minute.
   const actionBuckets = new Map<string, { start: number; count: number }>();
+  const authFailBuckets = new Map<string, { start: number; count: number }>();
   const rateLimitClient = (req: Request, clientAddress?: string): string => {
     const fallback = clientAddress || "local";
     if (!config.trustProxy) return fallback;
@@ -506,19 +523,38 @@ export function createApp(config: StandaloneConfig): AppHandler {
     }
     const isHealthPath = pathname === "/healthz" || (basePath.length > 0 && pathname === `${basePath}/healthz`);
     if (isHealthPath && (req.method === "GET" || req.method === "HEAD")) {
+      // Minimal liveness only: no DB size, backup count, or config state for
+      // unauthenticated callers.
       const headers = { "Cache-Control": "no-store" };
       if (req.method === "HEAD") return new Response(null, { status: 200, headers });
-      const dbBytes = await databaseSizeBytes(config.databasePath);
-      const backups = config.backupDir ? (await listBackups(config.backupDir)).length : null;
-      return Response.json({
-        ok: true,
-        dbBytes,
-        snapshotRetentionHours: 48,
-        backups,
-        uptimePing: config.uptimePingEnabled === true,
-      }, { headers });
+      return Response.json({ ok: true }, { headers });
     }
-    if (config.auth && !hasValidBasicAuth(req, config.auth)) return unauthorized();
+    if (config.auth && !hasValidBasicAuth(req, config.auth)) {
+      // Rate-limit presented-but-wrong credentials on every route (incl.
+      // GET /), so Basic auth cannot be brute-forced at line speed. Requests
+      // with no credentials (browser prompt, probes) are not counted, so they
+      // cannot lock the owner out from a shared address.
+      if (req.headers.get("authorization")) {
+        const client = rateLimitClient(req, clientAddress);
+        const now = Date.now();
+        let bucket = authFailBuckets.get(client);
+        if (!bucket || now - bucket.start >= AUTH_FAIL_WINDOW_MS) {
+          if (authFailBuckets.size >= MAX_RATE_LIMIT_CLIENTS) pruneRateLimitBuckets(authFailBuckets, now, AUTH_FAIL_WINDOW_MS);
+          bucket = { start: now, count: 0 };
+          authFailBuckets.set(client, bucket);
+        }
+        bucket.count += 1;
+        if (bucket.count > AUTH_FAIL_LIMIT) {
+          const retryAfter = Math.max(1, Math.ceil((bucket.start + AUTH_FAIL_WINDOW_MS - now) / 1000));
+          log.log(`[auth] rate limited ${client} (retry ${retryAfter}s)`);
+          return jsonResponse(
+            { error: "Too many failed authentication attempts. Try again shortly." },
+            429, { "Retry-After": String(retryAfter) },
+          );
+        }
+      }
+      return unauthorized();
+    }
     if (basePath) {
       if (pathname === basePath) {
         if (req.method === "GET" || req.method === "HEAD") {
@@ -695,10 +731,26 @@ async function main(): Promise<void> {
     basePath: config.basePath,
     auth: config.auth,
     trustProxy: config.trustProxy,
-    databasePath: databaseFilePath(url),
-    backupDir: config.backupIntervalMs > 0 ? config.backupDir : undefined,
-    uptimePingEnabled: config.uptimePingUrl != null,
   });
+  // Server lock/pid beside a file database: restore refuses while it exists,
+  // so a restore cannot run under a live server. A stale lock from a crashed
+  // process on this host (pid no longer alive) or another host is replaced.
+  const dbFilePath = databaseFilePath(url);
+  const lockPath = dbFilePath ? serverLockPath(dbFilePath) : null;
+  if (lockPath) {
+    try {
+      const prior = JSON.parse(await readFile(lockPath, "utf8")) as { pid?: unknown; host?: unknown };
+      if (prior.host === osHostname() && typeof prior.pid === "number" && prior.pid !== process.pid) {
+        let alive = false;
+        try { process.kill(prior.pid, 0); alive = true; } catch { alive = false; }
+        if (alive) throw new Error(`Another Kronos server (pid ${prior.pid}) holds ${lockPath}. Stop it first.`);
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("Another Kronos server")) throw error;
+      // Missing or unreadable lock: take it over below.
+    }
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, host: osHostname(), startedAt: new Date().toISOString() }), { mode: 0o600 });
+  }
   const server = Bun.serve({
     port: config.port,
     hostname: config.hostname,
@@ -708,10 +760,10 @@ async function main(): Promise<void> {
   });
 
   console.log(`[server] Kronos standalone server on http://${config.hostname}:${server.port}${config.basePath}/`);
-  console.log(`[server] database: ${url}`);
+  console.log(`[server] database: ${redactDatabaseUrl(url)}`);
   console.log(`[server] migrations: ${migrationsFolder}`);
   console.log(`[server] client: ${config.clientDist}`);
-  console.log(`[server] HTTP Basic auth: ${config.auth ? "on" : "off"}`);
+  console.log(`[server] HTTP Basic auth: ${config.auth ? "on" : "OFF (ALLOW_UNAUTHENTICATED=1; local development only)"}`);
   console.log(`[server] proxy trust: ${config.trustProxy ? "on" : "off"} · backups: ${config.backupIntervalMs > 0 ? `${config.backupDir} (keep ${config.backupKeep}, every ${Math.round(config.backupIntervalMs / 3600_000)}h)` : "off"}`);
 
   let backupLoop: AlertLoop | null = null;
@@ -764,6 +816,7 @@ async function main(): Promise<void> {
     try { await backupLoop?.idle(); } catch { /* ignore */ }
     server.stop(true);
     try { client.close(); } catch { /* ignore */ }
+    if (lockPath) await rm(lockPath, { force: true }).catch(() => undefined);
     process.exit(0);
   };
   process.on("SIGINT", () => { void shutdown("SIGINT"); });

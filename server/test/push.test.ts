@@ -3,7 +3,8 @@ import {
   createDecipheriv, createECDH, createHmac, createPublicKey, randomBytes, verify,
 } from "node:crypto";
 import {
-  encryptPushPayload, generateVapidKeys, sendWebPush, validPushEndpoint,
+  encryptPushPayload, generateOwnerToken, generateVapidKeys, hashOwnerToken,
+  mapWithConcurrency, ownerTokenMatches, sendWebPush, validPushEndpoint,
   type PushTarget,
 } from "../src/push";
 
@@ -265,5 +266,36 @@ describe("sendWebPush", () => {
     expect(await sendWebPush({ ...target, p256dh: "invalid" }, payload, keys))
       .toEqual({ ok: false, status: 0, gone: false });
     expect(fetchCalls.length).toBe(0);
+  });
+});
+
+describe("owner tokens and bounded fan-out", () => {
+  test("owner token hashes match only the issued token", () => {
+    const token = generateOwnerToken();
+    expect(token.length).toBeGreaterThan(20);
+    expect(generateOwnerToken()).not.toBe(token);
+    const hash = hashOwnerToken(token);
+    expect(hash).not.toContain(token);
+    expect(ownerTokenMatches(token, hash)).toBe(true);
+    expect(ownerTokenMatches("wrong", hash)).toBe(false);
+    expect(ownerTokenMatches(undefined, hash)).toBe(false);
+    expect(ownerTokenMatches(token, null)).toBe(false);
+  });
+
+  test("mapWithConcurrency caps in-flight work and keeps order", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const items = Array.from({ length: 50 }, (_, i) => i);
+    const results = await mapWithConcurrency(items, 20, async (item) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight--;
+      return item * 2;
+    });
+    expect(peak).toBeLessThanOrEqual(20);
+    expect(peak).toBeGreaterThan(1);
+    expect(results).toEqual(items.map((i) => i * 2));
+    expect(await mapWithConcurrency([], 20, async (x: number) => x)).toEqual([]);
   });
 });

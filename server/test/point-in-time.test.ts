@@ -366,7 +366,7 @@ describe("point-in-time recording and audit", () => {
         });
         expect(subscribed.ok).toBe(true);
         const updated = await callAction(app, "updatePushPrefs", {
-          endpoint,
+          endpoint, ownerToken: subscribed.ownerToken,
           prefs: { minute5: true, flip: false, quiet: false, tradeSettled: false, feedHealth: false },
         });
         expect(updated.ok).toBe(true);
