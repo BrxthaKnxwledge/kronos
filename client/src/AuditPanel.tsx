@@ -395,7 +395,7 @@ export function AuditPanel() {
             {t && (
               <div className="mt-2 pt-2 border-t border-[var(--border)]" role="group" aria-label="Timing summary">
                 <div className="flex items-baseline justify-between gap-2 flex-wrap">
-                  <span className="text-[11px] font-bold tracking-[0.16em] text-[var(--dim)]">⏱ TIMING SUMMARY</span>
+                  <span className="text-[11px] font-bold tracking-[0.16em] text-[var(--dim)]">⏱ TIMING SUMMARY{activeFilters ? " · FILTERED" : ""}</span>
                   <strong className="text-sm" style={{ color: t.overGrace > 0 ? "var(--down)" : "var(--up)" }}>
                     {t.overGrace > 0 ? `⚠ ${t.overGrace} OVER GRACE` : "✓ 0 OVER GRACE"}
                   </strong>
@@ -405,7 +405,7 @@ export function AuditPanel() {
                   Fetch avg {fmtTiming(t.fetchAvgMs)} · max {fmtTiming(t.fetchMaxMs)}.
                   Lock delay avg {fmtTiming(t.lockDelayAvgMs)} · max {fmtTiming(t.lockDelayMaxMs)}.
                   {t.maxOverGraceMs != null && <> Largest excess {fmtTiming(t.maxOverGraceMs)}.</>}
-                  {t.timed === 0 && " New locks store fetch time, lock delay, and grace."}
+                  {t.timed === 0 && (activeFilters ? " No timed rows match these filters." : " New locks store fetch time, lock delay, and grace.")}
                 </p>
               </div>
             )}

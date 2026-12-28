@@ -273,14 +273,29 @@ describe("database-backed actions", () => {
       expect(filtered.rows.map((r: { ticker: string }) => r.ticker))
         .toEqual(["KXBTC15M-DB-LOSS", "KXBTC15M-DB-WIN"]);
       expect(filtered.filtered).toEqual({ right: 1, wrong: 1, trades: 2, pnl: -2, overGrace: 1 });
+      expect(filtered.timing).toEqual(first.timing);
       expect(filtered.summary.mismatches).toBe(0);
 
       const overGrace = await callAction(app, "getHistory", { flag: "over-grace" });
       expect(overGrace.total).toBe(4);
       expect(overGrace.filteredTotal).toBe(1);
       expect(overGrace.rows.map((r: { ticker: string }) => r.ticker)).toEqual(["KXBTC15M-DB-LOSS"]);
-      expect(overGrace.timing.overGrace).toBe(1);
+      expect(overGrace.timing).toEqual({
+        timed: 1, withinGrace: 0, overGrace: 1,
+        fetchAvgMs: 4_000, fetchMaxMs: 4_000,
+        lockDelayAvgMs: 25_000, lockDelayMaxMs: 25_000,
+        maxOverGraceMs: 5_000,
+      });
       expect(overGrace.filtered).toEqual({ right: 0, wrong: 1, trades: 1, pnl: -5, overGrace: 1 });
+
+      const withinOnly = await callAction(app, "getHistory", { search: "db-win" });
+      expect(withinOnly.filteredTotal).toBe(1);
+      expect(withinOnly.timing).toEqual({
+        timed: 1, withinGrace: 1, overGrace: 0,
+        fetchAvgMs: 1_000, fetchMaxMs: 1_000,
+        lockDelayAvgMs: 1_000, lockDelayMaxMs: 1_000,
+        maxOverGraceMs: null,
+      });
     } finally {
       await db.cleanup();
     }

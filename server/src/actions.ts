@@ -2331,7 +2331,7 @@ async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof
     filteredTotal: filteredRows.length,
     hasMore: args.offset + page.length < filteredRows.length,
     summary: summarizeAudit(allRows),
-    timing: summarizeTiming(allRows),
+    timing: summarizeTiming(filteredRows),
     filtered: { right, wrong, trades, pnl: Math.round(pnlTotal * 100) / 100, overGrace },
   };
 }
@@ -2934,7 +2934,7 @@ export const Actions = {
   }),
 
   getHistory: defineAction({
-    description: "Returns one page of the full Kronos window history (newest first) with server-side filters (status, result, paper trade, flag including over-grace, date range, ticker search), totals across all history and matching filters, audit summary and lock timing summary over all rows, and filtered record totals including over-grace count. Pages are limited to 100 rows; no live feed fetch.",
+    description: "Returns one page of the full Kronos window history (newest first) with server-side filters (status, result, paper trade, flag including over-grace, date range, ticker search), totals across all history and matching filters, audit summary over all rows, lock timing summary over the matching rows, and filtered record totals including over-grace count. Pages are limited to 100 rows; no live feed fetch.",
     request: historyRequest,
     response: historyResponse,
     async handler(ctx, args) {
