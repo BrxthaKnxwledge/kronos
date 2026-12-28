@@ -16,8 +16,8 @@
 // cached cross-origin, and non-GET requests are never intercepted.
 
 // Replaced by client/build.mjs with the hashed precache list + version.
-const PRECACHE = ["./manifest.d7cc921036.json","./apple-touch-icon.d7d9499b1b.png","./icon-192.478e43b6b0.png","./icon-512.1e8244e388.png","./icon-maskable-512.36a108cc92.png"];
-const CACHE_VERSION = "fe20c4586a";
+const PRECACHE = ["./manifest.17b5c5c155.json","./apple-touch-icon.be5c406e84.png","./icon-192.28e3a1d37c.png","./icon-512.8dda57f6bf.png","./icon-maskable-512.cbbdaafae3.png"];
+const CACHE_VERSION = "8b2f63ce0c";
 const CACHE_NAME = `kronos-shell-${CACHE_VERSION}`;
 
 self.addEventListener("install", (event) => {
