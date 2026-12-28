@@ -188,3 +188,62 @@ Score + = UP pressure. "Shadow" = correction exists in M10 shadow only.
 Migration `0020_methodology_a_shadows_quiet_counters.sql` is append-only:
 creates `methodology_shadow_log` and `quiet_counter_state` with guards;
 no existing rows altered or backfilled.
+
+## Fixes 1–7 (owner-approved 2026-12-28, on top of the Methodology A batch)
+
+Brain and Quiet cap 58 unchanged; shadows weight 0; history preserved;
+paper only. No schema migration: era/book strata are computed from each
+row's own recorded brain/gate tags, and the M10 review packet reads the
+existing shadow log.
+
+1. **Both eras on the first screen.** The cockpit and record panel label
+   the Methodology A era and the prior kronos29 era as separate records,
+   never pooled (on-time minute-5 discipline, official-settlement
+   grading). Era is read from each row's recorded brain tag. This
+   standalone/GitHub record shows only its own rows: if no prior
+   kronos29 rows exist in this database, the prior line still renders
+   (0R–0W, labeled absent) and fills in automatically if such rows are
+   ever present. Space numbers are never imported into the GitHub
+   record. Other tags (extreme-v2/untagged) are their own labeled
+   stratum, never folded into either era. The pooled "ALL-TIME" line is
+   gone from the first screen.
+2. **WAIT in plain words + shadow would-call.** WAIT (Quiet, HMM
+   underflow, or coverage/freshness) leads with a plain reason
+   ("BTC is sitting right at the target, the market is chopping
+   sideways… confidence capped at 58.0, no paper trade"); technical
+   reasons remain as labeled detail. The uncapped lean is shown as
+   "Shadow would-call (weight 0)" and the M10 read likewise — neither
+   moves the call, the $5 book, or the record.
+3. **M10 sign shadow fast-track review at n=100.** `methodology.m10Review`
+   in state (and `m10ReviewDue`/`m10PairedN` on every scheduler tick)
+   flags automatically when paired graded n reaches 100. The packet
+   carries paired Brier for shadow/brain/market on identical windows
+   (with deltas) and hypothetical after-fee $5 integer-book P&L for
+   shadow would-trades at the shadow-side ask stored at logging time
+   (prospective from this fix; earlier rows have no stored ask and are
+   excluded from the after-fee subset with its own n — never estimated
+   from the market mid). Review is not promotion: weight stays 0, no
+   auto-promote; promotion still needs primary-checkpoint (200) paired
+   evidence beating brain and market plus explicit owner approval.
+4. **Proxy label.** Locked-print numbers are labeled everywhere they
+   appear: "Locked-print estimate (proxy prints) — not official BRTI;
+   grading uses official Kalshi settlement only" (M9 detail, Settlement
+   Lens/tau notes, methodology panel, footer). The spot tile reads
+   "SPOT MEDIAN (BRTI PROXY)".
+5. **Quiet counter pass every minute.** The standalone scheduler tick is
+   the server Quiet-counter pass; any positive `LOCK_INTERVAL_MS` /
+   alert-derived interval is capped at 60s so the pass runs every minute
+   even with no browser open (`0` remains tests-only off). Qualifier,
+   shown in the UI and counter label: a Quiet flip that starts and ends
+   between passes can be missed — counters count observed transitions
+   only.
+6. **Integer vs fractional legacy book.** The record panel shows the
+   integer book (L2 whole contracts, per-level fees) and the fractional
+   legacy book (pre-L2 sizing/fees exactly as recorded) as separate
+   lines, never pooled; cohort is read from each row's recorded gate
+   tag. The sparkline is integer-book / Methodology-A-era only.
+7. **Pages banner.** The static-preview fallback leads with "Preview
+   feed only — live Kronos call in Space" and states the live call and
+   canonical record are in the Kronos Space (canonical). No public
+   Space URL is published in this repo, so no link is shown rather than
+   inventing one.

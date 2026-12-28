@@ -1,3 +1,5 @@
+import { evaluatePaperGate, paperSize } from "./paper";
+
 // Methodology A batch (audit 2026-12-28: M5/M8/M9/M10/M18/L1/L2).
 //
 // Prospective era/cohort boundary. History is never rewritten: rows recorded
@@ -20,6 +22,17 @@ export const HEADLINE_BRIER_LABEL =
   "Headline Brier: lifetime on-time minute-5 displayed (Quiet-capped) probUp vs official result";
 export const PAIRED_BRIER_LABEL =
   "Paired comparator Brier: same displayed (Quiet-capped) probUp definition, paired subset with a same-instant market mid (n labeled) — not a second brain Brier definition";
+
+export const PRIOR_BRAIN_ERA = "kronos29";
+export const PRIOR_BRAIN_ERA_LABEL =
+  "Prior kronos29 era (pre-Methodology A) — separate record, never pooled with Methodology A";
+export const METHODOLOGY_A_ERA_LABEL =
+  "Methodology A era (kronos29-mA-2026-12-28, from 2026-12-28) — new era, never pooled with prior kronos29";
+/** Fix 4: locked-print numbers are estimates from proxy prints, never BRTI. */
+export const LOCKED_PRINT_PROXY_LABEL =
+  "Locked-print estimate (proxy prints) — not official BRTI; grading uses official Kalshi settlement only";
+export const QUIET_COUNTER_MISSED_FLIP_LABEL =
+  "Server Quiet-counter pass runs every minute on the standalone server; a Quiet flip that starts and ends between passes can be missed — counters count observed transitions only, never invented ones";
 
 const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x));
 
@@ -341,4 +354,166 @@ export function brierOf(
     (a, r) => a + ((r.probUp ?? 50) / 100 - (r.result === "UP" ? 1 : 0)) ** 2, 0,
   ) / usable.length;
   return { brier: Math.round(mean * 1000) / 1000, n: usable.length };
+}
+
+// ---------- Fixes 1-7 (owner-approved 2026-12-28): plain WAIT + shadow
+// would-call, M10 fast-track review packet. Brain/Quiet cap 58 unchanged,
+// shadows weight 0, no auto-promote, paper only. ----------
+
+/**
+ * Fix 2: WAIT in plain words first (technical reasons stay as detail).
+ * The shadow would-call is the uncapped brain lean at weight 0: shown so
+ * the owner can see what Kronos would have called, never traded/recorded
+ * as the call.
+ */
+export function plainWaitReason(args: {
+  quietActive: boolean;
+  hmmUnderflow: boolean;
+  nearTarget: boolean;
+  chop: boolean | null;
+  lowVol: boolean | null;
+  lowEdge: boolean | null;
+  coverageOk: boolean;
+  cap: number;
+}): string | null {
+  const capTxt = `Confidence is capped at ${args.cap.toFixed(1)} and no paper trade is taken.`;
+  if (args.hmmUnderflow) {
+    return `WAIT — a sudden price jump made the chop reading unknown, so Kronos is sitting out instead of guessing. ${capTxt}`;
+  }
+  if (!args.coverageOk) {
+    return `WAIT — the live data right now isn't complete or fresh enough to trust, so Kronos won't risk the $5 on it. ${capTxt}`;
+  }
+  if (!args.quietActive) return null;
+  const bits: string[] = [];
+  if (args.nearTarget) bits.push("BTC is sitting right at the target");
+  if (args.chop) bits.push("the market is chopping sideways");
+  if (args.lowVol) bits.push("price is barely moving");
+  if (args.lowEdge) bits.push("the price on offer leaves too little edge after fees");
+  const why = bits.length ? bits.join(", ") : "conditions are too murky to call with confidence";
+  return `WAIT — ${why}, so this window is too close to risk $5 on. ${capTxt}`;
+}
+
+export type ShadowWouldCall = {
+  direction: "UP" | "DOWN";
+  probDir: number;
+  weight: 0;
+  label: string;
+};
+
+export function shadowWouldCall(direction: "UP" | "DOWN", uncappedProbDir: number): ShadowWouldCall {
+  return {
+    direction,
+    probDir: roundHalfUp1(uncappedProbDir),
+    weight: 0,
+    label: `Shadow would-call (weight 0): ${direction === "UP" ? "▲" : "▼"} ${direction} ${roundHalfUp1(uncappedProbDir).toFixed(1)}% — the uncapped brain lean while WAIT holds; it does not move the call, the $5 book, or the record`,
+  };
+}
+
+/**
+ * Fix 3: M10 sign shadow fast-track review at n=100 paired graded windows.
+ * The flag flips automatically in state/scheduler output when paired n
+ * reaches 100; the packet carries paired Brier (shadow/brain/market on
+ * identical windows) and hypothetical after-fee $5 P&L for shadow
+ * would-trades. After-fee P&L uses the shadow-side ask stored at logging
+ * time (prospective from this fix); rows logged before that have no stored
+ * ask and are excluded from the after-fee subset with its own n labeled —
+ * never estimated from the market mid. Review is not promotion: weight
+ * stays 0 and promotion still needs the primary checkpoint + owner
+ * approval. Nothing here auto-promotes.
+ */
+export const M10_REVIEW_AT_N = 100;
+
+export type M10ReviewRow = {
+  result: string | null;
+  shadowProbUp: number;
+  brainProbUp: number | null;
+  marketMidUp: number | null;
+  direction: string;
+  /** Shadow-side ask stored at logging time; null on pre-fix rows. */
+  shadowAskDir?: number | null;
+};
+
+export type M10ReviewPacket = {
+  kind: "m10-signs";
+  cohort: string;
+  weight: 0;
+  reviewAtN: number;
+  logged: number;
+  graded: number;
+  pairedN: number;
+  remainingToReview: number;
+  reviewDue: boolean;
+  flag: "review-due" | "not-due";
+  brierShadow: number | null;
+  brierBrain: number | null;
+  brierMarket: number | null;
+  deltaShadowMinusBrain: number | null;
+  deltaShadowMinusMarket: number | null;
+  afterFee: {
+    /** Paired graded rows with a stored shadow-side ask. */
+    n: number;
+    trades: number;
+    wins: number;
+    losses: number;
+    pnl: number;
+    label: string;
+  };
+  autoPromote: false;
+  note: string;
+};
+
+export function buildM10ReviewPacket(rows: M10ReviewRow[]): M10ReviewPacket {
+  const graded = rows.filter((r) => r.result === "UP" || r.result === "DOWN");
+  const paired = graded.filter((r) => r.brainProbUp != null && r.marketMidUp != null);
+  const shadow = brierOf(paired.map((r) => ({ probUp: r.shadowProbUp, result: r.result })));
+  const brain = brierOf(paired.map((r) => ({ probUp: r.brainProbUp, result: r.result })));
+  const market = brierOf(paired.map((r) => ({ probUp: r.marketMidUp, result: r.result })));
+  const delta = (a: number | null, b: number | null) =>
+    a != null && b != null ? Math.round((a - b) * 1000) / 1000 : null;
+  // Hypothetical after-fee book: same $5 integer sizing + gate as the live
+  // paper book, applied to the shadow direction/probability at its stored
+  // ask. Hypothetical shadow evidence only — never the real $5 book.
+  let trades = 0, wins = 0, losses = 0, pnl = 0, afterFeeN = 0;
+  for (const r of paired) {
+    const ask = r.shadowAskDir;
+    if (ask == null || !Number.isFinite(ask) || ask <= 0 || ask >= 1) continue;
+    afterFeeN++;
+    const probDir = r.direction === "UP" ? r.shadowProbUp : 100 - r.shadowProbUp;
+    const size = paperSize(ask, 5);
+    if (size.contracts < 1) continue;
+    if (!evaluatePaperGate(probDir, ask, size.contracts).ok) continue;
+    trades++;
+    const correct = r.direction === r.result;
+    if (correct) wins++; else losses++;
+    pnl += correct ? size.contracts - size.cost : -size.cost;
+  }
+  const pairedN = paired.length;
+  const reviewDue = pairedN >= M10_REVIEW_AT_N;
+  return {
+    kind: "m10-signs",
+    cohort: SIGN_SHADOW_VERSION,
+    weight: 0,
+    reviewAtN: M10_REVIEW_AT_N,
+    logged: rows.length,
+    graded: graded.length,
+    pairedN,
+    remainingToReview: Math.max(0, M10_REVIEW_AT_N - pairedN),
+    reviewDue,
+    flag: reviewDue ? "review-due" : "not-due",
+    brierShadow: shadow.brier,
+    brierBrain: brain.brier,
+    brierMarket: market.brier,
+    deltaShadowMinusBrain: delta(shadow.brier, brain.brier),
+    deltaShadowMinusMarket: delta(shadow.brier, market.brier),
+    afterFee: {
+      n: afterFeeN,
+      trades, wins, losses,
+      pnl: Math.round(pnl * 100) / 100,
+      label: "Hypothetical after-fee $5 integer book for shadow would-trades at the stored shadow-side ask (same gate/sizing as the live paper book); rows without a stored ask are excluded, never estimated from the mid",
+    },
+    autoPromote: false,
+    note: reviewDue
+      ? `⚑ M10 sign shadow REVIEW DUE — paired n=${pairedN} reached the fast-track review at n=${M10_REVIEW_AT_N}. Weight stays 0, no auto-promote: promotion still needs primary-checkpoint paired evidence beating brain and market plus explicit owner approval.`
+      : `M10 sign shadow fast-track review at paired n=${M10_REVIEW_AT_N} (now n=${pairedN}, ${Math.max(0, M10_REVIEW_AT_N - pairedN)} to go). Weight 0, no auto-promote; promotion needs primary-checkpoint evidence plus owner approval.`,
+  };
 }

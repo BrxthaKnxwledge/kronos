@@ -174,7 +174,7 @@ export function computeRadar(inp: RadarInput): Radar | null {
       requiredRemainingAvg, requiredMoveUsd: requiredRemainingAvg - approx,
       flipPct: r1((leaderSide === "UP" ? 1 - pUp : pUp) * 100),
       flipSide: leaderSide === "UP" ? "DOWN" : "UP", leaderSide,
-      note: `~${printsLockedEst} prints locked (estimated from current constituent median — observed 1s prints unavailable server-side, never presented as observed). Remaining ${printsRemaining} must average ${signed$(requiredRemainingAvg - target)} vs target to flip — price can cross the target and still lose the average.`,
+      note: `~${printsLockedEst} prints locked (locked-print estimate from current constituent median — proxy estimate, not official BRTI; observed 1s prints unavailable server-side, never presented as observed). Grading uses official Kalshi settlement only. Remaining ${printsRemaining} must average ${signed$(requiredRemainingAvg - target)} vs target to flip — price can cross the target and still lose the average.`,
     };
   }
   // Tau_eff lens (shadow, weight 0; 2026-12-26): exact Brownian variance
@@ -213,7 +213,7 @@ export function computeRadar(inp: RadarInput): Radar | null {
     lockedPrintsEst: finalMinute?.printsLockedEst ?? null,
     lockedWeightPct: finalMinute ? Math.round((finalMinute.printsLockedEst / 60) * 100) : null,
     divergencePts: r1(tauUp - lensUp),
-    note: "Tau_eff shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it (v = sigma1m^2/60 per sec). Locked average is the labeled estimate — observed 1s prints unavailable. Paired Brier vs live lens / brain / market on identical windows by stratum; 29-factor call unchanged.",
+    note: "Tau_eff shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it (v = sigma1m^2/60 per sec). Locked average is a locked-print estimate (proxy) — not official BRTI; observed 1s prints unavailable. Grading uses official Kalshi settlement only. Paired Brier vs live lens / brain / market on identical windows by stratum; 29-factor call unchanged.",
   };
   const lens: SettlementLens = {
     approx,

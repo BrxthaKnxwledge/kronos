@@ -12,7 +12,13 @@ export function PublicFeed({ onRetry }: { onRetry: () => void }) {
   const ageSec = newest == null ? null : Math.max(0, Math.round((Date.now() - newest) / 1000));
   return (
     <section aria-label="Live public BTC feed" className="panel p-4 mt-2 text-center">
-      <p className="text-[10px] tracking-[0.22em] text-[var(--accent)] font-bold">LIVE PUBLIC FEED · STATIC PREVIEW</p>
+      <p role="note" className="rounded border border-[var(--accent)] px-3 py-2 text-sm font-bold leading-snug">
+        Preview feed only — live Kronos call in Space
+        <span className="block text-xs font-normal text-[var(--dim)] mt-0.5">
+          The live Kronos call and canonical record are in the Kronos Space (canonical). This page is a static preview with spot context only.
+        </span>
+      </p>
+      <p className="text-[10px] tracking-[0.22em] text-[var(--accent)] font-bold mt-3">LIVE PUBLIC FEED · STATIC PREVIEW</p>
       <p className="text-4xl font-black mt-2">{money(median)}</p>
       <p className="text-sm text-[var(--dim)] mt-1">
         BTC spot median{ageSec == null ? "" : ` · newest print ${ageSec}s old`} · refreshes every 5s

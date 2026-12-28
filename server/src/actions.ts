@@ -54,7 +54,7 @@ import {
   type FactorInputProbe,
 } from "./point-in-time";
 import { parseSettlement } from "./settlement";
-import { headlineRecord, isOnTimeCall } from "./record";
+import { bookRecord, eraRecord, headlineRecord, isOnTimeCall } from "./record";
 import { mapPool, singleFlight } from "./concurrency";
 import {
   decisionAsk, finiteNumber, kalshiQuotesOf, marketWindowOf, newsFactorAvailable,
@@ -63,11 +63,13 @@ import {
 } from "./robustness";
 import {
   BRAIN_ERA, BRAIN_ERA_LABEL, HEADLINE_BRIER_LABEL, LIFETIME_SCOPE_LABEL,
-  METHODOLOGY_A_BOUNDARY_ISO, PAIRED_BRIER_LABEL, QUIET_COUNTER_VERSION,
+  LOCKED_PRINT_PROXY_LABEL, METHODOLOGY_A_BOUNDARY_ISO, PAIRED_BRIER_LABEL,
+  QUIET_COUNTER_MISSED_FLIP_LABEL, QUIET_COUNTER_VERSION,
   SETTLEMENT_SHADOW_VERSION, SIGN_SHADOW_VERSION,
-  brierOf, coinbaseTakerSide, directionFromExact, hmmPosterior,
-  lockedAvgFromPrints, nextQuietCounter, roundHalfUp1, rssToneCorrected,
-  settlementShadowProb, signedFlowImbalance, validateQuietCounterState,
+  brierOf, buildM10ReviewPacket, coinbaseTakerSide, directionFromExact,
+  hmmPosterior, lockedAvgFromPrints, nextQuietCounter, plainWaitReason,
+  roundHalfUp1, rssToneCorrected, settlementShadowProb, shadowWouldCall,
+  signedFlowImbalance, validateQuietCounterState, type ShadowWouldCall,
 } from "./methodology-a";
 export {
   BRAIN_ERA, METHODOLOGY_A_BOUNDARY_ISO, SETTLEMENT_SHADOW_VERSION,
@@ -999,6 +1001,8 @@ type Brain = {
   probUp: number; direction: "UP" | "DOWN"; probDir: number; flipRisk: number;
   uncappedProbUp: number; uncappedProbDir: number; uncappedFlipRisk: number;
   quiet: QuietZone;
+  /** Fix 2: plain-words WAIT + weight-0 shadow would-call (uncapped lean). */
+  wait: { active: boolean; plainReason: string | null; shadowWouldCall: ShadowWouldCall };
   /** M9/M10 weight-0 shadow reads at this instant (never move the call). */
   shadows: MethodologyShadows;
   sigma1m: number;
@@ -1870,7 +1874,7 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
       forecastAvg: Math.round(settleShadow.forecastAvg * 100) / 100,
       detail: `Settlement-shaped shadow (weight 0): P(final-60s avg >= target) with locked prints at locked weight`
         + (settleShadow.lockedSecs > 0
-          ? `; ~${settleShadow.lockedSecs.toFixed(0)}s locked, Coinbase-print proxy coverage ${((settleShadow.lockedCoverage ?? 0) * 100).toFixed(0)}% (not observed BRTI prints)`
+          ? `; ~${settleShadow.lockedSecs.toFixed(0)}s locked, Coinbase-print proxy coverage ${((settleShadow.lockedCoverage ?? 0) * 100).toFixed(0)}%. ${LOCKED_PRINT_PROXY_LABEL}`
           : "; pre-final-minute exact average variance shape")
         + `. Brain/call unchanged.`,
     };
@@ -2004,6 +2008,15 @@ function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null
     flipRisk: r1(100 - probDir),
     uncappedProbUp, uncappedProbDir, uncappedFlipRisk: r1(100 - uncappedProbDir),
     quiet,
+    wait: {
+      active: quiet.active || !coverage.ok,
+      plainReason: plainWaitReason({
+        quietActive: quiet.active, hmmUnderflow: quiet.hmmUnderflow,
+        nearTarget: quiet.nearTarget, chop: quiet.chop, lowVol: quiet.lowVol,
+        lowEdge: quiet.lowEdge, coverageOk: coverage.ok, cap: QUIET_CAP,
+      }),
+      shadowWouldCall: shadowWouldCall(direction, uncappedProbDir),
+    },
     shadows,
     sigma1m,
     buyersPct,
@@ -2031,14 +2044,14 @@ function paperDecision(
     const gate = evaluatePaperGate(probDir, askDir);
     return {
       ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
-      reason: `WAIT — coverage/freshness gate (${coverage.reasons.join("; ")}) — NO TRADE`,
+      reason: `${plainWaitReason({ quietActive: quiet?.active ?? false, hmmUnderflow: quiet?.hmmUnderflow ?? false, nearTarget: quiet?.nearTarget ?? false, chop: quiet?.chop ?? null, lowVol: quiet?.lowVol ?? null, lowEdge: quiet?.lowEdge ?? null, coverageOk: false, cap: QUIET_CAP })} (Detail: coverage/freshness gate — ${coverage.reasons.join("; ")}.)`,
     };
   }
   if (quiet?.active) {
     const gate = evaluatePaperGate(probDir, askDir);
     return {
       ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
-      reason: `QUIET ZONE — WAIT. ${quiet.reasons.join("; ")}. Confidence capped at ${quiet.cap.toFixed(1)} (uncapped shown in shadow log) — NO TRADE forced`,
+      reason: `${plainWaitReason({ quietActive: true, hmmUnderflow: quiet.hmmUnderflow, nearTarget: quiet.nearTarget, chop: quiet.chop, lowVol: quiet.lowVol, lowEdge: quiet.lowEdge, coverageOk: true, cap: quiet.cap })} (Detail: ${quiet.reasons.join("; ")}.)`,
     };
   }
   if (askDir == null || askDir <= 0 || askDir >= 1) {
@@ -2664,6 +2677,10 @@ async function ensureMethodologyShadowLog(ctx: Ctx, snap: Snapshot, brain: Brain
       detailJson: JSON.stringify({
         weight: 0, buyersPctCorrected: brain.shadows.signs.buyersPctCorrected,
         boundary: METHODOLOGY_A_BOUNDARY_ISO,
+        // Fix 3: stored at logging time so the n=100 review packet can
+        // compute hypothetical after-fee P&L without estimating from mid.
+        shadowAskDir: decisionAsk(m, brain.shadows.signs.direction, snap.askLevels),
+        brainAskDir: decisionAsk(m, brain.direction, snap.askLevels),
       }),
     });
   }
@@ -2735,7 +2752,7 @@ export type QuietCountersView = {
 async function observeQuietCounters(
   ctx: Ctx, snap: Snapshot, brain: Brain | null,
 ): Promise<QuietCountersView> {
-  const label = "Server-canonical Quiet counters (transitions observed by the server from the brain's Quiet state; not device-counted)";
+  const label = `Server-canonical Quiet counters (transitions observed by the server from the brain's Quiet state; not device-counted). ${QUIET_COUNTER_MISSED_FLIP_LABEL}.`;
   const m = snap.market;
   const window = m ? marketWindowOf(m) : null;
   if (!m || !window || !brain) {
@@ -3092,7 +3109,7 @@ const feedHealthRowSchema = z.object({
   stale: z.boolean(), staleForSec: z.number().nullable(),
 });
 const recordStratumSchema = z.object({
-  label: z.string(),
+  label: z.string(), recorded: z.number(),
   right: z.number(), wrong: z.number(), pending: z.number(), void: z.number(),
   trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
   pnl: z.number(), brier: z.number().nullable(), brierN: z.number(),
@@ -3121,6 +3138,12 @@ const stateResponse = z.object({
     uncappedProbUp: z.number(), uncappedProbDir: z.number(), uncappedFlipRisk: z.number(),
     version: z.string(), versionLabel: z.string(),
     quiet: quietSchema,
+    wait: z.object({
+      active: z.boolean(), plainReason: z.string().nullable(),
+      shadowWouldCall: z.object({
+        direction: z.string(), probDir: z.number(), weight: z.literal(0), label: z.string(),
+      }),
+    }),
     shadows: z.object({
       settlement: z.object({
         version: z.string(), weight: z.literal(0), probUp: z.number(),
@@ -3176,6 +3199,18 @@ const stateResponse = z.object({
     scope: z.string(),
     onTime: recordStratumSchema,
     late: recordStratumSchema,
+    // Fixes 1+6: era and book strata, separate, never pooled. Both eras
+    // are always present in the structure (recorded=0 when this standalone
+    // database has no rows of that era yet).
+    eras: z.object({
+      methodologyA: recordStratumSchema.extend({ era: z.string(), present: z.boolean() }),
+      priorKronos29: recordStratumSchema.extend({ era: z.string(), present: z.boolean() }),
+      otherLegacy: recordStratumSchema.extend({ era: z.string(), present: z.boolean() }),
+    }),
+    books: z.object({
+      integer: z.object({ label: z.string(), present: z.boolean(), trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(), pnl: z.number() }),
+      fractionalLegacy: z.object({ label: z.string(), present: z.boolean(), trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(), pnl: z.number() }),
+    }),
   }),
   feedHealth: z.object({
     staleAfterMinutes: z.number(), staleCount: z.number(), rows: z.array(feedHealthRowSchema),
@@ -3226,6 +3261,22 @@ const stateResponse = z.object({
   methodology: z.object({
     era: z.string(), boundary: z.string(), aggregateScope: z.string(),
     pairedBrierLabel: z.string(),
+    // Fix 3: M10 fast-track review packet; flag flips at paired n=100.
+    m10Review: z.object({
+      kind: z.string(), cohort: z.string(), weight: z.literal(0),
+      reviewAtN: z.number(), logged: z.number(), graded: z.number(),
+      pairedN: z.number(), remainingToReview: z.number(),
+      reviewDue: z.boolean(), flag: z.enum(["review-due", "not-due"]),
+      brierShadow: z.number().nullable(), brierBrain: z.number().nullable(),
+      brierMarket: z.number().nullable(),
+      deltaShadowMinusBrain: z.number().nullable(),
+      deltaShadowMinusMarket: z.number().nullable(),
+      afterFee: z.object({
+        n: z.number(), trades: z.number(), wins: z.number(), losses: z.number(),
+        pnl: z.number(), label: z.string(),
+      }),
+      autoPromote: z.literal(false), note: z.string(),
+    }),
     shadows: z.array(z.object({
       kind: z.string(), cohort: z.string(), stratum: z.string(),
       logged: z.number(), graded: z.number(),
@@ -3452,7 +3503,7 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
     () => observeQuietCounters(ctx, snap, brain),
     { ticker: snap.market?.ticker ?? null, calls: 0, observing: 0, lastState: null,
       source: "server", cohort: QUIET_COUNTER_VERSION,
-      label: "Server-canonical Quiet counters (unavailable this poll — labeled, never invented)" } as QuietCountersView);
+      label: `Server-canonical Quiet counters (unavailable this poll — labeled, never invented). ${QUIET_COUNTER_MISSED_FLIP_LABEL}.` } as QuietCountersView);
   if (brain) await op("dispatchWindowAlerts",
     () => dispatchWindowAlerts(ctx, snap, brain, radar, recordNote === "recorded-minute-5" || recordNote === "recorded-late"),
     undefined);
@@ -3544,9 +3595,11 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
   const methodologyRows = await db.select({
     kind: schema.methodologyShadowLog.kind, cohort: schema.methodologyShadowLog.cohort,
     stratum: schema.methodologyShadowLog.stratum, result: schema.methodologyShadowLog.result,
+    direction: schema.methodologyShadowLog.direction,
     shadowProbUp: schema.methodologyShadowLog.shadowProbUp,
     brainProbUp: schema.methodologyShadowLog.brainProbUp,
     marketMidUp: schema.methodologyShadowLog.marketMidUp,
+    detailJson: schema.methodologyShadowLog.detailJson,
   }).from(schema.methodologyShadowLog)
     .orderBy(desc(schema.methodologyShadowLog.closeTime))
     .catch(() => [] as never[]);
@@ -3578,10 +3631,22 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
         brierMarket: marketB.brier, brierN: paired.length,
         note: kind === "m9-settlement"
           ? "M9 settlement-shaped shadow, weight 0. Paired Brier on identical windows vs displayed brain + market mid; checkpoints 100 interim / 200 primary per stratum, no verdict before."
-          : "M10 corrected-signs bundled shadow, weight 0. Paired Brier on identical windows vs displayed brain + market mid; checkpoints 100 interim / 200 primary, no verdict before. Bundled corrections are not individually attributable.",
+          : "M10 corrected-signs bundled shadow, weight 0. Paired Brier on identical windows vs displayed brain + market mid; fast-track review packet flags automatically at paired n=100 (review, not promotion), primary checkpoint 200, no verdict before. Bundled corrections are not individually attributable.",
       };
     });
   })();
+  const m10Review = buildM10ReviewPacket(
+    methodologyRows.filter((r) => r.kind === "m10-signs").map((r) => ({
+      result: r.result, shadowProbUp: r.shadowProbUp, brainProbUp: r.brainProbUp,
+      marketMidUp: r.marketMidUp, direction: r.direction,
+      shadowAskDir: (() => {
+        try {
+          const d = JSON.parse(r.detailJson ?? "{}") as { shadowAskDir?: unknown };
+          return typeof d.shadowAskDir === "number" ? d.shadowAskDir : null;
+        } catch { return null; }
+      })(),
+    })),
+  );
   const tauStrataOrder = ["minute-5 baseline", "120-60s pre-final", "60-45s", "45-30s", "30-15s", "15-5s"];
   const tauStrata = tauStrataOrder.map((stratum) => {
     const paired = tauRows.filter((r) => r.stratum === stratum && r.result
@@ -3690,7 +3755,7 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
       flipRisk: brain.flipRisk, buyersPct: brain.buyersPct, sellersPct: brain.sellersPct,
       availableCount: brain.availableCount, staleWarning: brain.staleWarning,
       uncappedProbUp: brain.uncappedProbUp, uncappedProbDir: brain.uncappedProbDir,
-      uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet, coverage: brain.coverage,
+      uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet, wait: brain.wait, coverage: brain.coverage,
       version: brain.version, versionLabel: brain.versionLabel, shadows: brain.shadows,
       factors: brain.factors,
     } : null,
@@ -3738,6 +3803,8 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
       scope: headline.onTime.label,
       onTime: headline.onTime,
       late: headline.late,
+      eras: eraRecord(rows),
+      books: bookRecord(rows),
     },
     feedHealth: {
       staleAfterMinutes: FEED_STALE_MS / 60_000,
@@ -3751,6 +3818,7 @@ async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>>
     methodology: {
       era: BRAIN_ERA, boundary: METHODOLOGY_A_BOUNDARY_ISO,
       aggregateScope: LIFETIME_SCOPE_LABEL, pairedBrierLabel: PAIRED_BRIER_LABEL,
+      m10Review,
       shadows: methodologyShadows,
     },
     quietLog: {
@@ -4290,9 +4358,38 @@ async function retryFailedSettlementAlerts(ctx: Ctx): Promise<void> {
   }
 }
 
+// Fix 3: automated M10 review flag, recomputed from the shadow log after
+// grading on every scheduler tick and every state build. Flag only —
+// weight stays 0, nothing auto-promotes.
+async function m10ReviewFlag(ctx: Ctx): Promise<{ reviewDue: boolean; pairedN: number }> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select({
+    result: schema.methodologyShadowLog.result,
+    direction: schema.methodologyShadowLog.direction,
+    shadowProbUp: schema.methodologyShadowLog.shadowProbUp,
+    brainProbUp: schema.methodologyShadowLog.brainProbUp,
+    marketMidUp: schema.methodologyShadowLog.marketMidUp,
+    detailJson: schema.methodologyShadowLog.detailJson,
+  }).from(schema.methodologyShadowLog)
+    .where(eq(schema.methodologyShadowLog.kind, "m10-signs"))
+    .catch(() => [] as never[]);
+  const packet = buildM10ReviewPacket(rows.map((r) => ({
+    result: r.result, shadowProbUp: r.shadowProbUp, brainProbUp: r.brainProbUp,
+    marketMidUp: r.marketMidUp, direction: r.direction,
+    shadowAskDir: (() => {
+      try {
+        const d = JSON.parse(r.detailJson ?? "{}") as { shadowAskDir?: unknown };
+        return typeof d.shadowAskDir === "number" ? d.shadowAskDir : null;
+      } catch { return null; }
+    })(),
+  })));
+  return { reviewDue: packet.reviewDue, pairedN: packet.pairedN };
+}
+
 const recordMinute5Flights = new WeakMap<object, Promise<{
   note: string; graded: number; voided: number; missed: number;
   direction: string | null; probDir: number | null; errors: string[];
+  m10ReviewDue: boolean; m10PairedN: number;
 }>>();
 async function recordMinute5Inner(
   ctx: Ctx, args: { dispatchAlerts?: boolean; intervalMs?: number },
@@ -4343,13 +4440,14 @@ async function recordMinute5Inner(
     await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
     await op("gradeTauLog", () => gradeTauLog(ctx), 0);
     await op("gradeMethodologyShadowLog", () => gradeMethodologyShadowLog(ctx), 0);
+    const m10 = await op("m10ReviewFlag", () => m10ReviewFlag(ctx), { reviewDue: false, pairedN: 0 });
     await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow, args.dispatchAlerts !== false), undefined);
     await noteSchedulerTick(ctx, {
       ok: errors.length === 0, note, ticker: snap.market?.ticker ?? null, intervalMs,
       error: errors.length ? errors.join("; ").slice(0, 300) : null,
     }).catch(() => undefined);
     ctx.invalidateQueries();
-    return { note, graded, voided, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null, errors };
+    return { note, graded, voided, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null, errors, m10ReviewDue: m10.reviewDue, m10PairedN: m10.pairedN };
   } catch (error) {
     await noteSchedulerTick(ctx, {
       ok: false, intervalMs, error: error instanceof Error ? error.message : String(error),
@@ -4383,7 +4481,7 @@ export const Actions = {
       dispatchAlerts: z.boolean().optional(),
       intervalMs: z.number().int().min(0).max(3_600_000).optional(),
     }),
-    response: z.object({ note: z.string(), graded: z.number(), voided: z.number(), missed: z.number(), direction: z.string().nullable(), probDir: z.number().nullable(), errors: z.array(z.string()) }),
+    response: z.object({ note: z.string(), graded: z.number(), voided: z.number(), missed: z.number(), direction: z.string().nullable(), probDir: z.number().nullable(), errors: z.array(z.string()), m10ReviewDue: z.boolean(), m10PairedN: z.number() }),
     async handler(ctx, args) {
       // H3: concurrent scheduler/poll ticks join one lock/grade pass.
       return singleFlight(recordMinute5Flights, ctx.db<typeof schema>(),

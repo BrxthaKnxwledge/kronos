@@ -53,6 +53,53 @@ const brainVersionLabel = (v: string | null | undefined) =>
   v === "extreme-v2" ? "EXTREME v2 · retired"
   : v === "kronos29-mA-2026-12-28" ? "29F · Methodology A"
   : v === "kronos29" ? "29F" : "—";
+/* Fixes 1+6: both eras and both books, separate, never pooled. */
+const fmtPnlSigned = (pnl: number) => `${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(2)}`;
+function EraRecordLines({ d, compact = false }: { d: State; compact?: boolean }) {
+  const { methodologyA, priorKronos29, otherLegacy } = d.record.eras;
+  const line = (name: string, e: typeof methodologyA, absentNote: string) => (
+    <p className={compact ? "text-[11px] leading-snug" : "text-sm leading-snug"}>
+      <span className="text-[var(--dim)]">{name}: </span>
+      {e.present ? (
+        <>
+          <strong style={{ color: "var(--up)" }}>{e.right}R</strong>–<strong style={{ color: "var(--down)" }}>{e.wrong}W</strong>
+          {e.right + e.wrong > 0 && <span className="text-[var(--dim)]"> ({((e.right / (e.right + e.wrong)) * 100).toFixed(1)}%)</span>}
+          <span className="text-[var(--dim)]"> · $5 </span>
+          <strong style={{ color: e.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{fmtPnlSigned(e.pnl)}</strong>
+          {e.pending > 0 && <span className="text-[var(--dim)]"> · {e.pending} pending</span>}
+          {e.brier != null && <span className="text-[var(--dim)]"> · Brier {e.brier.toFixed(3)} (n={e.brierN})</span>}
+        </>
+      ) : <span className="text-[var(--dim)]">0R–0W · {absentNote}</span>}
+    </p>
+  );
+  return (
+    <div aria-label="Era records, separate, never pooled">
+      {line("Methodology A era (new, from 2026-12-28)", methodologyA, "no Methodology A windows recorded in this standalone record yet")}
+      {line("Prior kronos29 (separate, never pooled)", priorKronos29, "no prior kronos29 rows in this standalone record — shown separately whenever present, never imported from the Space")}
+      {otherLegacy.present && line("Other legacy tags (separate, never pooled)", otherLegacy, "")}
+    </div>
+  );
+}
+function BookRecordLines({ d }: { d: State }) {
+  const { integer, fractionalLegacy } = d.record.books;
+  const line = (name: string, b: typeof integer) => (
+    <p className="text-sm leading-snug">
+      <span className="text-[var(--dim)]">{name}: </span>
+      {b.present ? (
+        <>
+          <strong style={{ color: b.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{fmtPnlSigned(b.pnl)}</strong>
+          <span className="text-[var(--dim)]"> ({b.tradeWins}–{b.tradeLosses} on {b.trades} trades)</span>
+        </>
+      ) : <span className="text-[var(--dim)]">no graded trades yet in this book</span>}
+    </p>
+  );
+  return (
+    <div aria-label="Paper books, separate, never pooled">
+      {line("Integer book (whole contracts, per-level fees)", integer)}
+      {line("Fractional legacy book (pre-L2, as recorded)", fractionalLegacy)}
+    </div>
+  );
+}
 /* H17: the stored/live "flipRisk" is 100 - confidence (server sets it that
    way too) — a complement, not a modeled flip probability. Label it so.
    Modeled flip risk lives in Flip Radar (shadow). */
@@ -374,7 +421,7 @@ function effectiveQuiet(d: State, pref: QuietPref): EffectiveQuiet | null {
     decision = {
       trade: false, askDir, contracts: null, fee: null, cost: null,
       edge: askDir != null ? probDir / 100 - askDir : null,
-      reason: `Client Quiet Zone estimate — WAIT. ${reasons.join("; ")}. Confidence capped at ${q.cap.toFixed(1)} (uncapped ${brain.uncappedProbDir.toFixed(1)}) — NO TRADE in this live read; the server's canonical minute-5 decision is unchanged`,
+      reason: `${brain.wait.plainReason ?? `WAIT — BTC is inside your $${pref.usd} quiet zone, so this window is too close to risk $5 on. Confidence is capped at ${q.cap.toFixed(1)} and no paper trade is taken.`} Shadow would-call (weight 0): ${brain.wait.shadowWouldCall.direction} ${brain.wait.shadowWouldCall.probDir.toFixed(1)}% uncapped — it does not move the call or the $5 book. (Detail: ${reasons.join("; ")}. The server's canonical minute-5 decision is unchanged.)`,
     };
   } else if (d.decision) {
     decision = {
@@ -479,6 +526,7 @@ function QuietZoneCard({ d, pref, setPref, eff, counters }: {
         then calls again once price breaks away. Inside the zone confidence is capped at {q ? q.cap.toFixed(1) : "the server cap"} and NO TRADE is forced.
         A LOCKED minute-5 call always shows, even inside the zone. Paper only — exact probabilities, and the graded record is unchanged.
         Counters are server-canonical transitions of the brain's own Quiet state this window (validated, not device-counted; your slider does not rewrite them); unavailable is labeled, never invented.
+        The server Quiet-counter pass runs every minute; a Quiet flip that starts and ends between passes can be missed — counters count observed transitions only.
       </p>
       {showInfo && (
         <p className="text-xs text-[var(--dim)] leading-snug mt-2 border-t border-[var(--border)] pt-2">
@@ -1415,6 +1463,8 @@ const QuietPanel = memo(function QuietPanel({ d }: { d: State }) {
           {q.active ? (
             <div className="mt-2 rounded border border-[var(--crimson)] px-4 py-3" style={{ boxShadow: "0 0 18px rgba(193,39,45,.35)" }}>
               <p className="font-engraved font-bold tracking-[0.25em] text-center" style={{ color: "var(--down)" }}>⧗ QUIET / WAIT — NO TRADE FORCED</p>
+              {brain.wait.plainReason && <p className="text-sm mt-2 leading-snug">{brain.wait.plainReason}</p>}
+              <p className="text-sm mt-1 leading-snug"><span className="text-[var(--dim)]">{brain.wait.shadowWouldCall.label}.</span></p>
               <ul className="mt-2 space-y-1">
                 {q.reasons.map((r) => <li key={r} className="text-sm leading-snug">· {r}</li>)}
               </ul>
@@ -1497,12 +1547,12 @@ const LensPanel = memo(function LensPanel({ radar }: { radar: Radar }) {
       <div className="grid grid-cols-2 gap-2 mt-2">
         <Tile label="FORECAST FINAL AVG" value={money(l.forecastAvg)} />
         <Tile label="AVG VS TARGET" value={`${l.forecastAvgVsTargetUsd >= 0 ? "+" : "−"}${money(Math.abs(l.forecastAvgVsTargetUsd))}`} color={l.forecastAvgVsTargetUsd >= 0 ? "var(--up)" : "var(--down)"} />
-        <Tile label="BRTI APPROX (MEDIAN)" value={money(l.approx)} />
+        <Tile label="SPOT MEDIAN (BRTI PROXY)" value={money(l.approx)} />
         <Tile label="VENUE SPREAD" value={l.divergenceUsd != null ? money(l.divergenceUsd) : "—"} />
       </div>
       <Note>{l.coverage}. Unavailable, never invented: {l.unavailable.join(", ")}.
         {l.finalMinute ? ` ${l.finalMinute.note}` : ` Settlement minute starts in ${Math.floor(l.secsToSettlementMinute / 60)}:${String(l.secsToSettlementMinute % 60).padStart(2, "0")}.`}</Note>
-      <Note>Settlement is an average, not a print — a late cross can still lose. Shadow only, weight 0 — never moves the call.</Note>
+      <Note>Settlement is an average, not a print — a late cross can still lose. Locked-print estimate (proxy prints) — not official BRTI; grading uses official Kalshi settlement only. Shadow only, weight 0 — never moves the call.</Note>
       {l.tauEff && (
         <div className="mt-3 rounded border border-[var(--border)] bg-[var(--surface)] p-3" aria-label="Tau effective lens shadow">
           <p className="text-sm">
@@ -1516,7 +1566,7 @@ const LensPanel = memo(function LensPanel({ radar }: { radar: Radar }) {
             · {l.tauEff.secsLeft.toFixed(0)}s left · τ<sub>eff</sub> {l.tauEff.tauEffSec.toFixed(1)}s
             · sd {l.tauEff.sdPct.toFixed(3)}% (lens {l.tauEff.legacySdPct.toFixed(3)}%)
             · stratum {l.tauEff.stratum}
-            {l.tauEff.lockedPrintsEst != null && <> · ~{l.tauEff.lockedPrintsEst} locked prints est. ({l.tauEff.lockedWeightPct}%)</>}
+            {l.tauEff.lockedPrintsEst != null && <> · ~{l.tauEff.lockedPrintsEst} locked prints est. ({l.tauEff.lockedWeightPct}%, locked-print estimate — proxy, not official BRTI)</>}
           </p>
           <Note>{l.tauEff.note}</Note>
         </div>
@@ -1745,11 +1795,10 @@ const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollEr
             ? card.quiet ? "⧗ LOCKED · QUIET / WAIT · NO TRADE" : `⧗ LOCKED ${card.direction ?? "—"} ${card.probDir?.toFixed(1) ?? "—"}`
             : stale ? "⚠ STALE / WAIT — last reading, not live" : card.quiet ? `⧗ QUIET / WAIT · capped ${card.quietCap != null ? card.quietCap.toFixed(1) : "at server cap"}` : elapsedMin < 5 ? `Preview · locks min 5 (${(5 - elapsedMin).toFixed(1)}m)` : secsLeft <= 0 ? "Window closed — awaiting next window" : "Recording…"}
         </span>
-        <span>
-          <span className="text-[var(--dim)]">ALL-TIME </span><strong style={{ color: "var(--up)" }}>{d.record.right}R</strong>–<strong style={{ color: "var(--down)" }}>{d.record.wrong}W</strong>
-          {" · $5 "}<strong style={{ color: d.record.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{d.record.pnl >= 0 ? "+" : "−"}${Math.abs(d.record.pnl).toFixed(2)}</strong>
-        </span>
         <Freshness d={d} now={now} />
+      </div>
+      <div className="mt-2 pt-2 border-t border-[var(--border)]">
+        <EraRecordLines d={d} compact />
       </div>
     </section>
   );
@@ -1997,11 +2046,11 @@ const RecordSparkline = memo(function RecordSparkline({ ledger, totalPnl, graded
   return (
     <div className="mt-3">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[10px] tracking-[0.18em] text-[var(--dim)]">$5 BOOK · RECENT {graded.length} OF {gradedTotal} GRADED · LINE OFFSET TO ALL-TIME TOTAL</span>
+        <span className="text-[10px] tracking-[0.18em] text-[var(--dim)]">INTEGER BOOK · METHODOLOGY A ERA ONLY · RECENT {graded.length} OF {gradedTotal} GRADED · LINE OFFSET TO INTEGER-BOOK TOTAL</span>
         <strong style={{ color }}>{totalPnl >= 0 ? "+" : "−"}${Math.abs(totalPnl).toFixed(2)}</strong>
       </div>
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full mt-1" role="img"
-        aria-label={`Recent ${graded.length} of ${gradedTotal} graded windows, cumulative paper P and L offset to the all-time total ${totalPnl.toFixed(2)} dollars`}>
+        aria-label={`Recent ${graded.length} of ${gradedTotal} graded Methodology A windows, cumulative integer-book paper P and L offset to the integer-book total ${totalPnl.toFixed(2)} dollars`}>
         <line x1={pad} x2={W - pad} y1={Y(0)} y2={Y(0)} stroke="var(--border)" strokeWidth="1" strokeDasharray="3 3" />
         {graded.length > 1 && (
           <polyline points={points.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(" ")}
@@ -2381,16 +2430,25 @@ export function App() {
                       ⚠ {d.scheduler.warning}
                     </div>
                   )}
-                  {card.quiet && (
+                  {(card.quiet || (!card.locked && brain.wait.active)) && (
                     <div className="mt-2 rounded border border-[var(--crimson)] px-3 py-2 text-center" style={{ boxShadow: "0 0 16px rgba(193,39,45,.4)" }}>
                       <span className="font-engraved font-bold tracking-[0.3em]" style={{ color: "var(--down)" }}>
-                        {card.locked ? "⧗ LOCKED · QUIET / WAIT" : "⧗ QUIET / WAIT"}
+                        {card.locked ? "⧗ LOCKED · QUIET / WAIT" : "⧗ WAIT — NO PAPER TRADE"}
                       </span>
-                      <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+                      <p className="text-sm mt-1 leading-snug">
                         {recordedRow?.quiet
-                          ? `Recorded Quiet Zone: confidence was capped at lock${card.uncappedProbDir != null ? ` (uncapped ${card.uncappedProbDir.toFixed(1)}%)` : ""} — NO TRADE forced.`
-                          : eff?.reasons.join(" · ")}
+                          ? `WAIT at lock — conditions were too close to risk $5 on, so confidence was capped and no paper trade was taken.`
+                          : brain.wait.plainReason ?? eff?.reasons.join(" · ")}
                       </p>
+                      <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+                        {recordedRow?.quiet && card.uncappedProbDir != null
+                          ? `Shadow would-call (weight 0): ${card.direction} ${card.uncappedProbDir.toFixed(1)}% uncapped at lock — it did not move the call or the $5 book.`
+                          : `${brain.wait.shadowWouldCall.label}.`}
+                        {brain.shadows.signs && <> M10 sign shadow would-call (weight 0): {brain.shadows.signs.direction} {brain.shadows.signs.probUp.toFixed(1)}% UP — corrected-signs read only, never the call.</>}
+                      </p>
+                      {!recordedRow?.quiet && eff?.reasons.length ? (
+                        <p className="text-xs text-[var(--dim)] mt-1 leading-snug">Detail: {eff.reasons.join(" · ")}</p>
+                      ) : null}
                     </div>
                   )}
                   <div className="text-center py-3">
@@ -2581,9 +2639,26 @@ export function App() {
                   <p className="text-xs text-[var(--dim)] mt-1">
                     Era {d.methodology.era} from {d.methodology.boundary} · {d.methodology.aggregateScope}.
                     M9 settlement-shaped and M10 corrected-signs shadows run at weight 0 — neither moves the call, $5 book, or record.
-                    {brain?.shadows.settlement && <> Live M9 read: {brain.shadows.settlement.probUp.toFixed(1)}% UP ({brain.shadows.settlement.direction}, {brain.shadows.settlement.stratum}).</>}
-                    {brain?.shadows.signs && <> Live M10 read: {brain.shadows.signs.probUp.toFixed(1)}% UP ({brain.shadows.signs.direction}{brain.shadows.signs.buyersPctCorrected != null ? `, corrected buyers ${brain.shadows.signs.buyersPctCorrected.toFixed(1)}%` : ""}).</>}
+                    {brain?.shadows.settlement && <> Live M9 shadow read (weight 0): {brain.shadows.settlement.probUp.toFixed(1)}% UP ({brain.shadows.settlement.direction}, {brain.shadows.settlement.stratum}). Locked-print estimate (proxy prints) — not official BRTI; grading uses official Kalshi settlement only.</>}
+                    {brain?.shadows.signs && <> Live M10 shadow would-call (weight 0): {brain.shadows.signs.probUp.toFixed(1)}% UP ({brain.shadows.signs.direction}{brain.shadows.signs.buyersPctCorrected != null ? `, corrected buyers ${brain.shadows.signs.buyersPctCorrected.toFixed(1)}%` : ""}).</>}
                   </p>
+                  <div className="mt-2 rounded border px-3 py-2" style={{ borderColor: d.methodology.m10Review.reviewDue ? "var(--crimson)" : "var(--border)" }}
+                    aria-label="M10 sign shadow fast-track review packet">
+                    <p className="text-sm font-bold" style={{ color: d.methodology.m10Review.reviewDue ? "var(--down)" : "var(--accent)" }}>
+                      {d.methodology.m10Review.reviewDue
+                        ? `⚑ M10 SIGN SHADOW REVIEW DUE — paired n=${d.methodology.m10Review.pairedN} reached n=${d.methodology.m10Review.reviewAtN}`
+                        : `M10 sign shadow review packet — paired n=${d.methodology.m10Review.pairedN} of ${d.methodology.m10Review.reviewAtN} (${d.methodology.m10Review.remainingToReview} to go)`}
+                    </p>
+                    <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+                      Paired Brier (identical windows): shadow {d.methodology.m10Review.brierShadow?.toFixed(3) ?? "—"}
+                      {" "}· brain {d.methodology.m10Review.brierBrain?.toFixed(3) ?? "—"} · market {d.methodology.m10Review.brierMarket?.toFixed(3) ?? "—"}
+                      {d.methodology.m10Review.deltaShadowMinusBrain != null && <> · Δ vs brain {d.methodology.m10Review.deltaShadowMinusBrain >= 0 ? "+" : ""}{d.methodology.m10Review.deltaShadowMinusBrain.toFixed(3)}</>}
+                      {d.methodology.m10Review.deltaShadowMinusMarket != null && <> · Δ vs market {d.methodology.m10Review.deltaShadowMinusMarket >= 0 ? "+" : ""}{d.methodology.m10Review.deltaShadowMinusMarket.toFixed(3)}</>}
+                      {" "}· hypothetical after-fee $5 book: {fmtPnlSigned(d.methodology.m10Review.afterFee.pnl)}
+                      {" "}({d.methodology.m10Review.afterFee.wins}–{d.methodology.m10Review.afterFee.losses} on {d.methodology.m10Review.afterFee.trades} would-trades, n={d.methodology.m10Review.afterFee.n} with stored ask)
+                    </p>
+                    <p className="text-xs text-[var(--dim)] mt-1 leading-snug">{d.methodology.m10Review.note} {d.methodology.m10Review.afterFee.label}.</p>
+                  </div>
                   <div className="mt-2">
                     {d.methodology.shadows.map((row) => (
                       <p key={`${row.kind}-${row.stratum}`} className="text-sm py-1.5 border-b border-[var(--border)] flex flex-wrap gap-x-2 justify-between">
@@ -2604,20 +2679,19 @@ export function App() {
 
             {/* RECORD + INITIAL CALL LIVE FEED */}
             <div className="grid gap-3 md:grid-cols-2 mt-3 items-start">
-              <Panel id="kronos-record" title="⧗ THE RECORD" right={<span className="text-xs text-[var(--dim)]">all-time · official settlement</span>}>
-                <p className="text-xs text-[var(--dim)] mt-1">All-time record · graded on official settlement (final-60s BRTI average, tie = UP)</p>
-                <div className="flex flex-wrap gap-x-6 gap-y-1 mt-3 text-base">
-                  <span><strong style={{ color: "var(--up)" }}>{d.record.right}R</strong>–<strong style={{ color: "var(--down)" }}>{d.record.wrong}W</strong>
-                    {d.record.right + d.record.wrong > 0 && <span className="text-[var(--dim)] text-sm"> ({((d.record.right / (d.record.right + d.record.wrong)) * 100).toFixed(1)}%)</span>}
-                  </span>
-                  <span>$5 book: <strong style={{ color: d.record.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{d.record.pnl >= 0 ? "+" : "−"}${Math.abs(d.record.pnl).toFixed(2)}</strong>
-                    <span className="text-[var(--dim)] text-sm"> ({d.record.tradeWins}–{d.record.tradeLosses} on {d.record.trades} trades)</span>
-                  </span>
-                  {d.record.brier != null && <span className="text-sm text-[var(--dim)]" title={d.record.brierLabel}>Brier {d.record.brier.toFixed(3)} <span className="text-xs">(lifetime, on-time, displayed capped probUp, n={d.record.brierN})</span></span>}
-                  {d.record.pending > 0 && <span className="text-sm text-[var(--dim)]">{d.record.pending} pending</span>}
-                  {d.record.void > 0 && <span className="text-sm text-[var(--dim)]">{d.record.void} void</span>}
+              <Panel id="kronos-record" title="⧗ THE RECORD" right={<span className="text-xs text-[var(--dim)]">eras separate · official settlement</span>}>
+                <p className="text-xs text-[var(--dim)] mt-1">On-time minute-5 record by era — separate, never pooled · graded on official settlement only (final-60s BRTI average, tie = UP). This standalone record shows its own rows only; Space numbers are never imported here.</p>
+                <div className="mt-3 space-y-1">
+                  <EraRecordLines d={d} />
                 </div>
-                <RecordSparkline ledger={ledger} totalPnl={d.record.pnl} gradedTotal={d.record.right + d.record.wrong} />
+                <div className="mt-3 pt-2 border-t border-[var(--border)] space-y-1">
+                  <BookRecordLines d={d} />
+                  <p className="text-xs text-[var(--dim)]">Integer and fractional legacy books are separate, never pooled. Brier per era above uses the displayed (Quiet-capped) probUp definition.</p>
+                </div>
+                <RecordSparkline
+                  ledger={ledger.filter((r) => r.brainVersion === "kronos29-mA-2026-12-28" && r.gateVersion === "mA-L2-integer-per-level-fees-2026-12-28")}
+                  totalPnl={d.record.books.integer.pnl}
+                  gradedTotal={d.record.eras.methodologyA.right + d.record.eras.methodologyA.wrong} />
                 {ledgerTotal > 0 && (
                   <div className="flex gap-2 mt-4 flex-wrap">
                     <button type="button" disabled={exporting !== null} className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold disabled:opacity-50" onClick={() => void exportAllHistory("json")}>{exporting === "json" ? "Exporting…" : "Export JSON"}</button>
@@ -2682,7 +2756,7 @@ export function App() {
             )}
 
             <footer id="kronos-more" style={{ scrollMarginTop: 16 }} className="mt-6 text-xs text-[var(--dim)] leading-relaxed border-t border-[var(--border)] pt-3">
-              <p>⧗ Paper only — no orders, no keys, public feeds only (Kalshi, Coinbase, Kraken, Bitstamp, Gemini, OKX incl. liquidation orders, Deribit, mempool.space, DeFiLlama, GDELT, CoinDesk/Cointelegraph RSS). Factor 16 (Prediction-market gap) reads the Kalshi market price — Kronos is not market-blind, and brain-vs-market Brier is not an independent comparison. Factors 8/11/22/24 are labeled proxies — snapshot-diff book depth (not a true cancel feed), OKX-only liquidations, sampled whale txs + stablecoin supply, news tone/velocity (ETF flows not included, no keyless source). Spot is the constituent median, an approximation of BRTI; grading uses Kalshi's official settlement only.</p>
+              <p>⧗ Paper only — no orders, no keys, public feeds only (Kalshi, Coinbase, Kraken, Bitstamp, Gemini, OKX incl. liquidation orders, Deribit, mempool.space, DeFiLlama, GDELT, CoinDesk/Cointelegraph RSS). Factor 16 (Prediction-market gap) reads the Kalshi market price — Kronos is not market-blind, and brain-vs-market Brier is not an independent comparison. Factors 8/11/22/24 are labeled proxies — snapshot-diff book depth (not a true cancel feed), OKX-only liquidations, sampled whale txs + stablecoin supply, news tone/velocity (ETF flows not included, no keyless source). Spot is the constituent median, an approximation of BRTI; locked-print estimates are proxy prints, not official BRTI; grading uses Kalshi's official settlement only.</p>
               <p className="mt-1">Quiet Zone: your $ threshold (default $40, Kronos pick) replaces the near-target distance in the live read; canonical brain near target (≤5bp/≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min), or chop+low vol+low edge (&lt;4.0pts) → QUIET/WAIT, confidence capped at the server Quiet cap{brain ? ` (currently ${brain.quiet.cap.toFixed(1)})` : ""}, NO TRADE forced, exact reasons labeled, uncapped vs capped shadow-logged and graded on official settlement. Record rules unchanged.</p>
               <p className="mt-1">Brain: the original 29 factors alone (including factor 16's Kalshi market-price input) — available factors weighted, unavailable weight 0, labeled, never invented, renormalized transparently. Flip Radar, Settlement Lens, Weather Ensemble (10,000 paths), Scalp Radar, Shadow12, and the τ<sub>eff</sub> lens are shadow/display weight 0 and never move the call, $5 book, or record; minute-5 radar readings are logged and Brier-graded. Earlier windows keep their recorded brain tag and graded history exactly as recorded — nothing rewritten or regraded.</p>
               <p className="mt-1">Methodology A era (from 2026-12-28): HMM underflow = chop unknown (null, not 0%) → Quiet fail-closed WAIT; direction decided on the exact probability (display half-up, so 49.96% shows 50.0 but records DOWN); paper fills are whole contracts with fees rounded up per book level; aggregates are lifetime with no rolloff and one headline Brier definition (displayed capped probUp); Quiet counters are server-canonical. M9 settlement-shaped and M10 corrected-signs (incl. Coinbase maker-side flip) shadows run weight 0. History before the boundary keeps its recorded tags and values — nothing rewritten.</p>

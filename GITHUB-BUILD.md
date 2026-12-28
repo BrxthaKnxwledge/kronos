@@ -63,7 +63,7 @@ Copy `.env.example` to `.env` if you want to change defaults. Bun loads `.env` a
 | `DATABASE_URL` | empty | Full database URL alternative, e.g. `file:/data/kronos.db`. When set (non-empty) it takes precedence over `DATABASE_PATH`. Also documented in `.env.example`. |
 | `ALLOW_UNAUTHENTICATED` | empty | `1` disables the required Basic auth for local development only. Never expose that. |
 | `BASE_PATH` | empty | URL path prefix when served under a subpath, for example `/kronos`. |
-| `LOCK_INTERVAL_MS` | `60000` | Milliseconds between the server's own minute-aligned lock/grade ticks. Minimum `5000`; `0` turns the lock timer off for local tests only. |
+| `LOCK_INTERVAL_MS` | `60000` | Milliseconds between the server's own minute-aligned lock/grade ticks. Minimum `5000`; values above `60000` are capped to `60000` so the server Quiet-counter pass runs every minute (a Quiet flip that starts and ends between passes can be missed — labeled in the UI); `0` turns the lock timer off for local tests only. |
 | `ALERT_INTERVAL_MS` | `60000` | Timer-driven alert check setting. Set `0` to make timer ticks skip push alert checks while the lock/grade timer keeps running. When positive and `LOCK_INTERVAL_MS` is unset, it also sets the lock timer interval. Minimum when on is `5000`. |
 | `AUTH_USER` | empty | Username for required HTTP Basic auth. Set it together with `AUTH_PASSWORD`; without both the server refuses to start unless `ALLOW_UNAUTHENTICATED=1`. |
 | `AUTH_PASSWORD` | empty | Password for required HTTP Basic auth. Set it together with `AUTH_USER`. Use HTTPS. |
@@ -78,7 +78,7 @@ Copy `.env.example` to `.env` if you want to change defaults. Bun loads `.env` a
 ### Deployment notes
 
 - **Docker with HTTPS and a persistent disk:** see [DEPLOY.md](DEPLOY.md) for the `Dockerfile`, `docker run` command, HTTPS reverse proxy example, and disk permissions.
-- **GitHub Pages only serves static files.** It cannot run this server (`POST ./actions` returns 405), so the Kronos brain call, saved windows, record, grading, and alerts do not work on GitHub Pages. The client now falls back to a browser-only live public BTC spot feed (Coinbase + Bitstamp, CORS-enabled) labeled static preview; it shows no Kronos probability/call/record and invents nothing. The Space/server remains canonical. For a full public Kronos, use a host that runs a long-lived Bun process (for example Render, Railway, Fly.io, or a VPS).
+- **GitHub Pages only serves static files.** It cannot run this server (`POST ./actions` returns 405), so the Kronos brain call, saved windows, record, grading, and alerts do not work on GitHub Pages. The client now falls back to a browser-only live public BTC spot feed (Coinbase + Bitstamp, CORS-enabled) under a "Preview feed only — live Kronos call in Space" banner; it shows no Kronos probability/call/record and invents nothing. The live call and canonical record remain in the Kronos Space (canonical); no public Space URL is published in this repo, so the banner shows no link rather than inventing one. For a full public Kronos, use a host that runs a long-lived Bun process (for example Render, Railway, Fly.io, or a VPS).
 - Use a persistent disk for `DATABASE_PATH`; otherwise each deploy loses the database. Use one server instance with file SQLite.
 - The server needs outbound HTTPS access to the market data feeds and to the push services (Apple, Google, Mozilla, Microsoft).
 - Use an HTTPS address (a reverse proxy or the host's HTTPS URL) for iPhone Home Screen install and Web Push. The server itself listens on plain HTTP.

@@ -36,6 +36,11 @@ const MIN_ALERT_INTERVAL_MS = 5_000;
 const MIN_LOCK_INTERVAL_MS = 5_000;
 const DEFAULT_ALERT_INTERVAL_MS = 60_000;
 const DEFAULT_LOCK_INTERVAL_MS = 60_000;
+// Fix 5: the scheduler tick is also the server Quiet-counter pass, so it
+// runs at least every minute whenever it is on. A configured interval
+// above 60s is capped to 60s (0 = off, tests only). A Quiet flip that
+// starts and ends between passes can still be missed — labeled in the UI.
+export const MAX_LOCK_INTERVAL_MS = 60_000;
 const ACTION_RATE_LIMIT = 60;
 // Failed Basic-auth attempts (credentials presented but wrong), per client:
 // brute force against GET / or /actions is capped, not just action volume.
@@ -160,6 +165,8 @@ export function loadConfig(env: Env = process.env): ServerConfig {
   // The lock/grade scheduler is independent from push alerts. ALERT_INTERVAL_MS=0
   // turns push alerts off but keeps the lock timer running (60s default).
   // LOCK_INTERVAL_MS=0 is only for local tests and turns the lock timer off.
+  // Fix 5: any positive interval is capped at 60s so the server
+  // Quiet-counter pass runs every minute even with no browser open.
   const lockRaw = env.LOCK_INTERVAL_MS?.trim();
   let lockIntervalMs: number;
   if (lockRaw === undefined || lockRaw === "") {
@@ -171,6 +178,7 @@ export function loadConfig(env: Env = process.env): ServerConfig {
       throw new Error(`LOCK_INTERVAL_MS must be 0 (off; tests only) or an integer of at least ${MIN_LOCK_INTERVAL_MS} milliseconds.`);
     }
   }
+  if (lockIntervalMs > MAX_LOCK_INTERVAL_MS) lockIntervalMs = MAX_LOCK_INTERVAL_MS;
   const alertsEnabled = alertIntervalMs > 0;
   const user = env.AUTH_USER?.trim() ?? "";
   const password = env.AUTH_PASSWORD ?? "";
@@ -829,6 +837,7 @@ async function main(): Promise<void> {
         intervalMs: config.lockIntervalMs,
       }) as {
         note?: string; graded?: number; missed?: number; direction?: string | null; probDir?: number | null;
+        m10ReviewDue?: boolean; m10PairedN?: number;
       };
       const call = result.direction
         ? `${result.direction} ${result.probDir != null ? result.probDir.toFixed(1) : "?"}%`
@@ -837,10 +846,11 @@ async function main(): Promise<void> {
         const pinged = await sendUptimePing(config.uptimePingUrl);
         if (!pinged) console.error("[uptime] external ping failed");
       }
-      console.log(`[lock] tick ${Date.now() - started}ms · ${result.note ?? "?"} · graded ${result.graded ?? 0} · missed ${result.missed ?? 0} · ${call}`);
+      console.log(`[lock] tick ${Date.now() - started}ms · ${result.note ?? "?"} · graded ${result.graded ?? 0} · missed ${result.missed ?? 0} · ${call}`
+        + (result.m10ReviewDue ? ` · ⚑ M10 SIGN SHADOW REVIEW DUE (paired n=${result.m10PairedN ?? "?"}; weight 0, no auto-promote)` : ""));
     };
     scheduler = startSchedulerLoop(tick, config.lockIntervalMs, console, true);
-    console.log(`[server] lock scheduler every ${Math.round(config.lockIntervalMs / 1000)}s, aligned to clock boundaries; push alerts ${config.alertsEnabled ? "on" : "off"}`);
+    console.log(`[server] lock scheduler every ${Math.round(config.lockIntervalMs / 1000)}s, aligned to clock boundaries (Quiet-counter pass every minute); push alerts ${config.alertsEnabled ? "on" : "off"}`);
   } else {
     console.log("[server] lock scheduler is off (LOCK_INTERVAL_MS=0)");
   }
