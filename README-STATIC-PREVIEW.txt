@@ -1,0 +1,1 @@
+Kronos static GitHub Pages preview. Paper only. Build 2b69558 from main. Space Kronos is canonical and live; Pages cannot run server actions (POST ./actions 405), so no Kronos brain call/record/grading here. Browser-only live public BTC spot feed (Coinbase+Bitstamp) shows as static-preview context, no probability invented. Never merge records.
