@@ -8,6 +8,7 @@ const AuditPanel = lazy(() => import("./AuditPanel").then((m) => ({ default: m.A
 import { downloadHistoryRows, fetchAllHistoryRows } from "./history";
 import { cents, etDateTime, etTime, fmtPnl, money, pct1 } from "./format";
 import { chartDomain } from "../../server/src/display-helpers";
+import { PublicFeed } from "./PublicFeed";
 
 type State = ApiResponse<typeof api, "getState">;
 type Factor = NonNullable<State["brain"]>["factors"][number];
@@ -2340,14 +2341,7 @@ export function App() {
           </div>
         )}
         {state.isPending && <p className="py-16 text-center text-[var(--dim)]">Reading the feeds…</p>}
-        {state.error && (
-          <div className="py-16 text-center">
-            <p className="text-[var(--down)]">Couldn't load Kronos.</p>
-            <button type="button" className="mt-4 px-5 py-2 min-h-12 rounded border border-[var(--accent)] text-[var(--accent)] font-bold" onClick={() => state.refetch()}>
-              Retry
-            </button>
-          </div>
-        )}
+        {state.error && !d && <PublicFeed onRetry={() => void state.refetch()} />}
 
         {d && (
           <>

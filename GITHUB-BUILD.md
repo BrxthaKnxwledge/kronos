@@ -78,7 +78,7 @@ Copy `.env.example` to `.env` if you want to change defaults. Bun loads `.env` a
 ### Deployment notes
 
 - **Docker with HTTPS and a persistent disk:** see [DEPLOY.md](DEPLOY.md) for the `Dockerfile`, `docker run` command, HTTPS reverse proxy example, and disk permissions.
-- **GitHub Pages only serves static files.** It cannot run this server, so live data, saved windows, and alerts do not work on GitHub Pages. Use a host that runs a long-lived Bun process (for example Render, Railway, Fly.io, or a VPS).
+- **GitHub Pages only serves static files.** It cannot run this server (`POST ./actions` returns 405), so the Kronos brain call, saved windows, record, grading, and alerts do not work on GitHub Pages. The client now falls back to a browser-only live public BTC spot feed (Coinbase + Bitstamp, CORS-enabled) labeled static preview; it shows no Kronos probability/call/record and invents nothing. The Space/server remains canonical. For a full public Kronos, use a host that runs a long-lived Bun process (for example Render, Railway, Fly.io, or a VPS).
 - Use a persistent disk for `DATABASE_PATH`; otherwise each deploy loses the database. Use one server instance with file SQLite.
 - The server needs outbound HTTPS access to the market data feeds and to the push services (Apple, Google, Mozilla, Microsoft).
 - Use an HTTPS address (a reverse proxy or the host's HTTPS URL) for iPhone Home Screen install and Web Push. The server itself listens on plain HTTP.
