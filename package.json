@@ -16,7 +16,7 @@
   "dependencies": {
     "@hatch/space-sdk": "github:kenn/hatch-space-sdk#f1fe784982aa40e83fbf65d761b8ebb4475e43ba",
     "@libsql/client": "0.14.0",
-    "@tanstack/react-query": "5.100.10",
+    "@tanstack/react-query": "5.108.9",
     "drizzle-orm": "0.45.2",
     "react": "19.2.5",
     "react-dom": "19.2.5",
