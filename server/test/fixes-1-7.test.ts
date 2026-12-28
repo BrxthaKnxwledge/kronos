@@ -184,7 +184,6 @@ describe("fix 5: Quiet counter pass every minute + missed-flip qualifier", () =>
   test("missed-flip qualifier is explicit", () => {
     expect(QUIET_COUNTER_MISSED_FLIP_LABEL).toContain("every minute");
     expect(QUIET_COUNTER_MISSED_FLIP_LABEL).toContain("can be missed");
-    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     const adapter = readFileSync(new URL("../../client/src/spaceState.ts", import.meta.url), "utf8");
     expect(adapter).toContain("flips between server passes can be missed");
   });
