@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -263,8 +263,9 @@ describe("database-backed actions", () => {
   test("recordMinute5 records a pending window and updates the scheduler heartbeat", async () => {
     const db = await openTempDatabase();
     const originalFetch = globalThis.fetch;
-    const now = Date.now();
-    const openTime = new Date(now - 5.5 * 60_000);
+    const now = Date.parse("2026-12-28T04:05:00.000Z");
+    setSystemTime(new Date(now));
+    const openTime = new Date(now - 5 * 60_000);
     const closeTime = new Date(openTime.getTime() + 15 * 60_000);
     const market = {
       ticker: "KXBTC15M-DBREC-00",
@@ -389,6 +390,7 @@ describe("database-backed actions", () => {
       expect(history.rows[0].recordMinute).toBe(row.recordMinute);
     } finally {
       globalThis.fetch = originalFetch;
+      setSystemTime();
       await db.cleanup();
     }
   });

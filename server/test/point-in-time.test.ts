@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { createDecipheriv, createECDH, createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import {
   buildFactorInputReceipt, canonicalJson, factorInputsOf, fingerprintInput,
   parsePointInTimeReceipt, pointInTimeSummaryOf,
 } from "../src/point-in-time";
+import { minute5InputCutoffMs } from "../src/audit";
 import {
   createActionTable, createApp, openDatabase,
   type AppHandler, type Logger, type OpenedDatabase,
@@ -98,6 +99,21 @@ describe("point-in-time input receipt", () => {
     expect(receipt.afterLock).toEqual([]);
     expect(receipt.latestTimestamp).toBe("2026-12-28T00:05:00.000Z");
   });
+
+  test("uses the scheduled lock time for late records", () => {
+    const scheduledMs = Date.parse("2026-12-28T00:05:00.000Z");
+    const lockedAtMs = Date.parse("2026-12-28T00:07:00.000Z");
+    const receipt = buildFactorInputReceipt([
+      { rank: 1, at: scheduledMs - 1, data: { spot: 50000 } },
+      { rank: 2, at: scheduledMs, data: { spots: [] } },
+      { rank: 3, at: scheduledMs + 30_000, data: { trades: [] } },
+      { rank: 4, at: lockedAtMs, data: { book: null } },
+    ], lockedAtMs, scheduledMs);
+    expect(receipt.lockedAt).toBe("2026-12-28T00:07:00.000Z");
+    expect(receipt.afterLock).toEqual([3, 4]);
+    expect(receipt.ok).toBe(false);
+    expect(receipt.latestTimestamp).toBe("2026-12-28T00:07:00.000Z");
+  });
 });
 
 function pitCandles(now: number): number[][] {
@@ -108,8 +124,8 @@ function pitCandles(now: number): number[][] {
   });
 }
 
-function pitMarket(ticker: string, floorStrike: number, now: number) {
-  const openTime = new Date(now - 5.5 * 60_000);
+function pitMarket(ticker: string, floorStrike: number, now: number, openOffsetMs = 5 * 60_000) {
+  const openTime = new Date(now - openOffsetMs);
   const closeTime = new Date(openTime.getTime() + 15 * 60_000);
   return {
     ticker,
@@ -214,8 +230,9 @@ describe("point-in-time recording and audit", () => {
   test("recordMinute5 stores 29 factor timestamps and fingerprints, and history audits a future feed time", async () => {
     const db = await openTempDatabase();
     const originalFetch = globalThis.fetch;
-    const now = Date.now();
-    const futureAt = new Date(Date.now() + 2 * 60_000).toISOString();
+    const now = Date.parse("2026-12-28T04:05:00.000Z");
+    setSystemTime(new Date(now));
+    const futureAt = new Date(now + 2 * 60_000).toISOString();
     const market = pitMarket("KXBTC15M-PIT-00", 50000, now);
     const candles = pitCandles(now);
     globalThis.fetch = mockPitFetch(market, candles, futureAt);
@@ -264,13 +281,15 @@ describe("point-in-time recording and audit", () => {
       expect(inputFailure.message).toContain("2");
     } finally {
       globalThis.fetch = originalFetch;
+      setSystemTime();
       await db.cleanup();
     }
   });
 
   test("blocks a new paper trade when a factor input is after the lock time", async () => {
     const originalFetch = globalThis.fetch;
-    const now = Date.now();
+    const now = Date.parse("2026-12-28T04:05:00.000Z");
+    setSystemTime(new Date(now));
     const candles = pitCandles(now);
     // Floor strike far below spot: without the input check this call would
     // pass the edge, confidence, and fill gates and record a $5 paper trade.
@@ -317,12 +336,14 @@ describe("point-in-time recording and audit", () => {
       expect(blocked.quiet).toBe(0);
     } finally {
       globalThis.fetch = originalFetch;
+      setSystemTime();
     }
   });
 
   test("minute-5 call alert matches the recorded row when the input check blocks the trade", async () => {
     const originalFetch = globalThis.fetch;
-    const now = Date.now();
+    const now = Date.parse("2026-12-28T04:05:00.000Z");
+    setSystemTime(new Date(now));
     const candles = pitCandles(now);
     const endpoint = "https://web.push.apple.com/test/pit";
     const run = async (ticker: string, coinbaseTime: string) => {
@@ -379,6 +400,113 @@ describe("point-in-time recording and audit", () => {
       expect(String(blocked.payload.body)).not.toContain("$5 paper trade");
     } finally {
       globalThis.fetch = originalFetch;
+      setSystemTime();
+    }
+  });
+
+  test("normal on-time tick allows fetch inputs within the grace after minute 5", async () => {
+    const db = await openTempDatabase();
+    const originalFetch = globalThis.fetch;
+    const openMs = Date.parse("2026-12-28T04:00:00.000Z");
+    const scheduledMs = openMs + 5 * 60_000;
+    const cutoffMs = minute5InputCutoffMs(openMs);
+    const now = scheduledMs + 5_000;
+    setSystemTime(new Date(now));
+    const market = pitMarket("KXBTC15M-PIT-GRACE-00", 48000, now, 5 * 60_000 + 5_000);
+    const candles = pitCandles(now);
+    globalThis.fetch = mockPitFetch(market, candles, new Date(scheduledMs + 3_000).toISOString());
+
+    try {
+      const app = createApp({
+        db: db.db,
+        table: createActionTable(),
+        clientDist: db.dir,
+        logger: silentLogger,
+      });
+      const result = await callAction(app, "recordMinute5", { dispatchAlerts: false, intervalMs: 60_000 });
+      expect(result.note).toBe("recorded-minute-5");
+
+      const rows = await db.db.select().from((await import("../src/schema")).windows);
+      expect(rows.length).toBe(1);
+      const row = rows[0]!;
+      expect(row.late).toBe(0);
+      expect(row.lockedAt!.getTime()).toBe(now);
+      const receipt = parsePointInTimeReceipt(row.factorInputsJson);
+      expect(receipt).not.toBeNull();
+      expect(receipt!.ok).toBe(true);
+      expect(receipt!.afterLock).toEqual([]);
+      expect(receipt!.latestTimestamp).not.toBeNull();
+      expect(Date.parse(receipt!.latestTimestamp!)).toBeGreaterThan(scheduledMs);
+      expect(Date.parse(receipt!.latestTimestamp!)).toBeLessThanOrEqual(cutoffMs);
+      expect(row.trade).toBe(1);
+      expect(row.stake).toBe(5);
+      expect(row.fillStatus).toBe("FILLED");
+
+      const history = await callAction(app, "getHistory", { limit: 10 });
+      expect(history.rows[0].pointInTime.ok).toBe(true);
+      expect(history.summary.inputMismatches).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      setSystemTime();
+      await db.cleanup();
+    }
+  });
+
+  test("late lock checks factor inputs against the scheduled minute-5 lock time", async () => {
+    const db = await openTempDatabase();
+    const originalFetch = globalThis.fetch;
+    const now = Date.parse("2026-12-28T04:07:00.000Z");
+    setSystemTime(new Date(now));
+    const openMs = Date.parse("2026-12-28T04:00:00.000Z");
+    const scheduledMs = openMs + 5 * 60_000;
+    const cutoffMs = minute5InputCutoffMs(openMs);
+    const market = pitMarket("KXBTC15M-PIT-LATE-00", 48000, now, 7 * 60_000);
+    const candles = pitCandles(now);
+    globalThis.fetch = mockPitFetch(market, candles, new Date(scheduledMs + 60_000).toISOString());
+
+    try {
+      const app = createApp({
+        db: db.db,
+        table: createActionTable(),
+        clientDist: db.dir,
+        logger: silentLogger,
+      });
+      const result = await callAction(app, "recordMinute5", { dispatchAlerts: false, intervalMs: 60_000 });
+      expect(result.note).toBe("recorded-late");
+
+      const rows = await db.db.select().from((await import("../src/schema")).windows);
+      expect(rows.length).toBe(1);
+      const row = rows[0]!;
+      expect(row.late).toBe(1);
+      expect(row.lockedAt!.getTime()).toBe(now);
+      const receipt = parsePointInTimeReceipt(row.factorInputsJson);
+      expect(receipt).not.toBeNull();
+      expect(receipt!.lockedAt).toBe(new Date(now).toISOString());
+      expect(receipt!.ok).toBe(false);
+      const expected = receipt!.factors
+        .filter((f) => Date.parse(f.timestamp) > cutoffMs)
+        .map((f) => f.rank);
+      expect(expected.length).toBeGreaterThan(0);
+      expect(receipt!.afterLock).toEqual(expected);
+      for (const f of receipt!.factors) {
+        expect(Date.parse(f.timestamp)).toBeLessThanOrEqual(row.lockedAt!.getTime());
+      }
+      expect(row.trade).toBe(0);
+      expect(row.stake).toBe(0);
+      expect(row.contracts).toBeNull();
+      expect(row.fee).toBeNull();
+      expect(row.entryCost).toBeNull();
+
+      const history = await callAction(app, "getHistory", { limit: 10 });
+      expect(history.rows[0].pointInTime.ok).toBe(false);
+      expect(history.summary.inputMismatches).toBeGreaterThan(0);
+      const inputFailure = history.summary.failed.find((f: { group: string }) => f.group === "inputs");
+      expect(inputFailure).toBeDefined();
+      expect(inputFailure.message).toContain("after the lock time");
+    } finally {
+      globalThis.fetch = originalFetch;
+      setSystemTime();
+      await db.cleanup();
     }
   });
 });

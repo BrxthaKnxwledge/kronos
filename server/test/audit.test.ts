@@ -7,6 +7,7 @@ import {
 function baseRow(overrides: Partial<AuditRowInput> = {}): AuditRowInput {
   return {
     ticker: "KXBTC15M-TEST-00",
+    openTime: "2026-12-28T00:00:00Z",
     status: "graded",
     direction: "UP",
     probUp: 60,
@@ -131,12 +132,31 @@ describe("audit rows", () => {
     expect(late.inputFailures).toEqual(["Factor input is after the lock time (rank 9)"]);
     expect(late.failures).toContain("Inputs: Factor input is after the lock time (rank 9)");
 
+    const grace = auditRow(baseRow({
+      lockedAt: "2026-12-28T00:05:10.000Z",
+      pointInTime: { ...validReceipt, lockedAt: "2026-12-28T00:05:10.000Z" },
+      factorInputs: [{ rank: 2, timestamp: "2026-12-28T00:05:10.000Z", fingerprint: "abc" }],
+    }));
+    expect(grace.inputOk).toBe(true);
+
     const lateFactor = auditRow(baseRow({
       lockedAt, pointInTime: validReceipt,
-      factorInputs: [{ rank: 2, timestamp: "2026-12-28T00:05:01.000Z", fingerprint: "abc" }],
+      factorInputs: [{ rank: 2, timestamp: "2026-12-28T00:05:21.000Z", fingerprint: "abc" }],
     }));
     expect(lateFactor.inputOk).toBe(false);
     expect(lateFactor.inputFailures)
+      .toContain("Factor input is after the lock time (rank 2)");
+
+    // A late lock is checked against openTime + 5 minutes plus grace, not lockedAt.
+    const lateLock = auditRow(baseRow({
+      openTime: "2026-12-28T00:00:00Z",
+      lockedAt: "2026-12-28T00:07:00Z",
+      pointInTime: { ...validReceipt, lockedAt: "2026-12-28T00:07:00Z" },
+      factorInputs: [{ rank: 2, timestamp: "2026-12-28T00:05:30.000Z", fingerprint: "abc" }],
+    }));
+    expect(lateLock.lockFailures).toEqual([]);
+    expect(lateLock.inputOk).toBe(false);
+    expect(lateLock.inputFailures)
       .toContain("Factor input is after the lock time (rank 2)");
 
     const summary = summarizeAudit([

@@ -34,7 +34,7 @@ import * as schema from "./schema";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
 import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, type VapidKeys } from "./push";
 import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
-import { summarizeAudit } from "./audit";
+import { minute5InputCutoffMs, summarizeAudit } from "./audit";
 import { buildEvidence } from "./evidence";
 import {
   buildFactorInputReceipt, factorInputsOf, pointInTimeSummaryOf,
@@ -1524,10 +1524,13 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
   const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
   const dec = paperDecision(brain.probDir, askDir, brain.quiet);
   const lockedAt = new Date();
-  const pointInTime = buildFactorInputReceipt(brain.inputProbes, lockedAt.getTime());
-  // A factor input after the lock time is look-ahead data. Block the new
-  // paper trade: the call is still recorded, but trade stays 0 with no paper
-  // terms. Old rows are untouched.
+  // Check inputs against the scheduled minute-5 lock time plus the fetch
+  // grace, not the later actual record time of a late lock.
+  const scheduledLockAtMs = minute5InputCutoffMs(openMs);
+  const pointInTime = buildFactorInputReceipt(brain.inputProbes, lockedAt.getTime(), scheduledLockAtMs);
+  // A factor input after the minute-5 lock time is look-ahead data. Block the
+  // new paper trade: the call is still recorded, but trade stays 0 with no
+  // paper terms. Old rows are untouched.
   const inputAfterLock = !pointInTime.ok;
   // Paper fill check against the ask ladder. Missing book data keeps the
   // quoted-ask fill and labels it UNKNOWN; a thin book is NO TRADE; a partial

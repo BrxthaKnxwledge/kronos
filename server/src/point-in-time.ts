@@ -1,7 +1,9 @@
 // Point-in-time input receipt helpers. Each of the 29 factors stores the
 // timestamp of the newest input it used and a SHA-256 fingerprint of the
 // canonical input values at the lock. The receipt check rejects any factor
-// input timestamp later than the lock time.
+// input timestamp later than the scheduled minute-5 lock time (open time +
+// 5 minutes, plus the small fetch grace), not the later actual record time on
+// a late lock.
 import { createHash } from "node:crypto";
 
 export type FactorInputProbe = {
@@ -51,7 +53,10 @@ export function fingerprintInput(data: unknown): string {
   return createHash("sha256").update(canonicalJson(data)).digest("hex");
 }
 
-export function buildFactorInputReceipt(probes: FactorInputProbe[], lockedAtMs: number): PointInTimeReceipt {
+export function buildFactorInputReceipt(
+  probes: FactorInputProbe[], lockedAtMs: number, scheduledLockAtMs = lockedAtMs,
+): PointInTimeReceipt {
+  const checkMs = Number.isFinite(scheduledLockAtMs) ? scheduledLockAtMs : lockedAtMs;
   const factors: FactorInputReceipt[] = [...probes]
     .sort((a, b) => a.rank - b.rank)
     .map((p) => ({
@@ -60,7 +65,7 @@ export function buildFactorInputReceipt(probes: FactorInputProbe[], lockedAtMs: 
       fingerprint: fingerprintInput(p.data),
     }));
   const afterLock = factors
-    .filter((f) => Date.parse(f.timestamp) > lockedAtMs)
+    .filter((f) => Date.parse(f.timestamp) > checkMs)
     .map((f) => f.rank);
   let latestTimestamp: string | null = null;
   for (const f of factors) {

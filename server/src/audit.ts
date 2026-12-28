@@ -59,6 +59,7 @@ export type AuditFactorInput = {
 
 export type AuditRowInput = {
   ticker: string;
+  openTime?: string | null;
   status: string;
   direction: string | null;
   probUp?: number | null;
@@ -112,6 +113,17 @@ export type RecordedCard = {
   correct: boolean | null;
   pnl: number | null;
 };
+
+export const MINUTE_5_LOCK_OFFSET_MS = 5 * 60_000;
+// A normal minute-5 timer tick starts at open + 5 minutes, but the feed fetch
+// finishes just after that time. This small grace covers fetch time (the
+// parallel feed timeouts can take about 20 seconds in the worst case) without
+// weakening the look-ahead check. Inputs after the cutoff are after lock.
+export const MINUTE_5_FETCH_GRACE_MS = 20_000;
+
+export function minute5InputCutoffMs(openMs: number): number {
+  return openMs + MINUTE_5_LOCK_OFFSET_MS + MINUTE_5_FETCH_GRACE_MS;
+}
 
 const roundCents = (n: number) => Math.round(n * 100);
 const sameCents = (a: number | null | undefined, b: number | null | undefined) =>
@@ -208,7 +220,11 @@ function inputFailuresOf(r: AuditRowInput): string[] {
   const receipt = r.pointInTime ?? null;
   if (!receipt) return [];
   const f: string[] = [];
-  const lockMs = r.lockedAt ? Date.parse(r.lockedAt) : NaN;
+  // New rows are checked against the scheduled minute-5 lock time plus the
+  // fetch grace, not the later actual record time. Rows without an open time
+  // keep the old cutoff.
+  const scheduledMs = r.openTime ? minute5InputCutoffMs(Date.parse(r.openTime)) : NaN;
+  const lockMs = Number.isFinite(scheduledMs) ? scheduledMs : (r.lockedAt ? Date.parse(r.lockedAt) : NaN);
   const isAfter = (timestamp: string | null | undefined): boolean => {
     if (!timestamp) return false;
     const ms = Date.parse(timestamp);
