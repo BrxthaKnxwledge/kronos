@@ -107,8 +107,8 @@ for (const src of manifestIcons) {
 for (const expected of [icon192, icon512, iconMaskable]) {
   if (!manifestIcons.includes(expected)) throw new Error(`emitted icon ${expected} is not referenced by the manifest`);
 }
-if (!emittedPwa.has(icon180) || !emittedPwa.has(swFile)) {
-  throw new Error("apple-touch icon or service worker was not emitted to assets/pwa");
+if (!emittedPwa.has(icon180)) {
+  throw new Error("apple-touch icon was not emitted to assets/pwa");
 }
 const manifestBytes = Buffer.from(manifestText, "utf8");
 const manifestFile = `manifest.${shortHash(manifestBytes)}.json`;
@@ -144,6 +144,9 @@ if (swText.includes("__KRONOS_") || !swText.includes("sameOriginIconUrl")
 const swBytes = Buffer.from(swText, "utf8");
 const swFile = `sw.${shortHash(swBytes)}.js`;
 await writeFile(join(outDir, swFile), swBytes);
+if (!(await readdir(outDir)).includes(swFile)) {
+  throw new Error("service worker was not emitted to assets/pwa");
+}
 
 const html = await readFile(distIndex, "utf8");
 if (!html.includes(MARKER)) {
