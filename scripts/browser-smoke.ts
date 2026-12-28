@@ -1,6 +1,6 @@
 // Browser smoke test: starts the real standalone HTTP app with a temporary
 // SQLite database and mocked public feeds, opens the built client in headless
-// Chromium, and checks the main panels, menu navigation, and console errors.
+// Chromium, and checks the Call/History/More tabs, and console errors.
 //
 // Run after a client build: bun run build && bun run test:browser
 import { chromium } from "playwright";
@@ -99,18 +99,34 @@ async function main(): Promise<number> {
     });
 
     await page.goto(`http://127.0.0.1:${server.port}/`, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector("#kronos-brain", { timeout: 20_000 });
     await page.getByRole("heading", { level: 1 }).filter({ hasText: "KRONOS" }).waitFor();
-    await page.waitForSelector("#kronos-call");
+    // Simplify: Call tab first — one decision card + one headline record.
+    await page.waitForSelector("#kronos-call", { timeout: 20_000 });
+    const callBody = await page.locator("#kronos-call").innerText();
+    for (const text of ["Lifetime record:", "One headline, all eras pooled"]) {
+      if (!callBody.includes(text)) throw new Error(`#kronos-call did not contain: ${text}`);
+    }
+    if (await page.locator("#kronos-brain").count()) {
+      throw new Error("Brain panel should be behind More, not on the Call tab");
+    }
 
+    // History tab: latest calls + full audit preserved.
+    await page.getByRole("tab", { name: "History", exact: true }).click();
+    await page.waitForSelector("#kronos-audit", { timeout: 20_000 });
+    const auditBody = await page.locator("#kronos-audit").innerText();
+    if (!auditBody.includes("FULL HISTORY · AUDIT")) throw new Error("#kronos-audit did not contain: FULL HISTORY · AUDIT");
+
+    // More tab: eras/books/shadows/brain/evidence/alerts breakdowns.
+    await page.getByRole("tab", { name: "More", exact: true }).click();
+    await page.waitForSelector("#kronos-brain", { timeout: 20_000 });
     const checks: Array<[string, string]> = [
+      ["#kronos-record", "RECORD BREAKDOWN"],
       ["#kronos-brain", "THE 29 FACTORS"],
       ["#kronos-evidence", "FEED HEALTH · EVIDENCE SCORECARDS"],
       ["#kronos-evidence", "CALIBRATION · UNCERTAINTY SCORECARD"],
       ["#kronos-evidence", "EDGE CONFIDENCE · VS SIMPLE BASELINES"],
       ["#kronos-evidence", "FACTOR SCOREBOARD"],
       ["#kronos-evidence", "Kalshi open market"],
-      ["#kronos-audit", "FULL HISTORY · AUDIT"],
       ["#kronos-alerts", "ALERTS · THIS DEVICE"],
     ];
     for (const [selector, text] of checks) {
@@ -118,16 +134,12 @@ async function main(): Promise<number> {
       if (!body.includes(text)) throw new Error(`${selector} did not contain: ${text}`);
     }
 
-    await page.getByRole("button", { name: "Open menu", exact: true }).click();
-    const menu = page.getByRole("dialog", { name: "Kronos menu" });
-    await menu.waitFor();
-    await menu.getByRole("button", { name: /Evidence/ }).click();
-    await menu.waitFor({ state: "detached" });
-    const evidenceVisible = await page.locator("#kronos-evidence").isVisible();
-    if (!evidenceVisible) throw new Error("Evidence section is not visible after menu navigation");
+    // Back to Call: decision card again.
+    await page.getByRole("tab", { name: "Call", exact: true }).click();
+    await page.waitForSelector("#kronos-call", { timeout: 20_000 });
     if (errors.length) throw new Error(`Browser errors:\n${errors.join("\n")}`);
 
-    console.log("Browser smoke test passed: page loaded, live call rendered, panels present, menu navigation worked, no console errors.");
+    console.log("Browser smoke test passed: Call decision card + headline, History audit, More breakdowns, tab navigation worked, no console errors.");
     return 0;
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

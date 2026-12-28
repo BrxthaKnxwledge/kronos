@@ -51,12 +51,17 @@ describe("fix 1: both eras labeled, separate, never pooled", () => {
     expect(eras.otherLegacy.right).toBe(1);
   });
 
-  test("first screen + record panel render both era lines, no pooled ALL-TIME", () => {
+  test("era lines behind More; Call headline pooling disclosed, no pooled ALL-TIME", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(app).toContain("Methodology A era (new, from 2026-12-28)");
     expect(app).toContain("Prior kronos29 (separate, never pooled)");
     expect(app).toContain("no prior kronos29 rows in this standalone record");
     expect(app).not.toContain("ALL-TIME ");
+    // Simplify: one headline on Call, pooling stated in its own label;
+    // the separate era lines render only inside the More tab.
+    expect(app).toContain("One headline, all eras pooled");
+    expect(app.indexOf('tab === "more"')).toBeLessThan(app.indexOf("<EraRecordLines"));
+    expect(app.split("<EraRecordLines").length - 1).toBe(1);
   });
 });
 

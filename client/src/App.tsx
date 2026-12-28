@@ -100,6 +100,30 @@ function BookRecordLines({ d }: { d: State }) {
     </div>
   );
 }
+/* Simplify: ONE headline lifetime record on the Call tab. Pooling is
+   disclosed in the label itself (all eras pooled, on-time minute-5 only);
+   era/book/shadow breakdowns live behind More, separate, never pooled. */
+function HeadlineRecord({ d }: { d: State }) {
+  const r = d.record;
+  const graded = r.right + r.wrong;
+  return (
+    <div aria-label="Headline lifetime record">
+      <p className="text-base leading-snug">
+        <span className="text-[var(--dim)]">Lifetime record: </span>
+        <strong style={{ color: "var(--up)" }}>{r.right}R</strong>–<strong style={{ color: "var(--down)" }}>{r.wrong}W</strong>
+        {graded > 0 && <span className="text-[var(--dim)]"> ({((r.right / graded) * 100).toFixed(1)}%)</span>}
+        <span className="text-[var(--dim)]"> · $5 </span>
+        <strong style={{ color: r.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{fmtPnlSigned(r.pnl)}</strong>
+        <span className="text-[var(--dim)]"> ({r.tradeWins}–{r.tradeLosses} on {r.trades} trades)</span>
+        {r.pending > 0 && <span className="text-[var(--dim)]"> · {r.pending} pending</span>}
+      </p>
+      <p className="text-[11px] text-[var(--dim)] leading-snug mt-0.5">
+        One headline, all eras pooled — on-time minute-5 calls only, graded on official settlement, losses included.
+        Era, book, and shadow breakdowns stay separate in More, never pooled there.
+      </p>
+    </div>
+  );
+}
 /* H17: the stored/live "flipRisk" is 100 - confidence (server sets it that
    way too) — a complement, not a modeled flip probability. Label it so.
    Modeled flip risk lives in Flip Radar (shadow). */
@@ -141,7 +165,7 @@ function useNow(stepMs = 1000) {
   return now;
 }
 
-/* H15: the 1s clock lives only in these small components (and Cockpit /
+/* H15: the 1s clock lives only in these small components (and DecisionCard /
    sticky bar), so a tick never re-renders the whole app. */
 function CountdownText({ closeTime }: { closeTime: string }) {
   const now = useNow();
@@ -151,10 +175,6 @@ function CountdownText({ closeTime }: { closeTime: string }) {
 function ElapsedMinText({ openTime }: { openTime: string }) {
   const now = useNow();
   return <>{Math.max(0, (now - new Date(openTime).getTime()) / 60_000).toFixed(1)}</>;
-}
-function FreshnessLive({ d }: { d: State }) {
-  const now = useNow();
-  return <Freshness d={d} now={now} />;
 }
 function WindowProgress({ openTime, closeTime }: { openTime: string; closeTime: string }) {
   const now = useNow();
@@ -178,25 +198,6 @@ function WindowProgress({ openTime, closeTime }: { openTime: string; closeTime: 
     </div>
   );
 }
-/* Live status line under SIGNAL: owns its clock so stale/elapsed tick
-   without re-rendering the app. */
-function SignalStatusLine({ fetchedAt, pollError, openTime, closeTime }: {
-  fetchedAt: string; pollError: boolean; openTime: string; closeTime: string;
-}) {
-  const now = useNow();
-  const stale = isStaleData(fetchedAt, now, pollError);
-  const elapsedMin = (now - new Date(openTime).getTime()) / 60_000;
-  const secsLeft = Math.max(0, Math.floor((new Date(closeTime).getTime() - now) / 1000));
-  return (
-    <p className="text-xs mt-3 text-[var(--dim)]">
-      {stale ? "⚠ STALE / WAIT — last reading shown, not a live call"
-        : elapsedMin < 5 ? `Live preview — official call locks at minute 5 (${(5 - elapsedMin).toFixed(1)}m)`
-        : secsLeft <= 0 ? "Window closed — awaiting the next window"
-        : "Recording the minute-5 call…"}
-    </p>
-  );
-}
-
 function Panel({ title, right, children, className = "", id }: {
   title: string; right?: React.ReactNode; children: React.ReactNode; className?: string; id?: string;
 }) {
@@ -216,42 +217,6 @@ function Tile({ label, value, color }: { label: string; value: string; color?: s
     <div className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-2.5 text-center">
       <div className="text-[10px] tracking-[0.18em] text-[var(--dim)]">{label}</div>
       <div className="text-base font-semibold mt-0.5" style={color ? { color } : undefined}>{value}</div>
-    </div>
-  );
-}
-
-/* Semicircular confidence gauge: fill = probDir, flip risk shown beneath. */
-function Gauge({ probDir, flipRisk, direction }: { probDir: number | null; flipRisk: number | null; direction: string | null }) {
-  const r = 80, cx = 100, cy = 92;
-  const arc = (frac: number) => {
-    const a = Math.PI * (1 - Math.max(0, Math.min(1, frac)));
-    return { x: cx + r * Math.cos(a), y: cy - r * Math.sin(a) };
-  };
-  const start = arc(0), end = arc(1), tip = arc((probDir ?? 0) / 100);
-  const color = direction === "UP" ? "var(--up)" : direction === "DOWN" ? "var(--down)" : "var(--dim)";
-  return (
-    <div className="text-center">
-      <svg viewBox="0 0 200 108" className="w-full max-w-[260px] mx-auto" role="img"
-        aria-label={probDir == null ? "Confidence unavailable" : `Confidence ${probDir.toFixed(1)} percent ${direction ?? "unavailable"}, ${complementLabel} ${flipRisk == null ? "unavailable" : `${flipRisk.toFixed(1)} percent`}`}>
-        <path d={`M ${start.x} ${start.y} A ${r} ${r} 0 0 1 ${end.x} ${end.y}`} fill="none"
-          stroke="var(--border)" strokeWidth="13" strokeLinecap="round" />
-        <path d={`M ${start.x} ${start.y} A ${r} ${r} 0 0 1 ${tip.x} ${tip.y}`} fill="none"
-          stroke={color} strokeWidth="13" strokeLinecap="round"
-          style={{ filter: `drop-shadow(0 0 7px ${direction === "UP" ? "rgba(212,169,78,.8)" : direction === "DOWN" ? "rgba(193,39,45,.85)" : "transparent"})` }} />
-        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
-          const p1 = arc(f), a = Math.PI * (1 - f);
-          return <line key={f} x1={cx + (r - 12) * Math.cos(a)} y1={cy - (r - 12) * Math.sin(a)}
-            x2={p1.x} y2={p1.y} stroke="var(--dim)" strokeWidth="1.5" />;
-        })}
-        <text x={cx} y={cy - 16} textAnchor="middle" fill="var(--text)" fontSize="30" fontWeight="700"
-          fontFamily="IBM Plex Mono, monospace">{probDir == null ? "—" : `${probDir.toFixed(1)}%`}</text>
-        <text x={cx} y={cy + 2} textAnchor="middle" fill="var(--dim)" fontSize="10" letterSpacing="2">{direction ?? "—"} CONFIDENCE</text>
-      </svg>
-      <p className="text-sm mt-1">
-        <span className="text-[var(--dim)]">COMPLEMENT (100−CONFIDENCE) </span>
-        <strong style={{ color: flipRisk != null && flipRisk >= 35 ? "var(--down)" : "var(--accent)" }}>{pct1(flipRisk)}</strong>
-        <span className="block text-[10px] text-[var(--dim)]">not modeled flip risk — see Flip Radar (shadow)</span>
-      </p>
     </div>
   );
 }
@@ -1393,61 +1358,36 @@ const EvidencePanel = memo(function EvidencePanel({ d }: { d: State }) {
   );
 });
 
-/* ---- Menu sheet (Prophet-style, red/gold) ---- */
-const MENU_ITEMS = [
+/* ---- Simplify: three tabs — Call | History | More ---- */
+const TABS = [
   { id: "call", label: "Call", icon: "⧗" },
-  { id: "chart", label: "Chart", icon: "▦" },
-  { id: "brain", label: "Brain", icon: "◉" },
-  { id: "radar", label: "Radar", icon: "◎" },
-  { id: "record", label: "Record", icon: "☰" },
-  { id: "audit", label: "History · Audit", icon: "▤" },
-  { id: "evidence", label: "Evidence", icon: "◈" },
+  { id: "history", label: "History", icon: "▤" },
   { id: "more", label: "More", icon: "…" },
 ] as const;
-type MenuId = (typeof MENU_ITEMS)[number]["id"];
-function MenuSheet({ open, selected, onClose, onSelect }: {
-  open: boolean; selected: MenuId; onClose: () => void; onSelect: (id: MenuId) => void;
-}) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-  if (!open) return null;
+type TabId = (typeof TABS)[number]["id"];
+function TabBar({ tab, onSelect }: { tab: TabId; onSelect: (id: TabId) => void }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center px-3" role="dialog" aria-modal="true" aria-label="Kronos menu">
-      <button type="button" aria-label="Close menu" className="absolute inset-0" style={{ background: "rgba(5,2,3,.72)" }} onClick={onClose} />
-      <div className="relative w-full max-w-md pb-safe">
-      <div className="panel relative w-full mb-[168px] p-3 max-h-[70vh] overflow-y-auto" style={{ boxShadow: "0 0 32px rgba(193,39,45,.45)" }}>
-        <div className="flex items-center justify-between px-2 pb-2 border-b border-[var(--border)]">
-          <span className="panel-title">⧗ MENU</span>
-          <button type="button" aria-label="Close menu" onClick={onClose}
-            className="w-12 h-12 shrink-0 rounded-full border border-[var(--accent)] text-[var(--accent)] font-bold">✕</button>
-        </div>
-        <div className="mt-2 space-y-1.5">
-          {MENU_ITEMS.map((item) => {
-            const isSel = item.id === selected;
-            return (
-              <button key={item.id} type="button" aria-current={isSel ? "true" : undefined}
-                onClick={() => onSelect(item.id)}
-                className="w-full min-h-12 flex items-center gap-3 rounded px-4 py-3 text-left text-base font-semibold border"
-                style={isSel ? {
-                  background: "linear-gradient(90deg, var(--crimson), var(--accent))",
-                  color: "var(--on-accent)", borderColor: "var(--accent)",
-                  boxShadow: "0 0 16px rgba(212,169,78,.45)",
-                } : { background: "var(--surface)", color: "var(--text)", borderColor: "var(--border)" }}>
-                <span aria-hidden className="w-6 text-center">{item.icon}</span>
-                <span className="flex-1">{item.label}</span>
-                {isSel && <span aria-hidden className="font-black">✓</span>}
-              </button>
-            );
-          })}
-        </div>
-        <p className="text-[11px] text-[var(--dim)] px-2 pt-2">Paper only · 29-factor brain · minute-5 call</p>
+    <nav aria-label="Kronos tabs">
+      <div className="max-w-md mx-auto px-3 py-2.5 grid grid-cols-3 gap-2" role="tablist" aria-label="Call, History, More">
+        {TABS.map((item) => {
+          const isSel = item.id === tab;
+          return (
+            <button key={item.id} type="button" role="tab" aria-selected={isSel}
+              aria-label={item.label}
+              onClick={() => onSelect(item.id)}
+              className="min-h-12 flex items-center justify-center gap-1.5 rounded border px-2 py-2.5 text-base font-bold"
+              style={isSel ? {
+                background: "linear-gradient(90deg, var(--crimson), var(--accent))",
+                color: "var(--on-accent)", borderColor: "var(--accent)",
+                boxShadow: "0 0 16px rgba(212,169,78,.45)",
+              } : { background: "var(--surface)", color: "var(--text)", borderColor: "var(--border)" }}>
+              <span aria-hidden>{item.icon}</span>
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
       </div>
-      </div>
-    </div>
+    </nav>
   );
 }
 
@@ -1708,10 +1648,15 @@ function Freshness({ d, now }: { d: State; now: number }) {
   );
 }
 
-/* First-screen decision cockpit: the whole call at a glance. */
-const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollError }: {
+/* Simplify: ONE decision card — direction, exact probability, $5 decision
+   and reason, Quiet/WAIT, lock state, price context, flow, freshness, and
+   the one headline lifetime record. Everything else lives in History/More. */
+const DecisionCard = memo(function DecisionCard({ d, card, lockedTrade, currentRow, pollError, eff, effDecision, recordedRow }: {
   d: State; card: CardView;
   lockedTrade: LedgerRow | null; currentRow: LedgerRow | null; pollError: boolean;
+  eff: EffectiveQuiet | null;
+  effDecision: EffectiveQuiet["decision"];
+  recordedRow: LedgerRow | null;
 }) {
   const now = useNow();
   const brain = d.brain;
@@ -1738,20 +1683,25 @@ const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollEr
     { label: "MINUTE", value: `${Math.max(0, elapsedMin).toFixed(1)} / 15` },
   ];
   return (
-    <section aria-label="Decision cockpit" className="panel p-3 mb-3" style={{ boxShadow: "0 0 24px rgba(193,39,45,.35), 0 10px 30px rgba(0,0,0,.45)" }}>
+    <section id="kronos-call" aria-label="Decision card" className="panel p-4 mb-3" style={{ scrollMarginTop: 16, boxShadow: "0 0 24px rgba(193,39,45,.35), 0 10px 30px rgba(0,0,0,.45)" }}>
+      {d.scheduler.warning && (
+        <div role="alert" className="mb-3 rounded border border-[var(--crimson)] px-3 py-2 text-center text-xs leading-snug" style={{ color: "var(--down)", background: "rgba(193,39,45,.08)" }}>
+          ⚠ {d.scheduler.warning}
+        </div>
+      )}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-baseline gap-3 min-w-0">
-          <span className={`font-engraved text-5xl font-black leading-none ${dir === "UP" ? "glow-gold" : "glow-red"}`} style={{ color: dirColor }}>
+          <span className={`font-engraved text-6xl font-black leading-none ${dir === "UP" ? "glow-gold" : "glow-red"}`} style={{ color: dirColor }}>
             {dir === "UP" ? "▲ UP" : dir === "DOWN" ? "▼ DOWN" : "—"}
           </span>
           <span className="text-4xl font-bold whitespace-nowrap">{probDir == null ? "—" : <>{probDir.toFixed(1)}<span className="text-lg text-[var(--dim)]">%</span></>}</span>
         </div>
         <div className="text-right">
-          <span className="text-xs font-bold px-2.5 py-1 rounded border whitespace-nowrap"
+          <span className="text-sm font-bold px-2.5 py-1 rounded border whitespace-nowrap"
             style={paperTrade
               ? { borderColor: "var(--accent)", color: "var(--up)" }
               : { borderColor: "var(--border)", color: "var(--accent)" }}>
-            {stale && !card.locked ? "⚠ STALE / WAIT — NO LIVE TRADE" : paperTrade ? `✓ $5 PAPER TRADE${card.locked ? "" : " · SERVER"}` : "✕ NO TRADE"}
+            {stale && !card.locked ? "⚠ STALE / WAIT — NO LIVE TRADE" : paperTrade ? `✓ $5 PAPER TRADE${card.locked ? " · LOCKED" : " · SERVER"}` : "✕ NO TRADE"}
           </span>
           {card.locked ? (
             <div className="text-[11px] font-semibold mt-1">
@@ -1781,7 +1731,42 @@ const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollEr
         </span>
         {card.locked && <CardRowCheck row={currentRow} />}
       </p>
-      <div className="grid grid-cols-3 gap-1.5 mt-2">
+      {(card.quiet || (!card.locked && brain.wait.active)) && (
+        <div className="mt-3 rounded border border-[var(--crimson)] px-3 py-2 text-center" style={{ boxShadow: "0 0 16px rgba(193,39,45,.4)" }}>
+          <span className="font-engraved font-bold tracking-[0.3em]" style={{ color: "var(--down)" }}>
+            {card.locked ? "⧗ LOCKED · QUIET / WAIT" : "⧗ WAIT — NO PAPER TRADE"}
+          </span>
+          <p className="text-sm mt-1 leading-snug">
+            {recordedRow?.quiet
+              ? "WAIT at lock — conditions were too close to risk $5 on, so confidence was capped and no paper trade was taken."
+              : brain.wait.plainReason ?? eff?.reasons.join(" · ")}
+          </p>
+          <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+            {recordedRow?.quiet && card.uncappedProbDir != null
+              ? `Shadow would-call (weight 0): ${card.direction} ${card.uncappedProbDir.toFixed(1)}% uncapped at lock — it did not move the call or the $5 book.`
+              : `${brain.wait.shadowWouldCall.label}.`}
+            {brain.shadows.signs && <> M10 sign shadow would-call (weight 0): {brain.shadows.signs.direction} {brain.shadows.signs.probUp.toFixed(1)}% UP — corrected-signs read only, never the call.</>}
+          </p>
+          {!recordedRow?.quiet && eff?.reasons.length ? (
+            <p className="text-xs text-[var(--dim)] mt-1 leading-snug">Detail: {eff.reasons.join(" · ")}</p>
+          ) : null}
+        </div>
+      )}
+      {!card.locked && !card.quiet && effDecision && (
+        <p className="text-xs text-[var(--dim)] mt-3 text-center leading-snug">
+          {stale ? "Data is stale or the poll failed. The last reading above is not a live trade decision. " : ""}
+          {effDecision.reason}. Direction is called either way — price discipline only gates the paper money.
+        </p>
+      )}
+      {card.locked && (
+        <p className="text-xs mt-3 text-center text-[var(--accent)]">
+          ⧗ LOCKED · Minute-5 call locked: {card.direction === "UP" ? "▲" : "▼"} {card.direction} {card.probDir?.toFixed(1)}
+          {` · ${brainVersionLabel(card.brainVersion)}`}
+          {recordedRow?.late ? ` (recorded late, min ${recordedRow.recordMinute?.toFixed(1)})` : ` (min ${recordedRow?.recordMinute?.toFixed(1)})`}
+          {card.trade ? " · $5 paper" : " · NO TRADE"} — fixed even if the live price moves away.
+        </p>
+      )}
+      <div className="grid grid-cols-3 gap-1.5 mt-3">
         {cells.map((c) => (
           <div key={c.label} className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1.5 text-center min-w-0">
             <div className="text-[9px] tracking-[0.12em] text-[var(--dim)] whitespace-nowrap">{c.label}</div>
@@ -1789,6 +1774,25 @@ const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollEr
           </div>
         ))}
       </div>
+      <p className="text-xs text-[var(--dim)] mt-2 text-center leading-snug">
+        Target {money(card.floorStrike)} · spot {money(card.spot)} · YES {cents(win.yesAsk)}/{cents(win.yesBid)} · NO {cents(win.noAsk)}/{cents(win.noBid)}
+        {card.locked ? " · call/target/spot/ask/P&L are the recorded row; YES/NO are live book quotes" : ""}
+      </p>
+      {card.buyersPct != null && card.sellersPct != null ? (
+        <div className="mt-3">
+          <div className="flex h-4 rounded overflow-hidden border border-[var(--border)]" aria-label={`Buyers ${card.buyersPct.toFixed(1)} percent, sellers ${card.sellersPct.toFixed(1)} percent`}>
+            <div style={{ width: `${card.buyersPct}%`, background: "var(--accent)", boxShadow: "inset 0 0 12px rgba(0,0,0,.35)" }} />
+            <div style={{ width: `${card.sellersPct}%`, background: "var(--crimson)", boxShadow: "inset 0 0 12px rgba(0,0,0,.35)" }} />
+          </div>
+          <div className="flex justify-between text-sm mt-1.5">
+            <span style={{ color: "var(--up)" }}>BUYERS {card.buyersPct.toFixed(1)}%</span>
+            <span style={{ color: "var(--down)" }}>SELLERS {card.sellersPct.toFixed(1)}%</span>
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-[var(--dim)] mt-3 text-center">Buyers/sellers unavailable from the listed factors right now — labeled, never invented.</p>
+      )}
+      <WindowProgress openTime={win.openTime} closeTime={win.closeTime} />
       <div className="flex items-center justify-between gap-2 flex-wrap mt-2.5 pt-2 border-t border-[var(--border)] text-xs">
         <span className="font-semibold" style={{ color: card.quiet ? "var(--down)" : "var(--accent)" }}>
           {card.locked
@@ -1797,8 +1801,13 @@ const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollEr
         </span>
         <Freshness d={d} now={now} />
       </div>
-      <div className="mt-2 pt-2 border-t border-[var(--border)]">
-        <EraRecordLines d={d} compact />
+      <p className="text-[11px] text-[var(--dim)] mt-2 text-center leading-snug">
+        {card.quiet
+          ? `Quiet Zone cap${card.locked ? " (at lock)" : card.quietCap != null ? ` ${card.quietCap.toFixed(1)}` : ""}: shown ${pct1(card.probDir)} — uncapped brain read ${pct1(card.uncappedProbDir)} is shadow-logged, never displayed as high confidence in chop.`
+          : "A ~50% lean is a coin flip. NO TRADE never means no call — it means the price wasn't worth $5."}
+      </p>
+      <div className="mt-3 pt-3 border-t border-[var(--border)]">
+        <HeadlineRecord d={d} />
       </div>
     </section>
   );
@@ -2110,47 +2119,12 @@ function useOnline(onReconnect: () => void) {
   return online;
 }
 
-/* Sticky call bar: owns the 1s clock (countdown + freshness age). */
-const StickyCallBar = memo(function StickyCallBar({ card, win, fetchedAt, pollError }: {
-  card: CardView | null; win: State["window"]; fetchedAt: string | null; pollError: boolean;
-}) {
-  const now = useNow();
-  const secsLeft = win ? Math.max(0, Math.floor((new Date(win.closeTime).getTime() - now) / 1000)) : 0;
-  const elapsedMin = win ? (now - new Date(win.openTime).getTime()) / 60_000 : 0;
-  const stale = isStaleData(fetchedAt, now, pollError);
-  const dirColor = card?.direction === "UP" ? "var(--up)" : card?.direction === "DOWN" ? "var(--down)" : "var(--dim)";
-  return (
-    <button type="button"
-      aria-label={card ? `Current ${card.locked ? "recorded" : stale ? "stale, wait" : "live"} call ${card.direction ?? "unavailable"} ${card.probDir == null ? "probability unavailable" : `${card.probDir.toFixed(1)} percent`}, ${complementLabel} ${card.flipRisk == null ? "unavailable" : `${card.flipRisk.toFixed(1)} percent`}, ${stale && !card.locked ? "stale data, no live trade" : card.trade ? `${card.locked ? "locked " : ""}five dollar paper trade, ${card.contracts?.toFixed(2) ?? "—"} contracts, fee ${card.fee != null ? `$${card.fee.toFixed(2)}` : "—"}, entry cost ${card.cost != null ? `$${card.cost.toFixed(2)}` : "—"}, ${fmtPnl(card.pnl)}` : "no trade"}, closes in ${Math.floor(secsLeft / 60)} minutes ${secsLeft % 60} seconds. Jump to call.` : "Call unavailable right now. Jump to top."}
-      onClick={() => document.getElementById("kronos-call")?.scrollIntoView({ behavior: "smooth", block: "start" })}
-      className="w-full min-h-12 flex items-center justify-center gap-x-3 gap-y-0.5 flex-wrap px-3 py-2 text-sm font-bold border-b border-[var(--border)]">
-      {card && win ? (
-        <>
-          <span style={{ color: dirColor }}>{card.direction === "UP" ? "▲ UP" : card.direction === "DOWN" ? "▼ DOWN" : "—"} {pct1(card.probDir)}</span>
-          <span>complement {pct1(card.flipRisk)}</span>
-          <span style={{ color: stale && !card.locked ? "var(--down)" : card.trade ? "var(--up)" : "var(--accent)" }}>{stale && !card.locked ? "⚠ STALE / WAIT" : card.trade ? card.locked ? "✓ $5 PAPER · LOCKED" : "✓ $5 PAPER · SERVER" : "✕ NO TRADE"}</span>
-          <span className="text-[var(--dim)]">⏱ {Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")} left</span>
-          <span style={{ color: card.quiet ? "var(--down)" : "var(--accent)" }}>
-            {stale && !card.locked ? "⚠ STALE" : card.quiet ? (card.locked ? "⧗ QUIET/WAIT · LOCKED" : "⧗ QUIET/WAIT") : card.locked ? "⧗ LOCKED" : elapsedMin < 5 ? "◐ PREVIEW · locks min 5" : secsLeft <= 0 ? "◐ CLOSED" : "◐ RECORDING"}
-          </span>
-          <span className="text-[var(--dim)] font-semibold">
-            {(() => { const raw = (now - new Date(fetchedAt ?? now).getTime()) / 1000; if (pollError) return "⚠ POLL ERROR"; if (raw < -30) return "⚠ CLOCK SKEW"; const age = Math.max(0, raw); return age <= 20 ? `● LIVE ${age.toFixed(0)}s` : age <= 45 ? `◐ AGING ${age.toFixed(0)}s` : `⚠ STALE ${age.toFixed(0)}s`; })()}
-          </span>
-        </>
-      ) : (
-        <span style={{ color: "var(--down)" }}>⚠ Call unavailable — live feeds unreachable, retrying automatically</span>
-      )}
-    </button>
-  );
-});
-
 export function App() {
   const queryClient = useQueryClient();
-  /* H15: no root 1s clock — ticking lives in Cockpit/sticky/small clock
+  /* H15: no root 1s clock — ticking lives in DecisionCard/small clock
      components. Poll renders (10s) refresh everything else. */
   const [quietPref, setQuietPrefState] = useState<QuietPref>(loadQuietPref);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [menuSelected, setMenuSelected] = useState<MenuId>("call");
+  const [tab, setTabState] = useState<TabId>("call");
   const [theme, setThemeState] = useState<KronosTheme>(loadTheme);
   const [a11y, setA11yState] = useState<A11yPref>(loadA11y);
   const setA11y = (next: A11yPref) => {
@@ -2170,12 +2144,9 @@ export function App() {
     setQuietPrefState(p);
     try { localStorage.setItem(QUIET_PREF_KEY, JSON.stringify(p)); } catch { /* preference stays for this session */ }
   }, []);
-  const selectSection = (id: MenuId) => {
-    setMenuSelected(id);
-    setMenuOpen(false);
-    requestAnimationFrame(() => {
-      document.getElementById(`kronos-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
+  const selectTab = (id: TabId) => {
+    setTabState(id);
+    requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: "smooth" }));
   };
   const state = useQuery({
     queryKey: ["kronos-state"],
@@ -2228,9 +2199,7 @@ export function App() {
           pnl: null,
         }
       : null, [recordedRow, brain, win, eff, effDecision, d?.spot]);
-  const dirColor = card?.direction === "UP" ? "var(--up)" : card?.direction === "DOWN" ? "var(--down)" : "var(--dim)";
-  /* Stale as of this render (poll/error); ticking stale lives in Cockpit,
-     sticky bar, and SignalStatusLine. */
+  /* Stale as of this render (poll/error); ticking stale lives in DecisionCard. */
   const stale = d ? isStaleData(d.fetchedAt, Date.now(), state.isError) : state.isError;
   const lockedTrade = recordedRow?.trade ? recordedRow : null;
   const visibleLedger = ledger.slice(0, 12);
@@ -2299,66 +2268,19 @@ export function App() {
         </span>
       </div>
       <div aria-live="polite" role="status" className="sr-only">{announce}</div>
-      <main className="max-w-5xl mx-auto px-3 sm:px-4 pb-64">
+      <main className="max-w-5xl mx-auto px-3 sm:px-4 pb-28">
         {/* masthead — Kronos, god of time */}
-        <MenuSheet open={menuOpen} selected={menuSelected} onClose={() => setMenuOpen(false)} onSelect={selectSection} />
-        {/* Bottom menu bar — always reachable, opens upward */}
+        {/* Bottom tab bar: Call | History | More — always reachable */}
         <div className="fixed bottom-0 inset-x-0 z-40 pb-safe border-t border-[var(--accent)]"
           style={{ background: "color-mix(in srgb, var(--bg) 92%, transparent)", backdropFilter: "blur(10px)", boxShadow: "0 -8px 28px rgba(0,0,0,.55), 0 -1px 0 rgba(212,169,78,.25)" }}>
-          <StickyCallBar card={card} win={win ?? null} fetchedAt={d?.fetchedAt ?? null} pollError={state.isError} />
-        <nav aria-label="Kronos sections">
-          <div className="max-w-md mx-auto px-3 py-2.5">
-            <button type="button" aria-label="Open menu" aria-haspopup="dialog" aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((v) => !v)}
-              className="w-full min-h-12 flex items-center justify-center gap-2.5 rounded border border-[var(--accent)] px-4 py-2.5 text-base font-bold text-[var(--accent)]"
-              style={{ background: "linear-gradient(180deg, var(--surface2), var(--surface))", boxShadow: "0 0 18px rgba(193,39,45,.35)" }}>
-              <span aria-hidden>☰</span>
-              <span>Menu</span>
-              <span className="text-[var(--dim)] font-semibold">· {MENU_ITEMS.find((i) => i.id === menuSelected)?.label ?? "Call"}</span>
-              <span aria-hidden>{menuOpen ? "▾" : "▴"}</span>
-            </button>
-          </div>
-        </nav>
+          <TabBar tab={tab} onSelect={selectTab} />
         </div>
         <header className="pt-3 pb-2 text-center">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1" role="group" aria-label="Theme">
-              {THEMES.map((t) => (
-                <button key={t.id} type="button" aria-pressed={theme === t.id}
-                  aria-label={`${t.label} theme`}
-                  onClick={() => setTheme(t.id)}
-                  className="px-3 py-2 min-h-12 rounded-full border text-xs font-bold whitespace-nowrap"
-                  style={theme === t.id
-                    ? { borderColor: "var(--accent)", color: "var(--on-accent)", background: "linear-gradient(90deg, var(--crimson), var(--accent))" }
-                    : { borderColor: "var(--border)", color: "var(--dim)", background: "var(--surface)" }}>
-                  {t.label}
-                </button>
-              ))}
-            </div>
-            <span className="text-[10px] tracking-[0.22em] text-[var(--dim)] shrink-0 font-bold">PAPER ONLY</span>
-          </div>
-          <h1 className="font-engraved text-3xl font-black tracking-[0.3em] mt-2 text-[var(--accent)] glow-gold">
+          <p className="text-[10px] tracking-[0.22em] text-[var(--dim)] font-bold">PAPER ONLY</p>
+          <h1 className="font-engraved text-3xl font-black tracking-[0.3em] mt-1 text-[var(--accent)] glow-gold">
             <span className="text-[var(--crimson)] glow-red" aria-hidden>⧗ </span>KRONOS
           </h1>
-          <p className="text-[10px] text-[var(--dim)] mt-0.5 tracking-wider">GOD OF TIME · BTC 15-MINUTE · 29-FACTOR BRAIN · QUIET ZONE · MINUTE-5 CALL · PULL ↓ TO REFRESH</p>
-          <div className="flex items-center justify-center gap-2 flex-wrap mt-2" role="group" aria-label="Accessibility settings">
-            <button type="button" aria-pressed={a11y.contrast} aria-label="High contrast"
-              onClick={() => setA11y({ ...a11y, contrast: !a11y.contrast })}
-              className="px-3 py-2 min-h-12 rounded-full border text-xs font-bold"
-              style={a11y.contrast
-                ? { borderColor: "var(--accent)", color: "var(--on-accent)", background: "linear-gradient(90deg, var(--crimson), var(--accent))" }
-                : { borderColor: "var(--border)", color: "var(--dim)", background: "var(--surface)" }}>
-              ◐ High contrast {a11y.contrast ? "✓ On" : "Off"}
-            </button>
-            <button type="button" aria-pressed={a11y.largeText} aria-label="Larger text"
-              onClick={() => setA11y({ ...a11y, largeText: !a11y.largeText })}
-              className="px-3 py-2 min-h-12 rounded-full border text-xs font-bold"
-              style={a11y.largeText
-                ? { borderColor: "var(--accent)", color: "var(--on-accent)", background: "linear-gradient(90deg, var(--crimson), var(--accent))" }
-                : { borderColor: "var(--border)", color: "var(--dim)", background: "var(--surface)" }}>
-              A+ Larger text {a11y.largeText ? "✓ On" : "Off"}
-            </button>
-          </div>
+          <p className="text-[10px] text-[var(--dim)] mt-0.5 tracking-wider">BTC 15-MINUTE · 29-FACTOR BRAIN · MINUTE-5 CALL · PULL ↓ TO REFRESH</p>
           <div className="mt-2 h-px bg-gradient-to-r from-transparent via-[var(--accent)] to-transparent" aria-hidden />
         </header>
 
@@ -2412,181 +2334,72 @@ export function App() {
               </div>
             </div>
 
-            <Cockpit d={d} card={card ?? {
-              locked: false, direction: null, probDir: null, probUp: null, flipRisk: null, askDir: null, edge: null,
-              spot: null, floorStrike: win?.floorStrike ?? 0, trade: false, contracts: null, fee: null, cost: null,
-              quiet: false, uncappedProbDir: null, buyersPct: null, sellersPct: null, brainVersion: null,
-              result: null, correct: null, pnl: null,
-            }} lockedTrade={lockedTrade} currentRow={recordedRow} pollError={state.isError} />
-
-            {brain && win && card ? (
-              <div id="kronos-call" className="grid gap-3 md:grid-cols-2" style={{ scrollMarginTop: 16 }}>
-                {/* SIGNAL */}
-                <Panel title="⧗ SIGNAL" right={
-                  <span className="text-xs text-[var(--dim)]">{card.locked ? "recorded row" : `${brain.availableCount}/29 factors live`}</span>
-                }>
-                  {d.scheduler.warning && (
-                    <div role="alert" className="mt-2 rounded border border-[var(--crimson)] px-3 py-2 text-center text-xs leading-snug" style={{ color: "var(--down)", background: "rgba(193,39,45,.08)" }}>
-                      ⚠ {d.scheduler.warning}
-                    </div>
-                  )}
-                  {(card.quiet || (!card.locked && brain.wait.active)) && (
-                    <div className="mt-2 rounded border border-[var(--crimson)] px-3 py-2 text-center" style={{ boxShadow: "0 0 16px rgba(193,39,45,.4)" }}>
-                      <span className="font-engraved font-bold tracking-[0.3em]" style={{ color: "var(--down)" }}>
-                        {card.locked ? "⧗ LOCKED · QUIET / WAIT" : "⧗ WAIT — NO PAPER TRADE"}
-                      </span>
-                      <p className="text-sm mt-1 leading-snug">
-                        {recordedRow?.quiet
-                          ? `WAIT at lock — conditions were too close to risk $5 on, so confidence was capped and no paper trade was taken.`
-                          : brain.wait.plainReason ?? eff?.reasons.join(" · ")}
-                      </p>
-                      <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
-                        {recordedRow?.quiet && card.uncappedProbDir != null
-                          ? `Shadow would-call (weight 0): ${card.direction} ${card.uncappedProbDir.toFixed(1)}% uncapped at lock — it did not move the call or the $5 book.`
-                          : `${brain.wait.shadowWouldCall.label}.`}
-                        {brain.shadows.signs && <> M10 sign shadow would-call (weight 0): {brain.shadows.signs.direction} {brain.shadows.signs.probUp.toFixed(1)}% UP — corrected-signs read only, never the call.</>}
-                      </p>
-                      {!recordedRow?.quiet && eff?.reasons.length ? (
-                        <p className="text-xs text-[var(--dim)] mt-1 leading-snug">Detail: {eff.reasons.join(" · ")}</p>
-                      ) : null}
-                    </div>
-                  )}
-                  <div className="text-center py-3">
-                    <div className={`font-engraved text-7xl font-black tracking-wide ${card.direction === "UP" ? "glow-gold" : "glow-red"}`} style={{ color: dirColor }}>
-                      {card.direction === "UP" ? "▲ UP" : card.direction === "DOWN" ? "▼ DOWN" : "—"}
-                    </div>
-                    <div className="text-4xl font-bold mt-2">{card.probDir == null ? "—" : <>{card.probDir.toFixed(1)}<span className="text-xl text-[var(--dim)]">%</span></>}</div>
-                    <p className="text-xs text-[var(--dim)] mt-1">
-                      UP {pct1(card.probUp)} · DOWN {card.probUp == null ? "—" : `${(100 - card.probUp).toFixed(1)}%`} · {complementLabel} {pct1(card.flipRisk)}
-                      {card.quiet && <> · capped {card.locked ? "at lock" : `at ${card.quietCap != null ? card.quietCap.toFixed(1) : "server cap"}`}{card.uncappedProbDir != null ? ` (uncapped ${card.uncappedProbDir.toFixed(1)})` : ""}</>}
-                    </p>
-                    {card.locked ? (
-                      <p className="text-xs mt-3 text-[var(--accent)]">
-                        ⧗ LOCKED · Minute-5 call locked: {card.direction === "UP" ? "▲" : "▼"} {card.direction} {card.probDir?.toFixed(1)}
-                        {` · ${brainVersionLabel(card.brainVersion)}`}
-                        {recordedRow?.late ? ` (recorded late, min ${recordedRow.recordMinute?.toFixed(1)})` : ` (min ${recordedRow?.recordMinute?.toFixed(1)})`}
-                        {card.trade ? " · $5 paper" : " · NO TRADE"}
-                      </p>
-                    ) : (
-                      <SignalStatusLine fetchedAt={d.fetchedAt} pollError={state.isError} openTime={win.openTime} closeTime={win.closeTime} />
-                    )}
+            {tab === "call" && (
+              brain && win && card ? (
+                <DecisionCard d={d} card={card} lockedTrade={lockedTrade} currentRow={recordedRow}
+                  pollError={state.isError} eff={eff} effDecision={effDecision} recordedRow={recordedRow} />
+              ) : (
+                <section id="kronos-call" aria-label="Decision card" className="panel p-4 mb-3">
+                  <p className="py-6 text-center text-[var(--dim)]">{d.error ?? "Live feeds unavailable — no call to show, nothing invented."}</p>
+                  <div className="pt-3 border-t border-[var(--border)]">
+                    <HeadlineRecord d={d} />
                   </div>
-                  {lockedTrade ? (
-                    <div className="mt-2 rounded border border-[var(--accent)] px-4 py-3 text-center">
-                      <span className="font-engraved font-bold tracking-[0.25em]" style={{ color: "var(--up)" }}>
-                        ✓ $5 PAPER TRADE · LOCKED
-                      </span>
-                      <p className="text-sm font-bold mt-1">
-                        <span style={{ color: "var(--up)" }}>{tradeSizeText(card.contracts, card.fee, card.cost)}</span>
-                        {" · "}<span style={{ color: card.pnl == null ? "var(--dim)" : card.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{fmtPnl(card.pnl)}</span>
-                      </p>
-                      <LockReceiptLine receipt={lockedTrade.lockReceipt} className="mt-1" />
-                      {lockedTrade.late && (
-                        <p className="text-xs mt-1" style={{ color: "var(--down)" }}>
-                          ⚠ Locked late at minute {lockedTrade.recordMinute?.toFixed(1) ?? "?"} — missed the minute-5 timer.
-                        </p>
-                      )}
-                      <p className="text-xs text-[var(--dim)] mt-1">{lockedTrade.late ? "This paper trade stays fixed even if the live price moves away." : "Locked at minute 5. This paper trade stays fixed even if the live price moves away."}</p>
-                    </div>
-                  ) : card.locked ? (
-                    <div className="mt-2 rounded border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-center">
-                      <span className="font-engraved font-bold tracking-[0.25em]" style={{ color: "var(--accent)" }}>✕ NO TRADE</span>
-                      <p className="text-xs text-[var(--dim)] mt-1">Locked minute-5 call recorded NO TRADE. The call and its confidence stay fixed even if the live price moves away.</p>
-                    </div>
-                  ) : stale ? (
-                    <div className="mt-2 rounded border border-[var(--crimson)] px-4 py-3 text-center">
-                      <span className="font-engraved font-bold tracking-[0.25em]" style={{ color: "var(--down)" }}>⚠ STALE / WAIT — NO LIVE TRADE</span>
-                      <p className="text-xs text-[var(--dim)] mt-1">Data is stale or the poll failed. The last reading above is not a live trade decision.</p>
-                    </div>
-                  ) : effDecision && (
-                    <div className={`mt-2 rounded border px-4 py-3 text-center ${effDecision.trade ? "border-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
-                      <span className="font-engraved font-bold tracking-[0.25em]" style={{ color: effDecision.trade ? "var(--up)" : "var(--accent)" }}>
-                        {effDecision.trade ? "✓ $5 PAPER TRADE · SERVER DECISION" : "✕ NO TRADE"}
-                      </span>
-                      {effDecision.trade && effDecision.contracts != null && effDecision.fee != null && effDecision.cost != null && (
-                        <p className="text-sm font-bold mt-1" style={{ color: "var(--up)" }}>
-                          {fmtContracts(effDecision.contracts)} contracts · fee ${effDecision.fee.toFixed(2)} · entry cost ${effDecision.cost.toFixed(2)}
-                        </p>
-                      )}
-                      <p className="text-xs text-[var(--dim)] mt-1">{effDecision.reason}. Direction is called either way — price discipline only gates the paper money.</p>
-                    </div>
-                  )}
-                  {brain.staleWarning && <p className="text-xs text-[var(--down)] mt-2 text-center">{brain.staleWarning}</p>}
-                </Panel>
-
-                {/* CONFIDENCE */}
-                <Panel title="CONFIDENCE" right={<span className="text-xs text-[var(--dim)]">{card.locked ? "recorded row" : "exact 1-decimal"}</span>}>
-                  <div className="py-2">
-                    <Gauge probDir={card.probDir} flipRisk={card.flipRisk} direction={card.direction} />
-                    <div className="grid grid-cols-2 gap-2 mt-3">
-                      <Tile label="UP" value={pct1(card.probUp)} color="var(--up)" />
-                      <Tile label="DOWN" value={card.probUp == null ? "—" : `${(100 - card.probUp).toFixed(1)}%`} color="var(--down)" />
-                    </div>
-                    <p className="text-xs text-[var(--dim)] mt-3 text-center">
-                      {card.quiet
-                        ? `Quiet Zone cap${card.locked ? " (at lock)" : card.quietCap != null ? ` ${card.quietCap.toFixed(1)}` : ""}: gauge shows capped ${pct1(card.probDir)} — uncapped brain read ${pct1(card.uncappedProbDir)} is shadow-logged, never displayed as high confidence in chop.`
-                        : "A ~50% lean is a coin flip. NO TRADE never means no call — it means the price wasn't worth $5."}
-                      {card.locked ? " Values come from the recorded row." : ""}
-                    </p>
-                  </div>
-                </Panel>
-
-                {/* LIVE TELEMETRY */}
-                <Panel title="LIVE TELEMETRY" right={<span className="text-xs text-[var(--dim)]">minute <ElapsedMinText openTime={win.openTime} /> / 15</span>}>
-                  <div className="grid grid-cols-2 gap-2 mt-2">
-                    <Tile label="TARGET (FLOOR STRIKE)" value={money(card.floorStrike)} />
-                    <Tile label="SPOT (CONSTITUENT MEDIAN)" value={money(card.spot)} />
-                    <Tile label="SPOT VS TARGET" value={card.spot == null ? "—" : `${card.spot - card.floorStrike >= 0 ? "+" : "−"}${money(Math.abs(card.spot - card.floorStrike))}`}
-                      color={card.spot == null ? undefined : card.spot - card.floorStrike >= 0 ? "var(--up)" : "var(--down)"} />
-                    <Tile label={"ASK " + (card.direction ?? "—")} value={cents(card.askDir)} />
-                    <Tile label="YES ASK / BID" value={`${cents(win.yesAsk)} / ${cents(win.yesBid)}`} />
-                    <Tile label="NO ASK / BID" value={`${cents(win.noAsk)} / ${cents(win.noBid)}`} />
-                  </div>
-                  {card.locked && (
-                    <p className="text-[11px] text-[var(--dim)] mt-2 text-center leading-snug">
-                      Call, target, spot, ask, and P&amp;L are the recorded row values. YES/NO ask and bid remain live book quotes.
-                    </p>
-                  )}
-                  <WindowProgress openTime={win.openTime} closeTime={win.closeTime} />
-                  <p className="text-xs text-[var(--dim)] mt-2 text-center">
-                    {d.spots.map((s) => `${s.name} ${money(s.price)}`).join(" · ")}
-                  </p>
-                  <p className="text-xs mt-1.5 text-center"><FreshnessLive d={d} /></p>
-                </Panel>
-
-                {/* ORDER FLOW */}
-                <Panel title="ORDER FLOW" right={<span className="text-xs text-[var(--dim)]">{card.locked ? "recorded row" : "taker flow"}</span>}>
-                  {card.buyersPct != null && card.sellersPct != null ? (
-                    <div className="mt-2">
-                      <div className="flex h-4 rounded overflow-hidden border border-[var(--border)]" aria-label={`Buyers ${card.buyersPct.toFixed(1)} percent, sellers ${card.sellersPct.toFixed(1)} percent`}>
-                        <div style={{ width: `${card.buyersPct}%`, background: "var(--accent)", boxShadow: "inset 0 0 12px rgba(0,0,0,.35)" }} />
-                        <div style={{ width: `${card.sellersPct}%`, background: "var(--crimson)", boxShadow: "inset 0 0 12px rgba(0,0,0,.35)" }} />
-                      </div>
-                      <div className="flex justify-between text-sm mt-1.5">
-                        <span style={{ color: "var(--up)" }}>BUYERS {card.buyersPct.toFixed(1)}%</span>
-                        <span style={{ color: "var(--down)" }}>SELLERS {card.sellersPct.toFixed(1)}%</span>
-                      </div>
-                    </div>
-                  ) : (
-                    <p className="text-sm text-[var(--dim)] mt-2">Buyers/sellers unavailable from the listed factors right now — labeled, never invented.</p>
-                  )}
-                  <div className="grid grid-cols-2 gap-2 mt-3">
-                    <Tile label={"ASK " + (card.direction ?? "—")} value={cents(card.askDir)} />
-                    <Tile label="EDGE" value={card.edge != null ? `${(card.edge * 100).toFixed(1)}pts` : "—"}
-                      color={card.edge != null ? (card.edge >= 0 ? "var(--up)" : "var(--down)") : undefined} />
-                    <Tile label="YES ASK / BID" value={`${cents(win.yesAsk)} / ${cents(win.yesBid)}`} />
-                    <Tile label="NO ASK / BID" value={`${cents(win.noAsk)} / ${cents(win.noBid)}`} />
-                  </div>
-                  {card.locked ? (
-                    <p className="text-xs text-[var(--dim)] mt-3 text-center">Recorded call and $5 decision stand fixed. YES/NO ask and bid remain live book quotes.</p>
-                  ) : effDecision && (
-                    <p className="text-xs text-[var(--dim)] mt-3 text-center">{effDecision.reason}</p>
-                  )}
-                </Panel>
-              </div>
-            ) : (
-              <div className="panel p-4 py-10 text-center text-[var(--dim)]">{d.error ?? "Live feeds unavailable."}</div>
+                </section>
+              )
             )}
+
+            {tab === "history" && (
+              <div id="kronos-history" style={{ scrollMarginTop: 16 }}>
+              <Panel title="HISTORY · LATEST CALLS" right={<span className="text-xs text-[var(--dim)]">latest {Math.min(12, ledgerTotal)} of {ledgerTotal} calls</span>}>
+                {ledgerTotal > 0 && (
+                  <div className="flex gap-2 mt-2 flex-wrap">
+                    <button type="button" disabled={exporting !== null} className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold disabled:opacity-50" onClick={() => void exportAllHistory("json")}>{exporting === "json" ? "Exporting…" : "Export JSON"}</button>
+                    <button type="button" disabled={exporting !== null} className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold disabled:opacity-50" onClick={() => void exportAllHistory("csv")}>{exporting === "csv" ? "Exporting…" : "Export CSV"}</button>
+                  </div>
+                )}
+                {ledgerTotal === 0 ? (
+                  <p className="text-sm text-[var(--dim)] py-4">No calls recorded yet. The first minute-5 call starts the record — nothing backfilled, nothing invented.</p>
+                ) : (
+                  <>
+                    <div>{visibleLedger.map((r) => <LedgerRowView key={r.id} r={r} />)}</div>
+                  </>
+                )}
+              </Panel>
+
+            {/* FULL HISTORY + AUDIT: filters, per-window settlement proof, card ↔ row check */}
+            <Suspense fallback={<div className="panel p-4 mt-3 text-sm text-[var(--dim)]">Loading history &amp; audit…</div>}>
+              <AuditPanel refreshSignal={`${ledgerTotal}|${d.record.right}|${d.record.wrong}|${d.record.pending}`} />
+            </Suspense>
+
+              </div>
+            )}
+
+            {tab === "more" && (
+              <div id="kronos-more" style={{ scrollMarginTop: 16 }}>
+                <p className="text-xs text-[var(--dim)] leading-snug mb-3">
+                  Breakdowns and shadows live here — eras, books, and every shadow stay separate, never pooled.
+                  Shadows are weight 0 and never move the call, $5 book, or record.
+                </p>
+              <Panel id="kronos-record" title="⧗ RECORD BREAKDOWN · ERAS + BOOKS" right={<span className="text-xs text-[var(--dim)]">eras separate · official settlement</span>}>
+                <p className="text-xs text-[var(--dim)] mt-1">On-time minute-5 record by era — separate, never pooled · graded on official settlement only (final-60s BRTI average, tie = UP). This standalone record shows its own rows only; Space numbers are never imported here.</p>
+                <div className="mt-3 space-y-1">
+                  <EraRecordLines d={d} />
+                </div>
+                <div className="mt-3 pt-2 border-t border-[var(--border)] space-y-1">
+                  <BookRecordLines d={d} />
+                  <p className="text-xs text-[var(--dim)]">Integer and fractional legacy books are separate, never pooled. Brier per era above uses the displayed (Quiet-capped) probUp definition.</p>
+                </div>
+                <RecordSparkline
+                  ledger={ledger.filter((r) => r.brainVersion === "kronos29-mA-2026-12-28" && r.gateVersion === "mA-L2-integer-per-level-fees-2026-12-28")}
+                  totalPnl={d.record.books.integer.pnl}
+                  gradedTotal={d.record.eras.methodologyA.right + d.record.eras.methodologyA.wrong} />
+                <p className="text-xs text-[var(--dim)] mt-3 leading-snug">
+                  Late calls (separate stratum, excluded from the headline): {d.record.late.right}R–{d.record.late.wrong}W
+                  {" "}· $5 {fmtPnlSigned(d.record.late.pnl)}
+                  {d.record.late.pending > 0 && <> · {d.record.late.pending} pending</>}.
+                  Headline Brier {d.record.brier != null ? d.record.brier.toFixed(3) : "—"} (n={d.record.brierN}, displayed Quiet-capped probUp).
+                </p>
+              </Panel>
 
             <ChartPanel d={d} quietUsd={quietPref.usd} />
 
@@ -2677,56 +2490,6 @@ export function App() {
               <div id="kronos-radar" style={{ scrollMarginTop: 16 }} className="panel p-4 mt-3 text-center text-[var(--dim)] text-sm">⚠ Radar shadow unavailable — the live feeds did not answer this refresh. The 29-factor call is unaffected. Labeled, never invented.</div>
             )}
 
-            {/* RECORD + INITIAL CALL LIVE FEED */}
-            <div className="grid gap-3 md:grid-cols-2 mt-3 items-start">
-              <Panel id="kronos-record" title="⧗ THE RECORD" right={<span className="text-xs text-[var(--dim)]">eras separate · official settlement</span>}>
-                <p className="text-xs text-[var(--dim)] mt-1">On-time minute-5 record by era — separate, never pooled · graded on official settlement only (final-60s BRTI average, tie = UP). This standalone record shows its own rows only; Space numbers are never imported here.</p>
-                <div className="mt-3 space-y-1">
-                  <EraRecordLines d={d} />
-                </div>
-                <div className="mt-3 pt-2 border-t border-[var(--border)] space-y-1">
-                  <BookRecordLines d={d} />
-                  <p className="text-xs text-[var(--dim)]">Integer and fractional legacy books are separate, never pooled. Brier per era above uses the displayed (Quiet-capped) probUp definition.</p>
-                </div>
-                <RecordSparkline
-                  ledger={ledger.filter((r) => r.brainVersion === "kronos29-mA-2026-12-28" && r.gateVersion === "mA-L2-integer-per-level-fees-2026-12-28")}
-                  totalPnl={d.record.books.integer.pnl}
-                  gradedTotal={d.record.eras.methodologyA.right + d.record.eras.methodologyA.wrong} />
-                {ledgerTotal > 0 && (
-                  <div className="flex gap-2 mt-4 flex-wrap">
-                    <button type="button" disabled={exporting !== null} className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold disabled:opacity-50" onClick={() => void exportAllHistory("json")}>{exporting === "json" ? "Exporting…" : "Export JSON"}</button>
-                    <button type="button" disabled={exporting !== null} className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold disabled:opacity-50" onClick={() => void exportAllHistory("csv")}>{exporting === "csv" ? "Exporting…" : "Export CSV"}</button>
-                    <button type="button" className="px-4 py-2 min-h-12 rounded border text-sm font-semibold"
-                      style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
-                      onClick={() => { setMenuSelected("audit"); document.getElementById("kronos-audit")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>
-                      Open History &amp; Audit ↓
-                    </button>
-                  </div>
-                )}
-              </Panel>
-
-              <Panel title="INITIAL CALL · LIVE FEED" right={<span className="text-xs text-[var(--dim)]">latest {Math.min(12, ledgerTotal)} of {ledgerTotal} calls</span>}>
-                {ledgerTotal === 0 ? (
-                  <p className="text-sm text-[var(--dim)] py-4">No calls recorded yet. The first minute-5 call starts the record — nothing backfilled, nothing invented.</p>
-                ) : (
-                  <>
-                    <div>{visibleLedger.map((r) => <LedgerRowView key={r.id} r={r} />)}</div>
-                    {ledgerTotal > 12 && (
-                      <button type="button" className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold mt-3"
-                        onClick={() => { setMenuSelected("audit"); document.getElementById("kronos-audit")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>
-                        Open full history · audit ({ledgerTotal}) ↓
-                      </button>
-                    )}
-                  </>
-                )}
-              </Panel>
-            </div>
-
-            {/* FULL HISTORY + AUDIT: filters, per-window settlement proof, card ↔ row check */}
-            <Suspense fallback={<div className="panel p-4 mt-3 text-sm text-[var(--dim)]">Loading history &amp; audit…</div>}>
-              <AuditPanel refreshSignal={`${ledgerTotal}|${d.record.right}|${d.record.wrong}|${d.record.pending}`} />
-            </Suspense>
-
             {/* FEED HEALTH + CALIBRATION + FACTOR SCOREBOARD */}
             <EvidencePanel d={d} />
 
@@ -2755,7 +2518,41 @@ export function App() {
               </Panel>
             )}
 
-            <footer id="kronos-more" style={{ scrollMarginTop: 16 }} className="mt-6 text-xs text-[var(--dim)] leading-relaxed border-t border-[var(--border)] pt-3">
+            <Panel title="SETTINGS" className="mt-3">
+              <div className="flex items-center gap-2 flex-wrap mt-1" role="group" aria-label="Theme">
+                {THEMES.map((t) => (
+                  <button key={t.id} type="button" aria-pressed={theme === t.id}
+                    aria-label={`${t.label} theme`}
+                    onClick={() => setTheme(t.id)}
+                    className="px-3 py-2 min-h-12 rounded-full border text-xs font-bold whitespace-nowrap"
+                    style={theme === t.id
+                      ? { borderColor: "var(--accent)", color: "var(--on-accent)", background: "linear-gradient(90deg, var(--crimson), var(--accent))" }
+                      : { borderColor: "var(--border)", color: "var(--dim)", background: "var(--surface)" }}>
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2 flex-wrap mt-2" role="group" aria-label="Accessibility settings">
+                <button type="button" aria-pressed={a11y.contrast} aria-label="High contrast"
+                  onClick={() => setA11y({ ...a11y, contrast: !a11y.contrast })}
+                  className="px-3 py-2 min-h-12 rounded-full border text-xs font-bold"
+                  style={a11y.contrast
+                    ? { borderColor: "var(--accent)", color: "var(--on-accent)", background: "linear-gradient(90deg, var(--crimson), var(--accent))" }
+                    : { borderColor: "var(--border)", color: "var(--dim)", background: "var(--surface)" }}>
+                  ◐ High contrast {a11y.contrast ? "✓ On" : "Off"}
+                </button>
+                <button type="button" aria-pressed={a11y.largeText} aria-label="Larger text"
+                  onClick={() => setA11y({ ...a11y, largeText: !a11y.largeText })}
+                  className="px-3 py-2 min-h-12 rounded-full border text-xs font-bold"
+                  style={a11y.largeText
+                    ? { borderColor: "var(--accent)", color: "var(--on-accent)", background: "linear-gradient(90deg, var(--crimson), var(--accent))" }
+                    : { borderColor: "var(--border)", color: "var(--dim)", background: "var(--surface)" }}>
+                  A+ Larger text {a11y.largeText ? "✓ On" : "Off"}
+                </button>
+              </div>
+            </Panel>
+
+            <footer className="mt-6 text-xs text-[var(--dim)] leading-relaxed border-t border-[var(--border)] pt-3">
               <p>⧗ Paper only — no orders, no keys, public feeds only (Kalshi, Coinbase, Kraken, Bitstamp, Gemini, OKX incl. liquidation orders, Deribit, mempool.space, DeFiLlama, GDELT, CoinDesk/Cointelegraph RSS). Factor 16 (Prediction-market gap) reads the Kalshi market price — Kronos is not market-blind, and brain-vs-market Brier is not an independent comparison. Factors 8/11/22/24 are labeled proxies — snapshot-diff book depth (not a true cancel feed), OKX-only liquidations, sampled whale txs + stablecoin supply, news tone/velocity (ETF flows not included, no keyless source). Spot is the constituent median, an approximation of BRTI; locked-print estimates are proxy prints, not official BRTI; grading uses Kalshi's official settlement only.</p>
               <p className="mt-1">Quiet Zone: your $ threshold (default $40, Kronos pick) replaces the near-target distance in the live read; canonical brain near target (≤5bp/≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min), or chop+low vol+low edge (&lt;4.0pts) → QUIET/WAIT, confidence capped at the server Quiet cap{brain ? ` (currently ${brain.quiet.cap.toFixed(1)})` : ""}, NO TRADE forced, exact reasons labeled, uncapped vs capped shadow-logged and graded on official settlement. Record rules unchanged.</p>
               <p className="mt-1">Brain: the original 29 factors alone (including factor 16's Kalshi market-price input) — available factors weighted, unavailable weight 0, labeled, never invented, renormalized transparently. Flip Radar, Settlement Lens, Weather Ensemble (10,000 paths), Scalp Radar, Shadow12, and the τ<sub>eff</sub> lens are shadow/display weight 0 and never move the call, $5 book, or record; minute-5 radar readings are logged and Brier-graded. Earlier windows keep their recorded brain tag and graded history exactly as recorded — nothing rewritten or regraded.</p>
@@ -2765,6 +2562,9 @@ export function App() {
                 <p className="mt-1">Build {window.__KRONOS_BUILD__.version} · {window.__KRONOS_BUILD__.builtAt.slice(0, 10)}</p>
               )}
             </footer>
+              </div>
+            )}
+
           </>
         )}
       </main>
