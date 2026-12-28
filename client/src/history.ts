@@ -5,7 +5,7 @@ export type HistoryRow = HistoryPage["rows"][number];
 export type HistoryMeta = Pick<HistoryPage, "total" | "filteredTotal" | "summary" | "filtered">;
 
 export type HistoryFilters = {
-  status: "all" | "graded" | "pending" | "missed";
+  status: "all" | "graded" | "pending" | "missed" | "void";
   result: "all" | "UP" | "DOWN";
   trade: "all" | "trade" | "none";
   flag: "all" | "quiet" | "late";
@@ -50,8 +50,8 @@ export function downloadHistoryRows(kind: "json" | "csv", rows: HistoryRow[]) {
   const blob = kind === "json"
     ? new Blob([JSON.stringify(rows, null, 2)], { type: "application/json" })
     : new Blob([
-        "ticker,open,close,window_status,target,direction,prob_up,prob,uncapped_prob,quiet,ask,edge,flip_risk,spot,trade,stake,contracts,fee,cost,locked_at,record_minute,late,brain_version,result,expiration_value,graded_at,settlement_result_raw,settlement_value,settlement_status,settlement_ts,correct,pnl\n" +
-        rows.map((r) => [r.ticker, r.openTime, r.closeTime, r.status, r.floorStrike, r.direction ?? "", r.probUp ?? "", r.probDir ?? "", r.uncappedProbDir ?? "", r.quiet ? 1 : 0, r.askDir ?? "", r.edge ?? "", r.flipRisk ?? "", r.spot ?? "", r.trade ? 1 : 0, r.stake, r.contracts ?? "", r.fee ?? "", r.cost ?? "", r.lockedAt ?? "", r.recordMinute ?? "", r.late ? 1 : 0, r.brainVersion ?? "v1-29f", r.result ?? "", r.expirationValue ?? "", r.gradedAt ?? "", r.settlementResultRaw ?? "", r.settlementValue ?? "", r.settlementStatus ?? "", r.settlementTs ?? "", r.correct == null ? "" : r.correct ? 1 : 0, r.pnl ?? ""].join(",")).join("\n"),
+        "ticker,open,close,window_status,target,direction,prob_up,prob,uncapped_prob,quiet,ask,edge,flip_risk,spot,trade,stake,fill_status,fill_ask_depth,fill_planned_contracts,contracts,fee,cost,locked_at,record_minute,late,brain_version,result,expiration_value,graded_at,settlement_result_raw,settlement_value,settlement_status,settlement_ts,correct,pnl\n" +
+        rows.map((r) => [r.ticker, r.openTime, r.closeTime, r.status, r.floorStrike, r.direction ?? "", r.probUp ?? "", r.probDir ?? "", r.uncappedProbDir ?? "", r.quiet ? 1 : 0, r.askDir ?? "", r.edge ?? "", r.flipRisk ?? "", r.spot ?? "", r.trade ? 1 : 0, r.stake, r.fillStatus ?? "", r.fillAskDepth ?? "", r.fillPlannedContracts ?? "", r.contracts ?? "", r.fee ?? "", r.cost ?? "", r.lockedAt ?? "", r.recordMinute ?? "", r.late ? 1 : 0, r.brainVersion ?? "v1-29f", r.result ?? "", r.expirationValue ?? "", r.gradedAt ?? "", r.settlementResultRaw ?? "", r.settlementValue ?? "", r.settlementStatus ?? "", r.settlementTs ?? "", r.correct == null ? "" : r.correct ? 1 : 0, r.pnl ?? ""].join(",")).join("\n"),
       ], { type: "text/csv" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

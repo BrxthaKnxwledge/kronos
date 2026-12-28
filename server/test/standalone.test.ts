@@ -1,10 +1,10 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { defineAction, z } from "@hatch/space-sdk";
 import {
-  createApp, loadConfig, startAlertLoop, startSchedulerLoop,
+  createApp, loadConfig, sendUptimePing, startAlertLoop, startSchedulerLoop,
   type ActionTable, type AppDb, type Logger,
 } from "../src/standalone";
 
@@ -68,6 +68,34 @@ describe("loadConfig", () => {
     expect(config.auth).toBeUndefined();
     expect(config.basePath).toBe("");
     expect(config.databaseUrl).toBe(`file:${resolve("./data/kronos.db")}`);
+    expect(config.backupDir).toBe(join(resolve("./data"), "backups"));
+    expect(config.backupKeep).toBe(5);
+    expect(config.backupIntervalMs).toBe(24 * 3600_000);
+    expect(config.uptimePingUrl).toBeNull();
+    expect(config.trustProxy).toBe(false);
+  });
+
+  test("parses backup, uptime ping, and proxy trust settings", () => {
+    const config = loadConfig({
+      BACKUP_DIR: "/tmp/kronos-backups",
+      BACKUP_KEEP: "3",
+      BACKUP_INTERVAL_MS: "0",
+      UPTIME_PING_URL: "https://hc-ping.com/abc",
+      TRUST_PROXY: "true",
+    });
+    expect(config.backupDir).toBe(resolve("/tmp/kronos-backups"));
+    expect(config.backupKeep).toBe(3);
+    expect(config.backupIntervalMs).toBe(0);
+    expect(config.uptimePingUrl).toBe("https://hc-ping.com/abc");
+    expect(config.trustProxy).toBe(true);
+    expect(loadConfig({ TRUST_PROXY: "false" }).trustProxy).toBe(false);
+
+    expect(() => loadConfig({ BACKUP_KEEP: "0" })).toThrow("BACKUP_KEEP");
+    expect(() => loadConfig({ BACKUP_KEEP: "51" })).toThrow("BACKUP_KEEP");
+    expect(() => loadConfig({ BACKUP_INTERVAL_MS: "1000" })).toThrow("BACKUP_INTERVAL_MS");
+    expect(() => loadConfig({ UPTIME_PING_URL: "ftp://example.test/ping" })).toThrow("UPTIME_PING_URL");
+    expect(() => loadConfig({ UPTIME_PING_URL: "not a url" })).toThrow("UPTIME_PING_URL");
+    expect(() => loadConfig({ TRUST_PROXY: "maybe" })).toThrow("TRUST_PROXY");
   });
 
   test("keeps the lock timer on when alerts are off and normalizes auth/base path", () => {
@@ -109,7 +137,7 @@ describe("standalone HTTP app", () => {
 
     const health = await app(new Request("https://example.test/kronos/healthz"));
     expect(health.status).toBe(200);
-    expect(await health.json()).toEqual({ ok: true });
+    expect(await health.json()).toEqual({ ok: true, dbBytes: null, snapshotRetentionHours: 48, backups: null, uptimePing: false });
     expect(health.headers.get("cache-control")).toBe("no-store");
 
     const head = await app(new Request("https://example.test/healthz", { method: "HEAD" }));
@@ -138,6 +166,53 @@ describe("standalone HTTP app", () => {
     expect(await home.text()).toContain("Kronos test");
     expect(home.headers.get("cache-control")).toBe("no-cache");
     expect(home.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  test("reports database size, backup count, and uptime ping state on healthz", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "kronos-health-test-"));
+    try {
+      const dbPath = join(dir, "kronos.db");
+      const backupDir = join(dir, "backups");
+      await writeFile(dbPath, "12345");
+      await writeFile(`${dbPath}-wal`, "123");
+      await mkdir(backupDir, { recursive: true });
+      await writeFile(join(backupDir, "kronos-20261228-000000-000.db"), "backup");
+      await writeFile(join(backupDir, "notes.txt"), "ignore");
+      const app = createApp({
+        db: fakeDb, table, clientDist, logger: silentLogger,
+        databasePath: dbPath, backupDir, uptimePingEnabled: true,
+      });
+      const health = await app(new Request("https://example.test/healthz"));
+      expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({
+        ok: true, dbBytes: 8, snapshotRetentionHours: 48, backups: 1, uptimePing: true,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("uses the first X-Forwarded-For or X-Real-IP only when TRUST_PROXY is on", async () => {
+    const app = createApp({ db: fakeDb, table, clientDist, logger: silentLogger, trustProxy: true });
+    const forwarded = (ip: string) => actionRequest({ action: "notes", args: {} }, {
+      "X-Forwarded-For": `${ip}, 10.0.0.1`,
+    });
+    for (let i = 0; i < 60; i++) {
+      expect((await app(forwarded("203.0.113.9"), "10.0.3.1")).status).toBe(200);
+    }
+    expect((await app(forwarded("203.0.113.9"), "10.0.3.1")).status).toBe(429);
+    // A different forwarded client keeps its own bucket despite the same socket address.
+    expect((await app(forwarded("203.0.113.10"), "10.0.3.1")).status).toBe(200);
+    // X-Real-IP is the fallback when X-Forwarded-For is absent.
+    const realIp = (ip: string) => actionRequest({ action: "notes", args: {} }, { "X-Real-IP": ip });
+    for (let i = 0; i < 60; i++) expect((await app(realIp("198.51.100.7"), "10.0.3.2")).status).toBe(200);
+    expect((await app(realIp("198.51.100.7"), "10.0.3.2")).status).toBe(429);
+    expect((await app(realIp("198.51.100.8"), "10.0.3.2")).status).toBe(200);
+
+    const untrusted = createApp({ db: fakeDb, table, clientDist, logger: silentLogger });
+    const spoofed = (ip: string) => actionRequest({ action: "notes", args: {} }, { "X-Forwarded-For": ip });
+    for (let i = 0; i < 60; i++) expect((await untrusted(spoofed("203.0.113.55"), "10.0.4.1")).status).toBe(200);
+    expect((await untrusted(spoofed("203.0.113.56"), "10.0.4.1")).status).toBe(429);
   });
 
   test("runs JSON actions and reports validation errors", async () => {
@@ -237,5 +312,28 @@ describe("timer loops", () => {
     loop.stop();
     await loop.runNow();
     expect(calls).toBe(1);
+  });
+});
+
+describe("uptime ping", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = realFetch; });
+
+  test("GETs the ping URL and reports success or failure without throwing", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    let mode: "ok" | "fail" | "throw" = "ok";
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      if (mode === "throw") throw new Error("offline");
+      return new Response(null, { status: mode === "ok" ? 200 : 503 });
+    }) as unknown as typeof fetch;
+    expect(await sendUptimePing("https://hc-ping.com/abc")).toBe(true);
+    expect(calls[0]?.url).toBe("https://hc-ping.com/abc");
+    expect(calls[0]?.init?.method).toBe("GET");
+    expect(calls[0]?.init?.redirect).toBe("error");
+    mode = "fail";
+    expect(await sendUptimePing("https://hc-ping.com/abc")).toBe(false);
+    mode = "throw";
+    expect(await sendUptimePing("https://hc-ping.com/abc")).toBe(false);
   });
 });

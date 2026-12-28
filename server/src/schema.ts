@@ -6,7 +6,7 @@ export const windows = sqliteTable("windows", {
   openTime: integer("open_time", { mode: "timestamp_ms" }).notNull(),
   closeTime: integer("close_time", { mode: "timestamp_ms" }).notNull(),
   floorStrike: real("floor_strike").notNull(),
-  status: text("status", { enum: ["pending", "graded", "missed"] }).notNull(),
+  status: text("status", { enum: ["pending", "graded", "missed", "void"] }).notNull(),
   direction: text("direction", { enum: ["UP", "DOWN"] }),
   probUp: real("prob_up"),
   probDir: real("prob_dir"),
@@ -40,6 +40,11 @@ export const windows = sqliteTable("windows", {
   // rows recorded after the removal. History is never rewritten/regraded.
   brainVersion: text("brain_version"),
   extremeJson: text("extreme_json"),
+  // Paper fill check (migration 0014). Null on old rows; new traded rows store
+  // FILLED, PARTIAL, THIN, or UNKNOWN when the order book was unavailable.
+  fillStatus: text("fill_status"),
+  fillAskDepth: real("fill_ask_depth"),
+  fillPlannedContracts: real("fill_planned_contracts"),
   result: text("result", { enum: ["UP", "DOWN"] }),
   expirationValue: real("expiration_value"),
   // Official Kalshi settlement proof captured at grade time (migration 0013).
@@ -196,6 +201,16 @@ export const pushSubscriptions = sqliteTable("push_subscriptions", {
   flip: integer("flip").notNull().default(1),
   quiet: integer("quiet").notNull().default(1),
   tradeSettled: integer("trade_settled").notNull().default(1),
+  feedHealth: integer("feed_health").notNull().default(1),
+  // Per-device quiet controls (migration 0014). A null snooze/mute means off.
+  snoozeUntil: integer("snooze_until", { mode: "timestamp_ms" }),
+  mutedTicker: text("muted_ticker"),
+  // Last live or test push result for this device (migration 0014).
+  lastDeliveryAt: integer("last_delivery_at", { mode: "timestamp_ms" }),
+  lastDeliveryOk: integer("last_delivery_ok"),
+  lastDeliveryStatus: integer("last_delivery_status"),
+  lastDeliveryError: text("last_delivery_error"),
+  lastDeliveryKind: text("last_delivery_kind"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -206,6 +221,23 @@ export const pushAlertLog = sqliteTable("push_alert_log", {
   ticker: text("ticker").notNull(),
   kind: text("kind").notNull(),
   sentAt: integer("sent_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// Per-feed health (migration 0014): last success/error, failure streak, error
+// rate counters, and the reason dependent factors are weight 0 when missing.
+export const feedHealth = sqliteTable("feed_health", {
+  key: text("feed_key").primaryKey(),
+  name: text("name").notNull(),
+  critical: integer("critical").notNull().default(0),
+  lastOkAt: integer("last_ok_at", { mode: "timestamp_ms" }),
+  failingSince: integer("failing_since", { mode: "timestamp_ms" }),
+  lastErrorAt: integer("last_error_at", { mode: "timestamp_ms" }),
+  lastError: text("last_error"),
+  lastZeroReason: text("last_zero_reason"),
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  checks: integer("checks").notNull().default(0),
+  failures: integer("failures").notNull().default(0),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 // Server lock scheduler heartbeat (migration 0011). One row (id = 1).

@@ -192,6 +192,47 @@ describe("audit summary", () => {
     }]);
   });
 
+  test("accepts a partial fill whose stake is its real entry cost", () => {
+    // 4 contracts at 55c = $2.20 + 7c fee = $2.27; win payout $4.00 - $2.27 = $1.73.
+    const partial = auditRow(baseRow({
+      contracts: 4, askDir: 0.55, fee: 0.07, cost: 2.27, entryCost: 2.27, stake: 2.27, pnl: 1.73,
+    }));
+    expect(partial.ok).toBe(true);
+    expect(partial.lockOk).toBe(true);
+    expect(partial.settlementOk).toBe(true);
+
+    const badStake = auditRow(baseRow({
+      contracts: 4, askDir: 0.55, fee: 0.07, cost: 2.27, entryCost: 2.27, stake: 3, pnl: 1.73,
+    }));
+    expect(badStake.lockOk).toBe(false);
+    expect(badStake.lockFailures).toContain("Entry cost or stake is outside the $5 rule");
+  });
+
+  test("treats void rows as excluded from record checks", () => {
+    const voidRow = emptyRow({
+      ticker: "KXBTC15M-VOID-00",
+      status: "void",
+      direction: "UP",
+      probUp: 60,
+      probDir: 60,
+      flipRisk: 40,
+      askDir: 0.55,
+      edge: 0.05,
+      spot: 50000,
+      brainVersion: "kronos29",
+    });
+    const audit = auditRow(voidRow);
+    expect(audit.cardApplicable).toBe(false);
+    expect(audit.cardMatchesRow).toBeNull();
+    expect(audit.ok).toBe(true);
+    expect(audit.failures).toEqual([]);
+    const summary = summarizeAudit([voidRow, baseRow()]);
+    expect(summary.void).toBe(1);
+    expect(summary.checked).toBe(1);
+    expect(summary.matched).toBe(1);
+    expect(summary.allMatch).toBe(true);
+  });
+
   test("marks missed rows and legacy graded rows correctly", () => {
     const missed = auditRow(emptyRow());
     expect(missed.cardApplicable).toBe(false);

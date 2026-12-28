@@ -55,7 +55,7 @@ describe("SQLite migrations", () => {
       const tables = tablesResult.rows.map((r) => String(r.name));
       for (const name of [
         "windows", "snapshots", "quiet_zone_log", "radar_shadow_log", "tau_lens_log",
-        "push_config", "push_subscriptions", "push_alert_log", "scheduler_state",
+        "push_config", "push_subscriptions", "push_alert_log", "scheduler_state", "feed_health",
       ]) {
         expect(tables).toContain(name);
       }
@@ -67,10 +67,16 @@ describe("SQLite migrations", () => {
       expect(await columnNames("windows")).toEqual(expect.arrayContaining([
         "locked_at", "entry_cost", "quiet", "uncapped_prob_dir", "brain_version",
         "extreme_json", "settlement_result_raw", "settlement_value",
-        "settlement_status", "settlement_ts",
+        "settlement_status", "settlement_ts", "fill_status", "fill_ask_depth", "fill_planned_contracts",
       ]));
       expect(await columnNames("push_subscriptions")).toEqual(expect.arrayContaining([
-        "minute5", "flip", "quiet", "trade_settled",
+        "minute5", "flip", "quiet", "trade_settled", "feed_health",
+        "snooze_until", "muted_ticker",
+        "last_delivery_at", "last_delivery_ok", "last_delivery_status", "last_delivery_error", "last_delivery_kind",
+      ]));
+      expect(await columnNames("feed_health")).toEqual(expect.arrayContaining([
+        "feed_key", "name", "critical", "last_ok_at", "failing_since", "last_zero_reason",
+        "consecutive_failures", "checks", "failures",
       ]));
       expect(await columnNames("push_alert_log")).toEqual(expect.arrayContaining(["event_key", "ticker", "kind"]));
       expect(await columnNames("scheduler_state")).toEqual(expect.arrayContaining([
@@ -78,7 +84,7 @@ describe("SQLite migrations", () => {
       ]));
 
       const migrationsResult = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsResult.rows[0]?.n)).toBe(13);
+      expect(Number(migrationsResult.rows[0]?.n)).toBe(14);
 
       await opened.db.insert(schema.windows).values({
         ticker: "KXBTC15M-PERSIST-00",
@@ -93,7 +99,7 @@ describe("SQLite migrations", () => {
       const rows = await opened.db.select().from(schema.windows);
       expect(rows.map((r) => r.ticker)).toEqual(["KXBTC15M-PERSIST-00"]);
       const migrationsAgain = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsAgain.rows[0]?.n)).toBe(13);
+      expect(Number(migrationsAgain.rows[0]?.n)).toBe(14);
     } finally {
       try { opened.client.close(); } catch { /* already closed */ }
       await rm(tempDir, { recursive: true, force: true });
@@ -224,7 +230,7 @@ describe("database-backed actions", () => {
       expect(first.summary).toEqual({
         total: 4, checked: 3, matched: 3, mismatches: 0, allMatch: true,
         cardMismatches: 0, lockMismatches: 0, settlementMismatches: 0,
-        proofCaptured: 2, proofLegacy: 0, pending: 1, graded: 2, missed: 1, failed: [],
+        proofCaptured: 2, proofLegacy: 0, pending: 1, graded: 2, missed: 1, void: 0, failed: [],
       });
       expect(first.filtered).toEqual({ right: 1, wrong: 1, trades: 2, pnl: -2 });
 
@@ -320,6 +326,7 @@ describe("database-backed actions", () => {
 
       expect(result.note).toBe("recorded-minute-5");
       expect(result.graded).toBe(0);
+      expect(result.voided).toBe(0);
       expect(result.missed).toBe(0);
       expect(["UP", "DOWN"]).toContain(result.direction);
       expect(typeof result.probDir).toBe("number");
@@ -348,6 +355,12 @@ describe("database-backed actions", () => {
         expect(row.fee).toBeNull();
         expect(row.entryCost).toBeNull();
       }
+
+      if (row.trade === 1) expect(row.fillStatus).toBe("FILLED");
+      else expect(row.fillStatus).toBeNull();
+      const feedRows = await db.db.select().from(schema.feedHealth);
+      expect(feedRows.length).toBeGreaterThan(0);
+      expect(feedRows.some((f) => f.key === "kalshi_open" && f.critical === 1)).toBe(true);
 
       const stateRows = await db.db.select().from(schema.schedulerState);
       expect(stateRows.length).toBe(1);

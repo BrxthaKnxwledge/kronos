@@ -181,6 +181,7 @@ function LedgerRowView({ r }: { r: LedgerRow }) {
           {brainVersionLabel(r.brainVersion)}
         </span>
         {r.status === "missed" && <span className="text-xs px-1.5 py-0.5 rounded border border-[var(--crimson)] text-[var(--down)]">⚠ MISSED</span>}
+        {r.status === "void" && <span className="text-xs px-1.5 py-0.5 rounded border border-[var(--crimson)] text-[var(--down)]">VOID · NO SETTLEMENT</span>}
         {r.quiet && <span className="text-xs px-1.5 py-0.5 rounded border border-[var(--crimson)] text-[var(--down)]">⧗ QUIET{r.uncappedProbDir != null ? ` uncapped ${r.uncappedProbDir.toFixed(1)}` : ""}</span>}
         {r.late && <span className="text-xs px-1.5 py-0.5 rounded border border-[var(--crimson)] text-[var(--down)]">⚠ LATE min {r.recordMinute?.toFixed(1)}</span>}
         {!r.late && r.status !== "missed" && r.recordMinute != null && <span className="text-xs text-[var(--dim)]">min {r.recordMinute.toFixed(1)}</span>}
@@ -191,6 +192,8 @@ function LedgerRowView({ r }: { r: LedgerRow }) {
             </span>
           ) : r.status === "missed" ? (
             <span style={{ color: "var(--down)" }} className="font-bold">NO LOCK</span>
+          ) : r.status === "void" ? (
+            <span style={{ color: "var(--dim)" }} className="font-bold">VOID</span>
           ) : (
             <span className="text-[var(--dim)]">PENDING</span>
           )}
@@ -201,11 +204,14 @@ function LedgerRowView({ r }: { r: LedgerRow }) {
         {r.edge != null && <> · edge {(r.edge * 100).toFixed(1)}pts</>}
         {" · "}{r.status === "missed" ? (
           <span style={{ color: "var(--down)" }}>⚠ no minute-5 lock — excluded from record</span>
+        ) : r.status === "void" ? (
+          <span>market void or cancelled — excluded from record and audit checks</span>
         ) : r.trade ? (
           <>
-            ✓ $5 paper{r.contracts != null && <> · {r.contracts.toFixed(2)} contracts</>}{r.fee != null && <> · fee ${r.fee.toFixed(2)}</>}{r.cost != null && <> · entry cost ${r.cost.toFixed(2)}</>}{" · "}{fmtPnl(r.pnl)}
+            {r.fillStatus === "PARTIAL" ? `✓ partial $${r.stake.toFixed(2)} paper` : "✓ $5 paper"}{r.contracts != null && <> · {r.contracts.toFixed(2)} contracts</>}{r.fee != null && <> · fee ${r.fee.toFixed(2)}</>}{r.cost != null && <> · entry cost ${r.cost.toFixed(2)}</>}
+            {r.fillStatus && <> · fill {r.fillStatus}{r.fillAskDepth != null && <> (depth {r.fillAskDepth.toFixed(2)})</>}</>}{" · "}{fmtPnl(r.pnl)}
           </>
-        ) : "✕ NO TRADE"}
+        ) : r.fillStatus === "THIN" ? "✕ NO TRADE · thin book" : "✕ NO TRADE"}
         {r.flipRisk != null && <> · flip {r.flipRisk.toFixed(1)}%</>}
         {r.buyersPct != null && <> · buyers {r.buyersPct.toFixed(1)}% / sellers {r.sellersPct?.toFixed(1)}%</>}
         {r.expirationValue != null && <> · settled {money(r.expirationValue)}</>}
@@ -416,8 +422,9 @@ function QuietZoneCard({ d, pref, setPref, eff, counters }: {
    it; push subscription goes through the registration returned by register()
    — never navigator.serviceWorker.ready, which would wait for a worker that
    covers the page and never resolve. */
-type PushPrefs = { minute5: boolean; flip: boolean; quiet: boolean; tradeSettled: boolean };
-const PUSH_DEFAULT_PREFS: PushPrefs = { minute5: true, flip: true, quiet: true, tradeSettled: true };
+type PushPrefs = { minute5: boolean; flip: boolean; quiet: boolean; tradeSettled: boolean; feedHealth: boolean };
+const PUSH_DEFAULT_PREFS: PushPrefs = { minute5: true, flip: true, quiet: true, tradeSettled: true, feedHealth: true };
+type PushStatus = NonNullable<ApiResponse<typeof api, "getPushStatus">["status"]>;
 const PUSH_BLOCKED_TEXT = "Notifications are blocked for Kronos. Allow them in system settings (on iPhone: Settings ▸ Notifications ▸ Kronos), then try again.";
 type PushEnv = "ok" | "unsupported" | "needs-install" | "in-iframe";
 type PwaConfig = { swUrl: string; scope: string; iconUrl: string; openUrl: string };
@@ -488,16 +495,18 @@ const ALERT_OPTIONS: { key: keyof PushPrefs; label: string; hint: string }[] = [
   { key: "minute5", label: "Minute-5 call lock", hint: "When the official call is recorded for a window." },
   { key: "tradeSettled", label: "Paper trade settled", hint: "When a locked $5 paper trade settles. Shows result and P&L." },
   { key: "flip", label: "Flip risk HIGH / SEVERE", hint: "When Flip Radar reaches High or Severe (from minute 5)." },
-  { key: "quiet", label: "Quiet Zone on / off", hint: "When Quiet Zone turns on or clears (from minute 5)." },
+  { key: "quiet", label: "Quiet Zone on / off", hint: "When Quiet Zone turns on or clears (from minute 5). Capped at 2 alerts per window." },
+  { key: "feedHealth", label: "Stale feed warning", hint: "When a critical feed has no good reading for 10+ minutes." },
 ];
 
-function AlertsCard() {
+function AlertsCard({ ticker }: { ticker: string | null }) {
   const [env] = useState<PushEnv>(() => (typeof navigator === "undefined" ? "unsupported" : pushEnvironment()));
   const [permission, setPermission] = useState<NotificationPermission>(() =>
     typeof Notification === "undefined" ? "default" : Notification.permission);
   const [checked, setChecked] = useState(false);
   const [active, setActive] = useState(false);
   const [prefs, setPrefs] = useState<PushPrefs>(PUSH_DEFAULT_PREFS);
+  const [deliveryStatus, setDeliveryStatus] = useState<PushStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -542,6 +551,7 @@ function AlertsCard() {
               endpointRef.current = sub.endpoint;
               setActive(true);
               setPrefs(res.prefs);
+              setDeliveryStatus(res.status ?? null);
             }
           }
         }
@@ -596,6 +606,7 @@ function AlertsCard() {
       endpointRef.current = sub.endpoint;
       setActive(true);
       setPrefs(res.prefs);
+      setDeliveryStatus(res.status ?? null);
       setNote("Alerts are on for this device.");
     } catch (e) {
       setError(pushErrorText(e));
@@ -621,6 +632,7 @@ function AlertsCard() {
       if (known) await api.unsubscribePush({ endpoint: known }).catch(() => undefined);
       endpointRef.current = null;
       setActive(false);
+      setDeliveryStatus(null);
       setNote("Alerts are off for this device.");
     } catch (e) {
       setError(pushErrorText(e));
@@ -645,8 +657,44 @@ function AlertsCard() {
         return;
       }
       setPrefs(res.prefs);
+      if (res.status) setDeliveryStatus(res.status);
     } catch (e) {
       setPrefs(prev);
+      setError(pushErrorText(e));
+    }
+  };
+
+  const snooze = async (minutes: number) => {
+    const endpoint = endpointRef.current;
+    if (!endpoint || busy) return;
+    setError(null); setNote(null);
+    try {
+      const res = await api.snoozePush({ endpoint, minutes });
+      if (!res.ok) {
+        setError("This device's subscription was not found on the Space. Turn alerts off, then on again.");
+        return;
+      }
+      setDeliveryStatus(res.status);
+      setNote(minutes > 0 ? `All alerts paused for ${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}.` : "Snooze cleared.");
+    } catch (e) {
+      setError(pushErrorText(e));
+    }
+  };
+
+  const muteWindow = async () => {
+    const endpoint = endpointRef.current;
+    if (!endpoint || !ticker || busy) return;
+    const mute = deliveryStatus?.mutedTicker !== ticker;
+    setError(null); setNote(null);
+    try {
+      const res = await api.mutePushWindow({ endpoint, ticker: mute ? ticker : "" });
+      if (!res.ok) {
+        setError("This device's subscription was not found on the Space. Turn alerts off, then on again.");
+        return;
+      }
+      setDeliveryStatus(res.status);
+      setNote(mute ? `Window alerts muted for ${ticker}.` : "Window mute cleared.");
+    } catch (e) {
       setError(pushErrorText(e));
     }
   };
@@ -662,6 +710,7 @@ function AlertsCard() {
     setTesting(true);
     try {
       const res = await api.sendTestPush({ endpoint });
+      if (res.status) setDeliveryStatus(res.status);
       if (res.ok) setNote(res.message); else setError(res.message);
     } catch (e) {
       setError(pushErrorText(e));
@@ -671,6 +720,9 @@ function AlertsCard() {
   };
 
   const isOn = active && permission === "granted";
+  const snoozeMs = deliveryStatus?.snoozeUntil ? new Date(deliveryStatus.snoozeUntil).getTime() : 0;
+  const snoozed = snoozeMs > Date.now();
+  const muted = !!ticker && deliveryStatus?.mutedTicker === ticker;
   const status = env === "needs-install" ? "ADD TO HOME SCREEN"
     : env === "in-iframe" ? "OPEN FULL PAGE"
     : env === "unsupported" ? "NOT SUPPORTED"
@@ -724,6 +776,21 @@ function AlertsCard() {
                   </button>
                 ))}
               </div>
+              <div className="mt-3 rounded border border-[var(--border)] px-3 py-2.5" aria-label="Push delivery status">
+                <p className="text-[10px] tracking-[0.16em] text-[var(--dim)] font-bold">DELIVERY STATUS</p>
+                {deliveryStatus?.lastDelivery ? (
+                  <p className="text-xs mt-1 leading-snug">
+                    Last send: <strong style={{ color: deliveryStatus.lastDelivery.ok ? "var(--up)" : "var(--down)" }}>{deliveryStatus.lastDelivery.ok ? "accepted" : "failed"}</strong>
+                    {" · "}{deliveryStatus.lastDelivery.kind ?? "alert"}
+                    {" · "}{etDateTime(deliveryStatus.lastDelivery.at)} ET
+                    {deliveryStatus.lastDelivery.status > 0 && <> · HTTP {deliveryStatus.lastDelivery.status}</>}
+                    {deliveryStatus.lastDelivery.error && <> · {deliveryStatus.lastDelivery.error}</>}
+                  </p>
+                ) : (
+                  <p className="text-xs text-[var(--dim)] mt-1 leading-snug">No send recorded yet. Use “Send test alert” to check this device.</p>
+                )}
+                <p className="text-[11px] text-[var(--dim)] mt-1 leading-snug">A failed send is retried once, then saved here. Test alerts ignore snooze and mute.</p>
+              </div>
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <button type="button" onClick={() => void sendTest()} disabled={busy || testing}
                   className="px-4 py-2 min-h-12 rounded border text-sm font-semibold disabled:opacity-50"
@@ -735,6 +802,39 @@ function AlertsCard() {
                   {busy ? "Working…" : "Turn off alerts"}
                 </button>
               </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2" aria-label="Snooze and mute alerts">
+                {snoozed ? (
+                  <button type="button" onClick={() => void snooze(0)} disabled={busy || testing}
+                    className="px-3 py-2 min-h-12 rounded border text-xs font-semibold disabled:opacity-50"
+                    style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>
+                    Clear snooze
+                  </button>
+                ) : (
+                  <>
+                    <button type="button" onClick={() => void snooze(60)} disabled={busy || testing}
+                      className="px-3 py-2 min-h-12 rounded border border-[var(--border)] text-xs font-semibold disabled:opacity-50">
+                      Snooze 1h
+                    </button>
+                    <button type="button" onClick={() => void snooze(240)} disabled={busy || testing}
+                      className="px-3 py-2 min-h-12 rounded border border-[var(--border)] text-xs font-semibold disabled:opacity-50">
+                      Snooze 4h
+                    </button>
+                  </>
+                )}
+                {ticker && (
+                  <button type="button" onClick={() => void muteWindow()} disabled={busy || testing}
+                    className="px-3 py-2 min-h-12 rounded border text-xs font-semibold disabled:opacity-50"
+                    style={{ borderColor: muted ? "var(--accent)" : "var(--border)", color: muted ? "var(--accent)" : undefined }}>
+                    {muted ? `Unmute ${ticker}` : `Mute ${ticker}`}
+                  </button>
+                )}
+              </div>
+              {snoozed && deliveryStatus?.snoozeUntil && (
+                <p className="text-xs mt-1 leading-snug" style={{ color: "var(--accent)" }}>All alerts are paused until {etDateTime(deliveryStatus.snoozeUntil)} ET.</p>
+              )}
+              {muted && ticker && (
+                <p className="text-xs mt-1 leading-snug" style={{ color: "var(--accent)" }}>{ticker} live alerts and its settlement alert are muted on this device.</p>
+              )}
               <p className="text-xs text-[var(--dim)] leading-snug mt-2">
                 Send test alert sends one notification to this device only. It is not a live call alert.
               </p>
@@ -742,7 +842,7 @@ function AlertsCard() {
           ) : (
             <>
               <p className="text-sm text-[var(--dim)] mt-2 leading-snug">
-                Get a notification for the minute-5 call lock, settled $5 paper trades with result and P&L, Flip Radar at High or Severe, and Quiet Zone turning on or off. Web Push — no extra account or service to sign up for. On iPhone and iPad, add Kronos to your Home Screen first; alerts need iOS 16.4 or newer.
+                Get a notification for the minute-5 call lock, settled $5 paper trades with result and P&L, Flip Radar at High or Severe, Quiet Zone turning on or off, and stale critical feeds. You can snooze all alerts or mute the current window after enabling. Web Push — no extra account or service to sign up for. On iPhone and iPad, add Kronos to your Home Screen first; alerts need iOS 16.4 or newer.
               </p>
               {permission === "denied" && (
                 <p className="text-sm mt-2 leading-snug" style={{ color: "var(--down)" }}>{PUSH_BLOCKED_TEXT}</p>
@@ -765,6 +865,109 @@ function AlertsCard() {
   );
 }
 
+function EvidencePanel({ d }: { d: State }) {
+  const ev = d.evidence;
+  const fh = d.feedHealth;
+  const pct = (v: number | null) => v == null ? "—" : `${v.toFixed(1)}%`;
+  const brier = (v: number | null) => v == null ? "—" : v.toFixed(3);
+  return (
+    <section id="kronos-evidence" aria-label="Feed health and evidence scorecards" className="panel p-4 mt-3" style={{ scrollMarginTop: 16 }}>
+      <h2 className="panel-title">◈ FEED HEALTH · EVIDENCE SCORECARDS</h2>
+
+      <div className="mt-3">
+        <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">FEED HEALTH</h3>
+        <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+          {fh.rows.length} feeds tracked · {fh.staleCount} stale. A critical feed is stale when it has no good reading for {fh.staleAfterMinutes} min; dependent factors show UNAVAILABLE and weight 0.
+        </p>
+        <div className="mt-1">
+          {fh.rows.map((f) => (
+            <div key={f.key} className="py-2 border-b border-[var(--border)]">
+              <div className="flex items-baseline gap-2 flex-wrap">
+                <span className="text-sm font-semibold">{f.name}</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--dim)]">{f.critical ? "CRITICAL" : "OPTIONAL"}</span>
+                {f.stale ? (
+                  <span className="text-xs font-bold" style={{ color: "var(--down)" }}>⚠ STALE{f.staleForSec != null ? ` ${Math.round(f.staleForSec / 60)}m` : ""}</span>
+                ) : f.consecutiveFailures > 0 ? (
+                  <span className="text-xs font-bold" style={{ color: "var(--accent)" }}>FAILING ×{f.consecutiveFailures}</span>
+                ) : (
+                  <span className="text-xs font-bold" style={{ color: "var(--up)" }}>OK</span>
+                )}
+                <span className="ml-auto text-xs text-[var(--dim)]">
+                  error rate {f.errorRatePct != null ? `${f.errorRatePct.toFixed(1)}%` : "—"} ({f.failures}/{f.checks})
+                </span>
+              </div>
+              <p className="text-xs text-[var(--dim)] mt-0.5 leading-snug">
+                last good {f.lastOkAt ? `${etDateTime(f.lastOkAt)} ET` : "never"}
+                {f.failingSince ? ` · failing since ${etDateTime(f.failingSince)} ET` : ""}
+                {f.lastError ? ` · last error: ${f.lastError}` : ""}
+              </p>
+              {f.stale && f.lastZeroReason && (
+                <p className="text-xs mt-0.5 leading-snug" style={{ color: "var(--down)" }}>{f.lastZeroReason}</p>
+              )}
+            </div>
+          ))}
+        </div>
+        {fh.rows.length === 0 && <Note>No feed checks recorded yet. The next live refresh writes them.</Note>}
+      </div>
+
+      <div className="mt-4 border-t border-[var(--border)] pt-3">
+        <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">CALIBRATION · UNCERTAINTY SCORECARD</h3>
+        <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+          {ev.totalGraded} graded windows · minimum {ev.calibrationMinSample} per band · Wilson 95% interval · retired extreme-v2 rows excluded ({ev.excludedRetired}). Bands need enough data before a verdict.
+        </p>
+        <div className="mt-2 overflow-x-auto">
+          <table className="w-full text-xs" aria-label="Calibration by confidence band">
+            <thead><tr className="text-[var(--dim)] text-left"><th>Band</th><th>n</th><th>Predicted</th><th>Actual</th><th>95% CI</th></tr></thead>
+            <tbody>
+              {ev.calibration.map((b) => (
+                <tr key={b.label} className="border-t border-[var(--border)]">
+                  <td className="py-1.5">{b.label}{!b.enoughData && <span className="text-[var(--dim)]"> · low n</span>}</td>
+                  <td>{b.n}</td>
+                  <td>{pct(b.predictedPct)}</td>
+                  <td>{pct(b.actualPct)}</td>
+                  <td>{b.ciLowPct == null || b.ciHighPct == null ? "—" : `${b.ciLowPct.toFixed(1)}–${b.ciHighPct.toFixed(1)}%`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="mt-4 border-t border-[var(--border)] pt-3">
+        <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">BRAIN VS MARKET · HEAD TO HEAD</h3>
+        <p className="text-sm mt-1 leading-snug">
+          n={ev.headToHead.n} · brain Brier <strong>{brier(ev.headToHead.brainBrier)}</strong> · market Brier <strong>{brier(ev.headToHead.marketBrier)}</strong>
+          {ev.headToHead.brainMinusMarket != null && <> · brain − market <strong style={{ color: ev.headToHead.brainMinusMarket <= 0 ? "var(--up)" : "var(--down)" }}>{ev.headToHead.brainMinusMarket >= 0 ? "+" : ""}{ev.headToHead.brainMinusMarket.toFixed(3)}</strong></>}
+          {" · "}checkpoint: <strong>{ev.headToHead.checkpoint}</strong>
+        </p>
+      </div>
+
+      <div className="mt-4 border-t border-[var(--border)] pt-3">
+        <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">FACTOR SCOREBOARD</h3>
+        <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+          Parsed from stored factor snapshots on graded windows. High weight = weight ≥ {ev.highWeightPct}%. No single-window factor is a verdict.
+        </p>
+        <div className="mt-2">
+          {ev.factors.map((f) => (
+            <div key={f.rank} className="py-2 border-b border-[var(--border)]">
+              <div className="flex items-baseline gap-2 flex-wrap">
+                <span className="text-xs text-[var(--accent)] w-6 shrink-0">#{f.rank}</span>
+                <span className="text-sm flex-1 leading-tight">{f.name}</span>
+                <span className="text-xs text-[var(--dim)]">n {f.gradedN} · avail {pct(f.availabilityPct)} · avg w {pct(f.avgWeightPct)}</span>
+              </div>
+              <p className="text-xs text-[var(--dim)] ml-8 mt-0.5 leading-snug">
+                decided {f.decidedN} · hits {f.hits} · hit rate {pct(f.hitRatePct)} · Brier {brier(f.brier)}
+                {" · "}high-weight n {f.highWeightN} · hit rate {pct(f.highWeightHitRatePct)} · Brier {brier(f.highWeightBrier)}
+              </p>
+            </div>
+          ))}
+        </div>
+        <Note>{ev.note}</Note>
+      </div>
+    </section>
+  );
+}
+
 /* ---- Menu sheet (Prophet-style, red/gold) ---- */
 const MENU_ITEMS = [
   { id: "call", label: "Call", icon: "⧗" },
@@ -773,6 +976,7 @@ const MENU_ITEMS = [
   { id: "radar", label: "Radar", icon: "◎" },
   { id: "record", label: "Record", icon: "☰" },
   { id: "audit", label: "History · Audit", icon: "▤" },
+  { id: "evidence", label: "Evidence", icon: "◈" },
   { id: "more", label: "More", icon: "…" },
 ] as const;
 type MenuId = (typeof MENU_ITEMS)[number]["id"];
@@ -1490,7 +1694,7 @@ export function App() {
   const ledger = d?.ledger ?? [];
   const ledgerTotal = d?.ledgerTotal ?? ledger.length;
   const currentRow = d && win ? ledger.find((r) => r.ticker === win.ticker) ?? null : null;
-  const recordedRow = currentRow && currentRow.status !== "missed" ? currentRow : null;
+  const recordedRow = currentRow && currentRow.status !== "missed" && currentRow.status !== "void" ? currentRow : null;
   // The call card reads live state before lock, then only the recorded row.
   // This is the single source for the cockpit and SIGNAL panel values.
   const card: CardView | null = recordedRow
@@ -1939,7 +2143,7 @@ export function App() {
 
             {/* DEEP THINK QUIET ZONE CARD + DETAIL + RADAR (all radar shadow weight 0) */}
             <QuietZoneCard d={d} pref={quietPref} setPref={setQuietPref} eff={eff} counters={quietCounters} />
-            <AlertsCard />
+            <AlertsCard ticker={win?.ticker ?? null} />
             <QuietPanel d={d} />
             {d.radar ? (
               <>
@@ -1998,6 +2202,7 @@ export function App() {
                   </span>
                   {d.record.brier != null && <span className="text-sm text-[var(--dim)]">Brier {d.record.brier.toFixed(3)}</span>}
                   {d.record.pending > 0 && <span className="text-sm text-[var(--dim)]">{d.record.pending} pending</span>}
+                  {d.record.void > 0 && <span className="text-sm text-[var(--dim)]">{d.record.void} void</span>}
                 </div>
                 <RecordSparkline ledger={ledger} totalPnl={d.record.pnl} gradedTotal={d.record.right + d.record.wrong} />
                 {ledgerTotal > 0 && (
@@ -2032,6 +2237,9 @@ export function App() {
 
             {/* FULL HISTORY + AUDIT: filters, per-window settlement proof, card ↔ row check */}
             <AuditPanel />
+
+            {/* FEED HEALTH + CALIBRATION + FACTOR SCOREBOARD */}
+            <EvidencePanel d={d} />
 
             {/* 29 FACTORS */}
             {brain && (

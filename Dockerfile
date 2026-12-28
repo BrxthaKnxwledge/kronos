@@ -32,6 +32,7 @@ ENV NODE_ENV=production \
     MIGRATIONS_DIR=/app/drizzle
 
 COPY --from=build /app/server/dist/standalone.js ./server/dist/standalone.js
+COPY --from=build /app/server/dist/restore.js ./server/dist/restore.js
 COPY --from=build /app/client/dist ./client/dist
 COPY --from=build /app/drizzle ./drizzle
 # Native SQLite binding loaded at runtime by the bundled server.

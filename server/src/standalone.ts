@@ -14,12 +14,13 @@
 import { createClient } from "@libsql/client";
 import { isAction, type ActionDefinition, type Ctx } from "@hatch/space-sdk";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { access, mkdir } from "node:fs/promises";
+import { access, mkdir, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Actions } from "./actions";
+import { backupDirFromEnv, createBackup, databaseFilePath, listBackups } from "./backups";
 import * as schema from "./schema";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -32,6 +33,9 @@ const DEFAULT_LOCK_INTERVAL_MS = 60_000;
 const ACTION_RATE_LIMIT = 60;
 const ACTION_RATE_WINDOW_MS = 60_000;
 const MAX_RATE_LIMIT_CLIENTS = 5_000;
+const DEFAULT_BACKUP_KEEP = 5;
+const DEFAULT_BACKUP_INTERVAL_MS = 24 * 3600_000;
+const MIN_BACKUP_INTERVAL_MS = 60_000;
 
 export type AppDb = LibSQLDatabase<typeof schema>;
 export type DbClient = ReturnType<typeof createClient>;
@@ -89,7 +93,31 @@ export type ServerConfig = {
   clientDist: string;
   basePath: string;
   auth?: BasicAuth;
+  backupDir: string;
+  backupKeep: number;
+  backupIntervalMs: number;
+  uptimePingUrl: string | null;
+  trustProxy: boolean;
 };
+
+function parseBoolEnv(raw: string | undefined, name: string, fallback = false): boolean {
+  const value = raw?.trim().toLowerCase();
+  if (!value) return fallback;
+  if (["1", "true", "yes", "on"].includes(value)) return true;
+  if (["0", "false", "no", "off"].includes(value)) return false;
+  throw new Error(`${name} must be true or false.`);
+}
+
+function parseUptimeUrl(raw: string | undefined): string | null {
+  const value = raw?.trim();
+  if (!value) return null;
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error("UPTIME_PING_URL must be a valid http or https URL."); }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.href.length > 2000) {
+    throw new Error("UPTIME_PING_URL must be an http or https URL of at most 2000 characters.");
+  }
+  return url.href;
+}
 
 export function loadConfig(env: Env = process.env): ServerConfig {
   const portRaw = env.PORT?.trim();
@@ -125,17 +153,36 @@ export function loadConfig(env: Env = process.env): ServerConfig {
     throw new Error("Set both AUTH_USER and AUTH_PASSWORD to turn on HTTP Basic auth, or leave both empty.");
   }
   const clientDistRaw = env.CLIENT_DIST?.trim();
+  const databaseUrl = databaseUrlFromEnv(env);
+  const dbPath = databaseFilePath(databaseUrl);
+  const backupDir = backupDirFromEnv(env, dbPath);
+  const keepRaw = env.BACKUP_KEEP?.trim();
+  const backupKeep = keepRaw === undefined || keepRaw === "" ? DEFAULT_BACKUP_KEEP : Number(keepRaw);
+  if (!Number.isInteger(backupKeep) || backupKeep < 1 || backupKeep > 50) {
+    throw new Error("BACKUP_KEEP must be an integer from 1 to 50.");
+  }
+  const backupRaw = env.BACKUP_INTERVAL_MS?.trim();
+  const backupIntervalMs = backupRaw === undefined || backupRaw === "" ? DEFAULT_BACKUP_INTERVAL_MS : Number(backupRaw);
+  if (!Number.isInteger(backupIntervalMs) || backupIntervalMs < 0
+    || (backupIntervalMs > 0 && backupIntervalMs < MIN_BACKUP_INTERVAL_MS)) {
+    throw new Error(`BACKUP_INTERVAL_MS must be 0 (off; tests only) or an integer of at least ${MIN_BACKUP_INTERVAL_MS} milliseconds.`);
+  }
   return {
     port,
     hostname,
     alertIntervalMs,
     lockIntervalMs,
     alertsEnabled,
-    databaseUrl: databaseUrlFromEnv(env),
+    databaseUrl,
     migrationsFolder: migrationsDirFromEnv(env),
     clientDist: resolve(clientDistRaw || join(ROOT_DIR, "client/dist")),
     basePath: normalizeBasePath(env.BASE_PATH),
     auth: user.length > 0 ? { user, password } : undefined,
+    backupDir,
+    backupKeep,
+    backupIntervalMs,
+    uptimePingUrl: parseUptimeUrl(env.UPTIME_PING_URL),
+    trustProxy: parseBoolEnv(env.TRUST_PROXY, "TRUST_PROXY"),
   };
 }
 
@@ -320,7 +367,28 @@ export type StandaloneConfig = {
   basePath?: string;
   auth?: BasicAuth;
   logger?: Logger;
+  // Trust X-Forwarded-For / X-Real-IP for the per-client rate limit when the
+  // server sits behind a reverse proxy that sets them. Default off.
+  trustProxy?: boolean;
+  // Visibility only: local DB path and backup folder shown on /healthz.
+  databasePath?: string | null;
+  backupDir?: string;
+  uptimePingEnabled?: boolean;
 };
+
+// File size of the SQLite file plus its WAL/SHM sidecars, when present.
+async function databaseSizeBytes(path: string | null | undefined): Promise<number | null> {
+  if (!path) return null;
+  let total = 0;
+  let found = false;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      const info = await stat(`${path}${suffix}`);
+      if (info.isFile()) { total += info.size; found = true; }
+    } catch { /* sidecar not present */ }
+  }
+  return found ? total : null;
+}
 
 export type AppHandler = (req: Request, clientAddress?: string) => Promise<Response>;
 
@@ -333,6 +401,18 @@ export function createApp(config: StandaloneConfig): AppHandler {
   const basePath = normalizeBasePath(config.basePath);
   // One fixed window per client address: 60 action requests per minute.
   const actionBuckets = new Map<string, { start: number; count: number }>();
+  const rateLimitClient = (req: Request, clientAddress?: string): string => {
+    const fallback = clientAddress || "local";
+    if (!config.trustProxy) return fallback;
+    const forwarded = req.headers.get("x-forwarded-for");
+    if (forwarded) {
+      const first = forwarded.split(",")[0]?.trim();
+      if (first && first.length <= 100) return `xff:${first}`;
+    }
+    const real = req.headers.get("x-real-ip")?.trim();
+    if (real && real.length <= 100) return `real:${real}`;
+    return fallback;
+  };
 
   function unauthorized(): Response {
     return new Response("Authentication required.", {
@@ -427,7 +507,16 @@ export function createApp(config: StandaloneConfig): AppHandler {
     const isHealthPath = pathname === "/healthz" || (basePath.length > 0 && pathname === `${basePath}/healthz`);
     if (isHealthPath && (req.method === "GET" || req.method === "HEAD")) {
       const headers = { "Cache-Control": "no-store" };
-      return req.method === "HEAD" ? new Response(null, { status: 200, headers }) : Response.json({ ok: true }, { headers });
+      if (req.method === "HEAD") return new Response(null, { status: 200, headers });
+      const dbBytes = await databaseSizeBytes(config.databasePath);
+      const backups = config.backupDir ? (await listBackups(config.backupDir)).length : null;
+      return Response.json({
+        ok: true,
+        dbBytes,
+        snapshotRetentionHours: 48,
+        backups,
+        uptimePing: config.uptimePingEnabled === true,
+      }, { headers });
     }
     if (config.auth && !hasValidBasicAuth(req, config.auth)) return unauthorized();
     if (basePath) {
@@ -445,7 +534,7 @@ export function createApp(config: StandaloneConfig): AppHandler {
       if (req.method !== "POST") {
         return Response.json({ error: "Use POST for actions." }, { status: 405, headers: { Allow: "POST" } });
       }
-      const client = clientAddress || "local";
+      const client = rateLimitClient(req, clientAddress);
       const now = Date.now();
       let bucket = actionBuckets.get(client);
       if (!bucket || now - bucket.start >= ACTION_RATE_WINDOW_MS) {
@@ -537,6 +626,7 @@ export function startAlertLoop(
   intervalMs: number,
   log: Pick<Logger, "error"> = console,
   runOnStart = true,
+  label = "alerts",
 ): AlertLoop {
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -546,7 +636,7 @@ export function startAlertLoop(
     if (stopped) return Promise.resolve();
     if (inFlight) return inFlight;
     const current = Promise.resolve().then(task).catch((error) => {
-      log.error("[alerts] check failed", error);
+      log.error(`[${label}] check failed`, error);
     }).finally(() => {
       inFlight = null;
     });
@@ -576,6 +666,21 @@ export function startAlertLoop(
 
 // ---------- process entry ----------
 
+/** GET an external uptime monitor ping URL (for example a healthchecks.io URL). Never throws. */
+export async function sendUptimePing(url: string): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "error",
+      headers: { "user-agent": "Kronos-uptime/1.0" },
+      signal: AbortSignal.timeout(5000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
   const { client, db, url, migrationsFolder } = await openDatabase({
@@ -589,6 +694,10 @@ async function main(): Promise<void> {
     clientDist: config.clientDist,
     basePath: config.basePath,
     auth: config.auth,
+    trustProxy: config.trustProxy,
+    databasePath: databaseFilePath(url),
+    backupDir: config.backupIntervalMs > 0 ? config.backupDir : undefined,
+    uptimePingEnabled: config.uptimePingUrl != null,
   });
   const server = Bun.serve({
     port: config.port,
@@ -603,6 +712,20 @@ async function main(): Promise<void> {
   console.log(`[server] migrations: ${migrationsFolder}`);
   console.log(`[server] client: ${config.clientDist}`);
   console.log(`[server] HTTP Basic auth: ${config.auth ? "on" : "off"}`);
+  console.log(`[server] proxy trust: ${config.trustProxy ? "on" : "off"} · backups: ${config.backupIntervalMs > 0 ? `${config.backupDir} (keep ${config.backupKeep}, every ${Math.round(config.backupIntervalMs / 3600_000)}h)` : "off"}`);
+
+  let backupLoop: AlertLoop | null = null;
+  const runBackup = async () => {
+    const result = await createBackup({ client, url, backupDir: config.backupDir, keep: config.backupKeep });
+    console.log(`[backup] ${result.filename} · ${result.kept} kept${result.removed.length ? ` · removed ${result.removed.length} old` : ""}`);
+    return result;
+  };
+  if (config.backupIntervalMs > 0) {
+    try { await runBackup(); } catch (error) { console.error("[backup] startup backup failed", error); }
+    backupLoop = startAlertLoop(async () => { await runBackup(); }, config.backupIntervalMs, console, false, "backup");
+  } else {
+    console.log("[backup] automatic backups are off (BACKUP_INTERVAL_MS=0; tests only)");
+  }
 
   let scheduler: AlertLoop | null = null;
   if (config.lockIntervalMs > 0) {
@@ -618,6 +741,10 @@ async function main(): Promise<void> {
       const call = result.direction
         ? `${result.direction} ${result.probDir != null ? result.probDir.toFixed(1) : "?"}%`
         : "no call";
+      if (config.uptimePingUrl) {
+        const pinged = await sendUptimePing(config.uptimePingUrl);
+        if (!pinged) console.error("[uptime] external ping failed");
+      }
       console.log(`[lock] tick ${Date.now() - started}ms · ${result.note ?? "?"} · graded ${result.graded ?? 0} · missed ${result.missed ?? 0} · ${call}`);
     };
     scheduler = startSchedulerLoop(tick, config.lockIntervalMs, console, true);
@@ -632,7 +759,9 @@ async function main(): Promise<void> {
     closing = true;
     console.log(`[server] ${signal} received, shutting down`);
     scheduler?.stop();
+    backupLoop?.stop();
     try { await scheduler?.idle(); } catch { /* ignore */ }
+    try { await backupLoop?.idle(); } catch { /* ignore */ }
     server.stop(true);
     try { client.close(); } catch { /* ignore */ }
     process.exit(0);

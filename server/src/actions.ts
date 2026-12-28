@@ -33,8 +33,9 @@ import { and, desc, eq, lt } from "drizzle-orm";
 import * as schema from "./schema";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
 import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, type VapidKeys } from "./push";
-import { paperCost, paperSize } from "./paper";
+import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
 import { summarizeAudit } from "./audit";
+import { buildEvidence } from "./evidence";
 
 // ---------- factor registry (rank, tier, base weight) ----------
 const FACTORS = [
@@ -142,6 +143,7 @@ function returns(c: Candle[]): number[] {
 }
 
 // ---------- live snapshot ----------
+type FeedProbe = { key: string; name: string; critical: boolean; ok: boolean; zeroReason: string };
 type Snapshot = {
   at: number;
   market: any | null;
@@ -162,6 +164,11 @@ type Snapshot = {
   dvol: number | null;
   options: { strike: number; oi: number; iv: number }[];
   kalshiNear: KalshiNear;
+  // Ask ladder for a $5 market buy (UP=YES offers = no-bid ladder flipped;
+  // DOWN=NO offers = yes-bid ladder flipped). Null when the book is missing.
+  askLevels: { UP: AskLevel[]; DOWN: AskLevel[] } | null;
+  feeds: FeedProbe[];
+  feedsRecorded?: boolean;
   errors: string[];
 };
 
@@ -207,9 +214,11 @@ async function fetchSnapshot(force = false): Promise<Snapshot> {
     .filter((m) => new Date(m.close_time).getTime() > now - 60_000)
     .sort((a, b) => new Date(a.close_time).getTime() - new Date(b.close_time).getTime())[0] ?? null;
   if (!market) errors.push("Kalshi open market unavailable");
-  // Kalshi near-market book for Flip/Scalp Radar shadows (weight 0).
-  // Near = within 10c of best bid; failure -> null, labeled unavailable.
+  // Kalshi near-market book for Flip/Scalp Radar shadows (weight 0) and the
+  // paper fill check. Near = within 10c of best bid; failure -> null, labeled.
   let kalshiNear: KalshiNear = null;
+  let askLevels: Snapshot["askLevels"] = null;
+  let kalshiBookOk = false;
   if (market?.ticker) {
     const obRaw = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${market.ticker}/orderbook`, 6000);
     const ob = obRaw?.orderbook_fp ?? obRaw?.orderbook ?? null;
@@ -219,6 +228,13 @@ async function fetchSnapshot(force = false): Promise<Snapshot> {
         .filter((l: any) => isFinite(l.price) && isFinite(l.size) && l.price > 0.005 && l.price < 0.995 && l.size > 0);
       const yes = levels(ob.yes_dollars ?? ob.yes);
       const no = levels(ob.no_dollars ?? ob.no);
+      kalshiBookOk = true;
+      // Buying YES takes NO bids (price = 1 - no bid); buying NO takes YES bids.
+      const asksFrom = (bids: { price: number; size: number }[]): AskLevel[] => bids
+        .map((l) => ({ price: 1 - l.price, size: l.size }))
+        .filter((l) => l.price > 0.005 && l.price < 0.995 && l.size > 0)
+        .sort((a, b) => a.price - b.price);
+      askLevels = { UP: asksFrom(no), DOWN: asksFrom(yes) };
       const near = (lv: { price: number; size: number }[]) => {
         if (!lv.length) return 0;
         const best = Math.max(...lv.map((l) => l.price));
@@ -287,6 +303,52 @@ async function fetchSnapshot(force = false): Promise<Snapshot> {
   const dvolData: any[] = deribitDvol?.result?.data ?? [];
   const dvol = dvolData.length ? Number(dvolData[dvolData.length - 1]?.[4]) : null;
 
+  const hasArray = (v: any) => Array.isArray(v) && v.length > 0;
+  const probe = (key: string, name: string, critical: boolean, ok: boolean, zeroReason: string): FeedProbe =>
+    ({ key, name, critical, ok, zeroReason });
+  const feeds: FeedProbe[] = [
+    probe("kalshi_open", "Kalshi open market", true, Array.isArray(kalshiOpen?.markets) && kalshiOpen.markets.length > 0,
+      "Kalshi open market did not answer; no live window or minute-5 call (call factors weight 0)."),
+    probe("kalshi_settled", "Kalshi settled markets", true, kalshiSettled != null,
+      "Kalshi settled markets did not answer; grading and the prior-window factor (28) may be delayed (weight 0)."),
+    probe("kalshi_orderbook", "Kalshi order book", true, kalshiBookOk,
+      "Kalshi order book did not answer; paper fill status is UNKNOWN and Flip/Scalp depth is weight 0."),
+    probe("coinbase_spot", "Coinbase spot", true, cbTick?.price != null,
+      "Coinbase spot did not answer; constituent median and factor 2 lose this leg (weight 0)."),
+    probe("kraken_spot", "Kraken spot", false, krTick?.result?.XXBTZUSD?.c?.[0] != null,
+      "Kraken spot did not answer; constituent median uses fewer feeds (weight 0 for this leg)."),
+    probe("bitstamp_spot", "Bitstamp spot", false, bsTick?.last != null,
+      "Bitstamp spot did not answer; constituent median uses fewer feeds (weight 0 for this leg)."),
+    probe("gemini_spot", "Gemini spot", false, gmTick?.last != null,
+      "Gemini spot did not answer; constituent median uses fewer feeds (weight 0 for this leg)."),
+    probe("coinbase_candles", "Coinbase 1m candles", true, hasArray(cbCand),
+      "Coinbase candles did not answer; volatility, structure, regime, VWAP and fib factors show UNAVAILABLE weight 0."),
+    probe("eth_candles", "Coinbase ETH candles", false, hasArray(ethCand),
+      "Coinbase ETH candles did not answer; correlation factor 20 shows UNAVAILABLE weight 0."),
+    probe("kraken_candles", "Kraken 1m candles", false, hasArray(krRaw),
+      "Kraken candles did not answer; cross-exchange lead-lag factor 3 shows UNAVAILABLE weight 0."),
+    probe("coinbase_book", "Coinbase order book", true, cbBook?.bids != null && cbBook?.asks != null,
+      "Coinbase order book did not answer; depth, vacuum, toxicity and snapshot-diff factors show UNAVAILABLE weight 0."),
+    probe("coinbase_trades", "Coinbase trades", true, Array.isArray(cbTrades) && cbTrades.length > 0,
+      "Coinbase trades did not answer; VPIN/CVD/taker factors show UNAVAILABLE weight 0."),
+    probe("kraken_trades", "Kraken trades", false, krTrades?.result != null,
+      "Kraken trades did not answer; taker-ratio factor 17 loses this leg (weight 0)."),
+    probe("okx_perp", "OKX perp ticker", false, okxTick?.data?.[0]?.last != null,
+      "OKX perp ticker did not answer; basis factor 12 is UNAVAILABLE weight 0."),
+    probe("okx_funding", "OKX funding rate", false, okxFund?.data?.[0]?.fundingRate != null,
+      "OKX funding did not answer; funding factor 21 loses this leg (weight 0)."),
+    probe("okx_open_interest", "OKX open interest", false, okxOi?.data?.[0]?.oiUsd != null,
+      "OKX open interest did not answer; positioning factor 21 loses this leg (weight 0)."),
+    probe("okx_long_short", "OKX long/short ratio", false, okxLs?.data?.[0]?.[1] != null,
+      "OKX long/short ratio did not answer; positioning factor 21 loses this leg (weight 0)."),
+    probe("okx_trades", "OKX trades", false, hasArray(okxTr),
+      "OKX trades did not answer; cross-venue taker factor 17 loses this leg (weight 0)."),
+    probe("deribit_options", "Deribit options", false, hasArray(deribitOpts?.result),
+      "Deribit options did not answer; options/OI factor 23 loses this leg (weight 0)."),
+    probe("deribit_dvol", "Deribit DVOL", false, dvol != null,
+      "Deribit DVOL did not answer; IV-gap factors 14/23 lose this leg (weight 0)."),
+  ];
+
   const snap: Snapshot = {
     at: now,
     market,
@@ -307,6 +369,9 @@ async function fetchSnapshot(force = false): Promise<Snapshot> {
     dvol: dvol && isFinite(dvol) ? dvol : null,
     options: opts,
     kalshiNear,
+    askLevels,
+    feeds,
+    feedsRecorded: false,
     errors,
   };
   cache = { at: now, snap };
@@ -1154,12 +1219,73 @@ function paperDecision(probDir: number, askDir: number | null, quiet?: QuietZone
   return { trade: true, edge, stake, contracts, fee, cost, reason: `Edge ${(edge * 100).toFixed(1)}pts at ${(askDir * 100).toFixed(1)}¢ — $5 paper trade` };
 }
 
+// ---------- feed health (migration 0014) ----------
+const FEED_STALE_MS = 10 * 60_000;
+
+function slowFeedProbes(slow: SlowData | null): FeedProbe[] {
+  return [
+    { key: "slow_liquidations", name: "OKX liquidations (shadow)", critical: false, ok: slow?.liq != null,
+      zeroReason: "OKX liquidation proxy did not answer; factor 11 is UNAVAILABLE weight 0." },
+    { key: "slow_whale_stablecoin", name: "Whale / stablecoin supply", critical: false, ok: slow?.whale != null,
+      zeroReason: "Whale/stablecoin proxy did not answer; factor 22 is UNAVAILABLE weight 0." },
+    { key: "slow_news", name: "News / GDELT / RSS", critical: false, ok: slow?.news != null,
+      zeroReason: "News tone/velocity did not answer; factor 24 is UNAVAILABLE weight 0." },
+  ];
+}
+
+async function recordFeedHealth(ctx: Ctx, probes: FeedProbe[]): Promise<void> {
+  if (!probes.length) return;
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  for (const p of probes) {
+    const existing = (await db.select().from(schema.feedHealth)
+      .where(eq(schema.feedHealth.key, p.key)).limit(1))[0];
+    if (!existing) {
+      await db.insert(schema.feedHealth).values({
+        key: p.key, name: p.name, critical: p.critical ? 1 : 0,
+        lastOkAt: p.ok ? now : null,
+        failingSince: p.ok ? null : now,
+        lastErrorAt: p.ok ? null : now,
+        lastError: p.ok ? null : "No response",
+        lastZeroReason: p.ok ? null : p.zeroReason,
+        consecutiveFailures: p.ok ? 0 : 1,
+        checks: 1,
+        failures: p.ok ? 0 : 1,
+        updatedAt: now,
+      }).onConflictDoNothing();
+    } else {
+      await db.update(schema.feedHealth).set({
+        name: p.name,
+        critical: p.critical ? 1 : 0,
+        lastOkAt: p.ok ? now : existing.lastOkAt,
+        failingSince: p.ok ? null : (existing.failingSince ?? now),
+        lastErrorAt: p.ok ? existing.lastErrorAt : now,
+        lastError: p.ok ? existing.lastError : "No response",
+        lastZeroReason: p.ok ? existing.lastZeroReason : p.zeroReason,
+        consecutiveFailures: p.ok ? 0 : existing.consecutiveFailures + 1,
+        checks: existing.checks + 1,
+        failures: existing.failures + (p.ok ? 0 : 1),
+        updatedAt: now,
+      }).where(eq(schema.feedHealth.key, p.key));
+    }
+  }
+}
+
+async function syncFeedHealth(ctx: Ctx, snap: Snapshot, slow: SlowData | null, dispatchAlerts = true): Promise<void> {
+  if (!snap.feedsRecorded) {
+    await recordFeedHealth(ctx, [...snap.feeds, ...slowFeedProbes(slow)]);
+    snap.feedsRecorded = true;
+  }
+  if (dispatchAlerts) await dispatchFeedHealthAlerts(ctx);
+}
+
 // ---------- record + grade ----------
-async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Promise<number> {
+async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Promise<{ graded: number; voided: number }> {
   const dispatchAlerts = opts?.dispatchAlerts !== false;
   const db = ctx.db<typeof schema>();
   const pending = await db.select().from(schema.windows).where(eq(schema.windows.status, "pending"));
   let graded = 0;
+  let voided = 0;
   for (const w of pending) {
     if (w.closeTime.getTime() > Date.now()) continue;
     const data = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${w.ticker}`);
@@ -1167,11 +1293,32 @@ async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Prom
     if (!mkt) continue;
     const expVal = mkt.expiration_value !== "" && mkt.expiration_value != null ? Number(mkt.expiration_value) : null;
     const rawResult = typeof mkt.result === "string" ? mkt.result.toLowerCase() : null;
+    const marketStatus = typeof mkt.status === "string" ? mkt.status.toLowerCase() : "";
     let result: "UP" | "DOWN" | null = null;
     if (rawResult === "yes") result = "UP";
     else if (rawResult === "no") result = "DOWN";
     else if (expVal != null && isFinite(expVal)) result = expVal >= w.floorStrike ? "UP" : "DOWN"; // tie = UP
-    if (!result) continue;
+    if (!result) {
+      // A market that closes without a yes/no result (void/cancelled, or a
+      // settled/finalized market with no result and no expiration value)
+      // gets a terminal void row instead of staying pending forever.
+      const explicitVoid = ["void", "voided", "cancelled", "canceled"].includes(marketStatus);
+      const finalNoResult = ["settled", "finalized", "determined"].includes(marketStatus);
+      if (explicitVoid || finalNoResult) {
+        const settlementStatus = typeof mkt.status === "string" ? mkt.status : (explicitVoid ? "void" : null);
+        const settlementTs = typeof mkt.settlement_ts === "string" ? mkt.settlement_ts : null;
+        const updated = await db.update(schema.windows)
+          .set({
+            status: "void", result: null, expirationValue: expVal, correct: null, pnl: null,
+            gradedAt: new Date(), settlementResultRaw: null, settlementValue: null,
+            settlementStatus, settlementTs,
+          })
+          .where(and(eq(schema.windows.id, w.id), eq(schema.windows.status, "pending")))
+          .returning({ id: schema.windows.id });
+        if (updated.length) voided++;
+      }
+      continue;
+    }
     const correct = w.direction === result ? 1 : 0;
     let pnl: number | null = null;
     if (w.trade && w.contracts != null) pnl = correct ? w.contracts - w.stake : -w.stake;
@@ -1198,7 +1345,7 @@ async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Prom
       }).catch(() => undefined);
     }
   }
-  return graded;
+  return { graded, voided };
 }
 
 async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<string> {
@@ -1212,9 +1359,40 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
   if (existing.length) return "already-recorded";
   if (elapsedMin < 5) return "before-minute-5";
   if (Date.now() > closeMs - 20_000) return "too-late-to-call";
-  const askDir = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
-  const dec = paperDecision(brain.probDir, isFinite(askDir) && askDir > 0 ? askDir : null, brain.quiet);
+  const askRaw = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
+  const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
+  const dec = paperDecision(brain.probDir, askDir, brain.quiet);
   const lockedAt = new Date();
+  // Paper fill check against the ask ladder. Missing book data keeps the
+  // quoted-ask fill and labels it UNKNOWN; a thin book is NO TRADE; a partial
+  // fill keeps only affordable contracts and stores the real entry cost as
+  // stake. Old rows are untouched (columns stay null).
+  let trade = dec.trade;
+  let stake = dec.stake;
+  let contracts = dec.contracts;
+  let fee = dec.fee;
+  let cost = dec.cost;
+  let entryAsk = askDir;
+  let edge = dec.edge;
+  let fillStatus: string | null = null;
+  let fillAskDepth: number | null = null;
+  let fillPlannedContracts: number | null = null;
+  if (dec.trade && askDir != null) {
+    const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
+    const plan = planPaperFill(askDir, levels);
+    fillStatus = plan.status;
+    fillAskDepth = plan.depthAtAsk;
+    fillPlannedContracts = plan.plannedContracts;
+    trade = plan.trade;
+    stake = plan.stake;
+    contracts = plan.contracts;
+    fee = plan.fee;
+    cost = plan.cost;
+    if (plan.ask != null) {
+      entryAsk = plan.ask;
+      edge = brain.probDir / 100 - plan.ask;
+    }
+  }
   const inserted = await db.insert(schema.windows).values({
     ticker: m.ticker,
     openTime: new Date(openMs),
@@ -1225,18 +1403,21 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
     probUp: brain.probUp,
     probDir: brain.probDir,
     flipRisk: brain.flipRisk,
-    askDir: isFinite(askDir) ? askDir : null,
-    edge: dec.edge,
-    trade: dec.trade ? 1 : 0,
-    stake: dec.stake,
-    contracts: dec.contracts,
-    fee: dec.fee,
+    askDir: entryAsk,
+    edge,
+    trade: trade ? 1 : 0,
+    stake,
+    contracts,
+    fee,
     spot: snap.spot,
     buyersPct: brain.buyersPct,
     sellersPct: brain.sellersPct,
     recordedAt: lockedAt,
     lockedAt,
-    entryCost: dec.trade ? dec.cost : null,
+    entryCost: trade ? cost : null,
+    fillStatus,
+    fillAskDepth,
+    fillPlannedContracts,
     recordMinute: Math.round(elapsedMin * 10) / 10,
     late: elapsedMin > 6.5 ? 1 : 0,
     factorsJson: JSON.stringify(brain.factors),
@@ -1617,6 +1798,7 @@ const windowSchema = z.object({
   correct: z.boolean().nullable(), pnl: z.number().nullable(),
   quiet: z.boolean(), uncappedProbDir: z.number().nullable(),
   brainVersion: z.string().nullable(),
+  fillStatus: z.string().nullable(), fillAskDepth: z.number().nullable(), fillPlannedContracts: z.number().nullable(),
 });
 
 // The live poll carries only recent rows (the current window is included).
@@ -1658,6 +1840,9 @@ function ledgerRowOf(
     quiet: r.quiet == null ? quietByTicker.has(r.ticker) : r.quiet === 1,
     uncappedProbDir: r.uncappedProbDir ?? quietByTicker.get(r.ticker)?.uncappedProbDir ?? null,
     brainVersion: r.brainVersion ?? null,
+    fillStatus: r.fillStatus ?? null,
+    fillAskDepth: r.fillAskDepth ?? null,
+    fillPlannedContracts: r.fillPlannedContracts ?? null,
   };
 }
 const quietSchema = z.object({
@@ -1741,6 +1926,24 @@ const radarSchema = z.object({
 const pushPrefsSchema = z.object({
   minute5: z.boolean(), flip: z.boolean(), quiet: z.boolean(),
   tradeSettled: z.boolean().default(true),
+  feedHealth: z.boolean().default(true),
+});
+const pushDeliverySchema = z.object({
+  at: z.string(), ok: z.boolean(), status: z.number(), error: z.string().nullable(), kind: z.string().nullable(),
+});
+const pushStatusSchema = z.object({
+  prefs: pushPrefsSchema,
+  snoozeUntil: z.string().nullable(),
+  mutedTicker: z.string().nullable(),
+  lastDelivery: pushDeliverySchema.nullable(),
+});
+const feedHealthRowSchema = z.object({
+  key: z.string(), name: z.string(), critical: z.boolean(),
+  lastOkAt: z.string().nullable(), failingSince: z.string().nullable(),
+  lastErrorAt: z.string().nullable(), lastError: z.string().nullable(),
+  lastZeroReason: z.string().nullable(), consecutiveFailures: z.number(),
+  checks: z.number(), failures: z.number(), errorRatePct: z.number().nullable(),
+  stale: z.boolean(), staleForSec: z.number().nullable(),
 });
 const stateResponse = z.object({
   ok: z.boolean(),
@@ -1783,9 +1986,33 @@ const stateResponse = z.object({
     warning: z.string().nullable(),
   }),
   record: z.object({
-    right: z.number(), wrong: z.number(), pending: z.number(),
+    right: z.number(), wrong: z.number(), pending: z.number(), void: z.number(),
     trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
     pnl: z.number(), brier: z.number().nullable(),
+  }),
+  feedHealth: z.object({
+    staleAfterMinutes: z.number(), staleCount: z.number(), rows: z.array(feedHealthRowSchema),
+  }),
+  evidence: z.object({
+    calibration: z.array(z.object({
+      label: z.string(), lowPct: z.number(), highPct: z.number(), n: z.number(),
+      predictedPct: z.number().nullable(), actualPct: z.number().nullable(),
+      ciLowPct: z.number().nullable(), ciHighPct: z.number().nullable(), enoughData: z.boolean(),
+    })),
+    headToHead: z.object({
+      n: z.number(), brainBrier: z.number().nullable(), marketBrier: z.number().nullable(),
+      brainMinusMarket: z.number().nullable(),
+      checkpoint: z.enum(["not enough data", "interim", "primary"]),
+    }),
+    factors: z.array(z.object({
+      rank: z.number(), name: z.string(), baseWeight: z.number().nullable(),
+      gradedN: z.number(), availableN: z.number(), availabilityPct: z.number().nullable(),
+      avgWeightPct: z.number().nullable(), decidedN: z.number(), hits: z.number(),
+      hitRatePct: z.number().nullable(), brier: z.number().nullable(),
+      highWeightN: z.number(), highWeightHitRatePct: z.number().nullable(), highWeightBrier: z.number().nullable(),
+    })),
+    totalGraded: z.number(), excludedRetired: z.number(),
+    calibrationMinSample: z.number(), highWeightPct: z.number(), note: z.string(),
   }),
   // Recent rows only (newest first, current window included). Full history:
   // getHistory, paged with totals and the audit summary over all rows.
@@ -1825,7 +2052,7 @@ const auditFailureSchema = z.object({
 const historyRequest = z.object({
   limit: z.number().int().min(1).max(HISTORY_MAX_LIMIT).default(25),
   offset: z.number().int().min(0).default(0),
-  status: z.enum(["all", "graded", "pending", "missed"]).default("all"),
+  status: z.enum(["all", "graded", "pending", "missed", "void"]).default("all"),
   result: z.enum(["all", "UP", "DOWN"]).default("all"),
   trade: z.enum(["all", "trade", "none"]).default("all"),
   flag: z.enum(["all", "quiet", "late"]).default("all"),
@@ -1838,7 +2065,7 @@ const historyResponse = z.object({
   summary: z.object({
     total: z.number(), checked: z.number(), matched: z.number(), mismatches: z.number(), allMatch: z.boolean(),
     cardMismatches: z.number(), lockMismatches: z.number(), settlementMismatches: z.number(),
-    proofCaptured: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(),
+    proofCaptured: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(), void: z.number(),
     failed: z.array(auditFailureSchema),
   }),
   filtered: z.object({ right: z.number(), wrong: z.number(), trades: z.number(), pnl: z.number() }),
@@ -1894,7 +2121,7 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   ]);
   const hist = await storeSnapshot(ctx, snap).catch(() => ({ prevImbalance: null, points: [] as BookPoint[] }));
   const brain29 = computeBrain(snap, hist, slow);
-  await gradePending(ctx).catch(() => 0);
+  await gradePending(ctx).catch(() => ({ graded: 0, voided: 0 }));
   await gradeQuietLog(ctx).catch(() => 0);
 
   // Cumulative prospective stats (100 interim / 200 primary checkpoints
@@ -1926,6 +2153,7 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   if (brain) await dispatchWindowAlerts(ctx, snap, brain, radar, recordNote === "recorded-minute-5" || recordNote === "recorded-late").catch(() => undefined);
   await gradeRadarLog(ctx).catch(() => 0);
   await gradeTauLog(ctx).catch(() => 0);
+  await syncFeedHealth(ctx, snap, slow).catch(() => undefined);
   // Re-read after record/grade so the ledger + record include this window.
   const freshRows = await db.select().from(schema.windows).orderBy(desc(schema.windows.closeTime)).catch(() => rows);
   rows.length = 0; rows.push(...freshRows);
@@ -2023,6 +2251,25 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   const recentRows = rows.slice(0, RECENT_LEDGER_LIMIT);
   if (currentRow && !recentRows.includes(currentRow)) recentRows.push(currentRow);
   const ledger = recentRows.map((r) => ledgerRowOf(r, quietByTicker));
+  const feedRows = await db.select().from(schema.feedHealth).catch(() => [] as (typeof schema.feedHealth.$inferSelect)[]);
+  const feedNow = Date.now();
+  const feedView = feedRows.map((f) => {
+    const ref = f.lastOkAt?.getTime() ?? f.failingSince?.getTime() ?? null;
+    const staleForMs = f.critical === 1 && ref != null ? Math.max(0, feedNow - ref) : null;
+    return {
+      key: f.key, name: f.name, critical: f.critical === 1,
+      lastOkAt: f.lastOkAt ? f.lastOkAt.toISOString() : null,
+      failingSince: f.failingSince ? f.failingSince.toISOString() : null,
+      lastErrorAt: f.lastErrorAt ? f.lastErrorAt.toISOString() : null,
+      lastError: f.lastError, lastZeroReason: f.lastZeroReason,
+      consecutiveFailures: f.consecutiveFailures,
+      checks: f.checks, failures: f.failures,
+      errorRatePct: f.checks ? Math.round((f.failures / f.checks) * 1000) / 10 : null,
+      stale: staleForMs != null && staleForMs > FEED_STALE_MS,
+      staleForSec: staleForMs != null ? Math.round(staleForMs / 1000) : null,
+    };
+  }).sort((a, b) => Number(b.critical) - Number(a.critical) || Number(b.stale) - Number(a.stale) || a.name.localeCompare(b.name));
+  const evidence = buildEvidence(rows, radarRows);
 
   return {
     ok: !!brain,
@@ -2077,12 +2324,19 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
     record: {
       right, wrong,
       pending: rows.filter((r) => r.status === "pending").length,
+      void: rows.filter((r) => r.status === "void").length,
       trades: traded.length,
       tradeWins: traded.filter((r) => r.correct === 1).length,
       tradeLosses: traded.filter((r) => r.correct === 0).length,
       pnl: Math.round(graded.reduce((a, r) => a + (r.pnl ?? 0), 0) * 100) / 100,
       brier: brier != null ? Math.round(brier * 1000) / 1000 : null,
     },
+    feedHealth: {
+      staleAfterMinutes: FEED_STALE_MS / 60_000,
+      staleCount: feedView.filter((f) => f.stale).length,
+      rows: feedView,
+    },
+    evidence,
     ledger,
     ledgerTotal: rows.length,
     quietLog: {
@@ -2148,11 +2402,35 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
 // 10s poll, the minute-5 job, or a repeated grade cannot send the same alert
 // twice. Push payloads are short; delivery failures never affect the state
 // response or the record.
-type PushPrefs = { minute5: boolean; flip: boolean; quiet: boolean; tradeSettled: boolean };
-const prefsFromRow = (r: { minute5: number; flip: number; quiet: number; tradeSettled: number }): PushPrefs => ({
+type PushPrefs = { minute5: boolean; flip: boolean; quiet: boolean; tradeSettled: boolean; feedHealth: boolean };
+const prefsFromRow = (r: { minute5: number; flip: number; quiet: number; tradeSettled: number; feedHealth?: number | null }): PushPrefs => ({
   minute5: r.minute5 === 1, flip: r.flip === 1, quiet: r.quiet === 1,
   tradeSettled: r.tradeSettled !== 0,
+  feedHealth: r.feedHealth !== 0,
 });
+type PushStatus = z.infer<typeof pushStatusSchema>;
+type PushSubscriptionRow = typeof schema.pushSubscriptions.$inferSelect;
+function pushStatusOf(r: PushSubscriptionRow): PushStatus {
+  return {
+    prefs: prefsFromRow(r),
+    snoozeUntil: r.snoozeUntil ? r.snoozeUntil.toISOString() : null,
+    mutedTicker: r.mutedTicker ?? null,
+    lastDelivery: r.lastDeliveryAt ? {
+      at: r.lastDeliveryAt.toISOString(),
+      ok: r.lastDeliveryOk === 1,
+      status: r.lastDeliveryStatus ?? 0,
+      error: r.lastDeliveryError ?? null,
+      kind: r.lastDeliveryKind ?? null,
+    } : null,
+  };
+}
+function isSnoozed(s: { snoozeUntil?: Date | null }, now = Date.now()): boolean {
+  return s.snoozeUntil != null && s.snoozeUntil.getTime() > now;
+}
+function isMutedFor(s: { mutedTicker?: string | null }, ticker: string): boolean {
+  return s.mutedTicker != null && s.mutedTicker === ticker;
+}
+const MAX_QUIET_TRANSITIONS = 2;
 // Cap open/icon URLs so the notification JSON stays well below the Web Push
 // 4096-byte payload limit (MAX_PUSH_BYTES in push.ts).
 function safeHttpUrl(value: string | undefined, max = 1000): string | null {
@@ -2183,6 +2461,79 @@ async function ensureVapid(ctx: Ctx): Promise<VapidKeys> {
 const MAX_PUSH_SUBSCRIPTIONS = 500;
 type PendingAlert = { kind: string; logKey: string; pref: keyof PushPrefs; payload: PushPayload };
 
+// Send one push, retry a non-gone failure once, save the result on the device
+// subscription, and remove gone subscriptions (404/410). Never throws.
+async function deliverPush(
+  ctx: Ctx,
+  sub: PushSubscriptionRow,
+  payloadBase: PushPayload,
+  keys: VapidKeys,
+  kind: string,
+): Promise<{ ok: boolean; status: number; gone: boolean }> {
+  const db = ctx.db<typeof schema>();
+  const payload: PushPayload = {
+    ...payloadBase,
+    ...(sub.openUrl ? { url: sub.openUrl } : {}),
+    ...(sub.iconUrl ? { icon: sub.iconUrl } : {}),
+  };
+  const target = { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth };
+  let res = await sendWebPush(target, payload, keys);
+  if (!res.ok && !res.gone) res = await sendWebPush(target, payload, keys);
+  if (res.gone) {
+    await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, sub.id)).catch(() => undefined);
+    return res;
+  }
+  await db.update(schema.pushSubscriptions)
+    .set({
+      lastDeliveryAt: new Date(),
+      lastDeliveryOk: res.ok ? 1 : 0,
+      lastDeliveryStatus: res.status,
+      lastDeliveryError: res.ok ? null : (res.status === 0 ? "No answer from push service" : `HTTP ${res.status}`),
+      lastDeliveryKind: kind,
+    })
+    .where(eq(schema.pushSubscriptions.id, sub.id))
+    .catch(() => undefined);
+  return res;
+}
+
+// Push a stale-feed warning for each critical feed that has had no good
+// reading for FEED_STALE_MS. One event per feed and per outage (key includes
+// the last good time or the start of the failure).
+async function dispatchFeedHealthAlerts(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.feedHealth);
+  const now = Date.now();
+  const stale = rows.filter((f) => {
+    if (f.critical !== 1) return false;
+    const ref = f.lastOkAt?.getTime() ?? f.failingSince?.getTime() ?? null;
+    return ref != null && now - ref > FEED_STALE_MS;
+  });
+  if (!stale.length) return;
+  const subs = await db.select().from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
+  const prefSubs = subs.filter((s) => prefsFromRow(s).feedHealth);
+  if (!prefSubs.length) return;
+  const targets = prefSubs.filter((s) => !isSnoozed(s, now));
+  if (!targets.length) return;
+  const keys = await ensureVapid(ctx);
+  for (const f of stale) {
+    const ref = f.lastOkAt?.getTime() ?? f.failingSince?.getTime() ?? now;
+    const eventKey = `feed:${f.key}:stale:${ref}`;
+    const claimed = await db.insert(schema.pushAlertLog)
+      .values({ eventKey, ticker: `feed:${f.key}`, kind: "feed_stale" })
+      .onConflictDoNothing()
+      .returning({ id: schema.pushAlertLog.id });
+    if (!claimed.length) continue;
+    const mins = Math.max(1, Math.round((now - ref) / 60_000));
+    const reason = f.lastZeroReason ?? "Dependent factors show UNAVAILABLE and weight 0.";
+    const payloadBase: PushPayload = {
+      title: `Kronos · Feed stale: ${f.name}`,
+      body: `${f.name} has no good reading for ${mins} min. ${reason}`.slice(0, 300),
+      tag: eventKey,
+    };
+    await Promise.all(targets.map((s) => deliverPush(ctx, s, payloadBase, keys, "feed_stale")));
+  }
+}
+
 export async function dispatchWindowAlerts(
   ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null, justRecorded: boolean,
 ): Promise<void> {
@@ -2208,8 +2559,14 @@ export async function dispatchWindowAlerts(
     const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
     const dec = paperDecision(brain.probDir, askDir, brain.quiet);
     const side = brain.direction === "UP" ? "▲ UP" : "▼ DOWN";
-    const outcome = brain.quiet.active ? "QUIET/WAIT — NO TRADE"
-      : dec.trade && askDir != null ? `$5 paper trade at ${(askDir * 100).toFixed(1)}¢` : "NO TRADE";
+    let outcome = brain.quiet.active ? "QUIET/WAIT — NO TRADE" : "NO TRADE";
+    if (!brain.quiet.active && dec.trade && askDir != null) {
+      const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
+      const plan = planPaperFill(askDir, levels);
+      outcome = !plan.trade ? "NO TRADE (thin book)"
+        : plan.status === "PARTIAL" ? `partial $${plan.stake.toFixed(2)} paper fill at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`
+          : `$5 paper trade at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`;
+    }
     pending.push({
       kind: "call_lock", logKey: `${ticker}:call_lock`, pref: "minute5",
       payload: {
@@ -2239,7 +2596,8 @@ export async function dispatchWindowAlerts(
     const quietRows = logRows.filter((r) => r.kind === "quiet_on" || r.kind === "quiet_off");
     const lastQuiet = quietRows[quietRows.length - 1]?.kind ?? null;
     const nextKind = brain.quiet.active ? "quiet_on" : "quiet_off";
-    if (lastQuiet !== nextKind && !(lastQuiet == null && !brain.quiet.active)) {
+    // Cap repeated Quiet Zone on/off alerts in one window (first on + first off).
+    if (quietRows.length < MAX_QUIET_TRANSITIONS && lastQuiet !== nextKind && !(lastQuiet == null && !brain.quiet.active)) {
       const logKey = `${ticker}:quiet:${quietRows.length + 1}`;
       if (brain.quiet.active) {
         const labels = brain.quiet.reasons.map((r) => r.split(":")[0] ?? r.trim()).filter(Boolean).slice(0, 3).join(" + ");
@@ -2266,6 +2624,8 @@ export async function dispatchWindowAlerts(
   const keys = await ensureVapid(ctx);
   for (const alert of pending) {
     if (logRows.some((r) => r.eventKey === alert.logKey)) continue;
+    const targets = subs.filter((s) => prefsFromRow(s)[alert.pref] && !isSnoozed(s, now) && !isMutedFor(s, ticker));
+    if (!targets.length) continue;
     // Claim the event atomically: a concurrent poll or the scheduled job that
     // inserted the same event_key first gets the row, this caller sends nothing.
     const claimed = await db.insert(schema.pushAlertLog)
@@ -2273,21 +2633,9 @@ export async function dispatchWindowAlerts(
       .onConflictDoNothing()
       .returning({ id: schema.pushAlertLog.id });
     if (!claimed.length) continue;
-    const targets = subs.filter((s) => prefsFromRow(s)[alert.pref]);
-    await Promise.all(targets.map(async (s) => {
-      const payload: PushPayload = {
-        ...alert.payload,
-        // One tag per event: a later alert must never silently replace an
-        // earlier one (High -> Severe, Quiet on -> off).
-        tag: alert.logKey,
-        ...(s.openUrl ? { url: s.openUrl } : {}),
-        ...(s.iconUrl ? { icon: s.iconUrl } : {}),
-      };
-      const res = await sendWebPush({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }, payload, keys);
-      if (res.gone) {
-        await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, s.id)).catch(() => undefined);
-      }
-    }));
+    // One tag per event: a later alert must never silently replace an earlier
+    // one (High -> Severe, Quiet on -> off).
+    await Promise.all(targets.map((s) => deliverPush(ctx, s, { ...alert.payload, tag: alert.logKey }, keys, alert.kind)));
   }
 }
 
@@ -2300,7 +2648,10 @@ async function dispatchPaperSettlementAlert(ctx: Ctx, trade: {
 }): Promise<void> {
   const db = ctx.db<typeof schema>();
   const subs = await db.select().from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
-  const targets = subs.filter((s) => prefsFromRow(s).tradeSettled);
+  const prefTargets = subs.filter((s) => prefsFromRow(s).tradeSettled);
+  if (!prefTargets.length) return;
+  const now = Date.now();
+  const targets = prefTargets.filter((s) => !isSnoozed(s, now) && !isMutedFor(s, trade.ticker));
   if (!targets.length) return;
   const keys = await ensureVapid(ctx);
   const eventKey = `${trade.ticker}:trade_settled`;
@@ -2318,17 +2669,7 @@ async function dispatchPaperSettlementAlert(ctx: Ctx, trade: {
     body: `Result ${trade.result} · call ${call} ${outcome} · P&L ${pnlText}`,
     tag: eventKey,
   };
-  await Promise.all(targets.map(async (s) => {
-    const payload: PushPayload = {
-      ...payloadBase,
-      ...(s.openUrl ? { url: s.openUrl } : {}),
-      ...(s.iconUrl ? { icon: s.iconUrl } : {}),
-    };
-    const res = await sendWebPush({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }, payload, keys);
-    if (res.gone) {
-      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, s.id)).catch(() => undefined);
-    }
-  }));
+  await Promise.all(targets.map((s) => deliverPush(ctx, s, payloadBase, keys, "trade_settled")));
 }
 
 export const Actions = {
@@ -2356,7 +2697,7 @@ export const Actions = {
       dispatchAlerts: z.boolean().optional(),
       intervalMs: z.number().int().min(0).max(3_600_000).optional(),
     }),
-    response: z.object({ note: z.string(), graded: z.number(), missed: z.number(), direction: z.string().nullable(), probDir: z.number().nullable() }),
+    response: z.object({ note: z.string(), graded: z.number(), voided: z.number(), missed: z.number(), direction: z.string().nullable(), probDir: z.number().nullable() }),
     async handler(ctx, args) {
       const intervalMs = args.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
       try {
@@ -2375,15 +2716,19 @@ export const Actions = {
         if (brain && args.dispatchAlerts !== false) {
           await dispatchWindowAlerts(ctx, snap, brain, radar, note === "recorded-minute-5" || note === "recorded-late").catch(() => undefined);
         }
-        const graded = await gradePending(ctx, { dispatchAlerts: args.dispatchAlerts !== false }).catch(() => 0);
+        const gradeResult = await gradePending(ctx, { dispatchAlerts: args.dispatchAlerts !== false })
+          .catch(() => ({ graded: 0, voided: 0 }));
+        const graded = gradeResult.graded;
+        const voided = gradeResult.voided;
         await gradeQuietLog(ctx).catch(() => 0);
         await gradeRadarLog(ctx).catch(() => 0);
         await gradeTauLog(ctx).catch(() => 0);
+        await syncFeedHealth(ctx, snap, slow, args.dispatchAlerts !== false).catch(() => undefined);
         await noteSchedulerTick(ctx, {
           ok: true, note, ticker: snap.market?.ticker ?? null, intervalMs,
         }).catch(() => undefined);
         ctx.invalidateQueries();
-        return { note, graded, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null };
+        return { note, graded, voided, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null };
       } catch (error) {
         await noteSchedulerTick(ctx, {
           ok: false, intervalMs, error: error instanceof Error ? error.message : String(error),
@@ -2404,20 +2749,20 @@ export const Actions = {
   }),
 
   subscribePush: defineAction({
-    description: "Registers or refreshes this device's Web Push alert subscription (endpoint, encryption keys, app URL, icon) and returns its alert preferences: minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades.",
+    description: "Registers or refreshes this device's Web Push alert subscription (endpoint, encryption keys, app URL, icon) and returns its alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades, stale-feed warnings), snooze/mute state, and last delivery result.",
     request: z.object({
       endpoint: z.string(), p256dh: z.string(), auth: z.string(),
       openUrl: z.string().optional(), iconUrl: z.string().optional(),
       prefs: pushPrefsSchema.optional(),
     }),
-    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema }),
+    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema, status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const endpoint = validPushEndpoint(args.endpoint);
       const openUrl = safeHttpUrl(args.openUrl) ?? "";
       const iconUrl = safeHttpUrl(args.iconUrl);
-      const fallbackPrefs: PushPrefs = args.prefs ?? { minute5: true, flip: true, quiet: true, tradeSettled: true };
+      const fallbackPrefs: PushPrefs = args.prefs ?? { minute5: true, flip: true, quiet: true, tradeSettled: true, feedHealth: true };
       if (!endpoint || !validPushKeys(args.p256dh, args.auth)) {
-        return { ok: false, prefs: fallbackPrefs };
+        return { ok: false, prefs: fallbackPrefs, status: null };
       }
       const db = ctx.db<typeof schema>();
       await ensureVapid(ctx);
@@ -2427,16 +2772,19 @@ export const Actions = {
       if (!existing) {
         const current = await db.select({ id: schema.pushSubscriptions.id })
           .from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
-        if (current.length >= MAX_PUSH_SUBSCRIPTIONS) return { ok: false, prefs: fallbackPrefs };
+        if (current.length >= MAX_PUSH_SUBSCRIPTIONS) return { ok: false, prefs: fallbackPrefs, status: null };
         const inserted = await db.insert(schema.pushSubscriptions).values({
           endpoint, p256dh: args.p256dh, auth: args.auth, openUrl, iconUrl,
           minute5: fallbackPrefs.minute5 ? 1 : 0, flip: fallbackPrefs.flip ? 1 : 0, quiet: fallbackPrefs.quiet ? 1 : 0,
-          tradeSettled: fallbackPrefs.tradeSettled ? 1 : 0,
+          tradeSettled: fallbackPrefs.tradeSettled ? 1 : 0, feedHealth: fallbackPrefs.feedHealth ? 1 : 0,
         }).onConflictDoNothing().returning({ id: schema.pushSubscriptions.id });
-        if (inserted.length) return { ok: true, prefs: fallbackPrefs };
+        if (inserted.length) {
+          const row = await selectExisting();
+          return { ok: true, prefs: row ? prefsFromRow(row) : fallbackPrefs, status: row ? pushStatusOf(row) : null };
+        }
         // A concurrent subscribe from another tab inserted this endpoint first.
         existing = await selectExisting();
-        if (!existing) return { ok: false, prefs: fallbackPrefs };
+        if (!existing) return { ok: false, prefs: fallbackPrefs, status: null };
       }
       const prefs = args.prefs ?? prefsFromRow(existing);
       await db.update(schema.pushSubscriptions)
@@ -2444,32 +2792,35 @@ export const Actions = {
           p256dh: args.p256dh, auth: args.auth,
           openUrl: openUrl || existing.openUrl, iconUrl: iconUrl ?? existing.iconUrl,
           minute5: prefs.minute5 ? 1 : 0, flip: prefs.flip ? 1 : 0, quiet: prefs.quiet ? 1 : 0,
-          tradeSettled: prefs.tradeSettled ? 1 : 0,
+          tradeSettled: prefs.tradeSettled ? 1 : 0, feedHealth: prefs.feedHealth ? 1 : 0,
           updatedAt: new Date(),
         })
         .where(eq(schema.pushSubscriptions.id, existing.id));
-      return { ok: true, prefs };
+      const updated = await selectExisting();
+      return { ok: true, prefs: updated ? prefsFromRow(updated) : prefs, status: updated ? pushStatusOf(updated) : null };
     },
   }),
 
   updatePushPrefs: defineAction({
-    description: "Updates this device's alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades) for an existing push subscription. Returns ok=false when the subscription is not registered.",
+    description: "Updates this device's alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades, stale-feed warnings) for an existing push subscription. Returns ok=false when the subscription is not registered.",
     request: z.object({ endpoint: z.string(), prefs: pushPrefsSchema }),
-    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema }),
+    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema, status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
-      const existing = (await db.select().from(schema.pushSubscriptions)
+      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (!existing) return { ok: false, prefs: args.prefs };
+      const existing = await selectExisting();
+      if (!existing) return { ok: false, prefs: args.prefs, status: null };
       await db.update(schema.pushSubscriptions)
         .set({
           minute5: args.prefs.minute5 ? 1 : 0, flip: args.prefs.flip ? 1 : 0, quiet: args.prefs.quiet ? 1 : 0,
-          tradeSettled: args.prefs.tradeSettled ? 1 : 0,
+          tradeSettled: args.prefs.tradeSettled ? 1 : 0, feedHealth: args.prefs.feedHealth ? 1 : 0,
           updatedAt: new Date(),
         })
         .where(eq(schema.pushSubscriptions.id, existing.id));
-      return { ok: true, prefs: args.prefs };
+      const updated = await selectExisting();
+      return { ok: true, prefs: updated ? prefsFromRow(updated) : args.prefs, status: updated ? pushStatusOf(updated) : null };
     },
   }),
 
@@ -2485,35 +2836,88 @@ export const Actions = {
     },
   }),
 
-  sendTestPush: defineAction({
-    description: "Sends one test Web Push notification to this device's subscription only (ignores alert preferences and does not log a window alert). Use it to confirm push delivery.",
+  getPushStatus: defineAction({
+    description: "Returns this device's push preferences, active snooze and current-window mute, and last delivery result. Returns ok=false when the subscription is not registered.",
     request: z.object({ endpoint: z.string() }),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
+    response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
       const sub = (await db.select().from(schema.pushSubscriptions)
         .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
-      if (!sub) return { ok: false, message: "This device's subscription was not found. Turn alerts off, then on again." };
+      return sub ? { ok: true, status: pushStatusOf(sub) } : { ok: false, status: null };
+    },
+  }),
+
+  snoozePush: defineAction({
+    description: "Snoozes all push alerts for this device for the given minutes (0 clears the snooze). Test alerts still work.",
+    request: z.object({ endpoint: z.string(), minutes: z.number().int().min(0).max(10080) }),
+    response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      const existing = await selectExisting();
+      if (!existing) return { ok: false, status: null };
+      const snoozeUntil = args.minutes > 0 ? new Date(Date.now() + args.minutes * 60_000) : null;
+      await db.update(schema.pushSubscriptions)
+        .set({ snoozeUntil, updatedAt: new Date() })
+        .where(eq(schema.pushSubscriptions.id, existing.id));
+      const updated = await selectExisting();
+      return { ok: true, status: updated ? pushStatusOf(updated) : null };
+    },
+  }),
+
+  mutePushWindow: defineAction({
+    description: "Mutes live alerts and the settlement alert for one ticker on this device (empty ticker clears the mute).",
+    request: z.object({ endpoint: z.string(), ticker: z.string().max(100) }),
+    response: z.object({ ok: z.boolean(), status: pushStatusSchema.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      const existing = await selectExisting();
+      if (!existing) return { ok: false, status: null };
+      const mutedTicker = args.ticker.trim() ? args.ticker.trim() : null;
+      await db.update(schema.pushSubscriptions)
+        .set({ mutedTicker, updatedAt: new Date() })
+        .where(eq(schema.pushSubscriptions.id, existing.id));
+      const updated = await selectExisting();
+      return { ok: true, status: updated ? pushStatusOf(updated) : null };
+    },
+  }),
+
+  sendTestPush: defineAction({
+    description: "Sends one test Web Push notification to this device's subscription only (ignores alert preferences, snooze and mute and does not log a window alert), retries one failed send, and saves the delivery result.",
+    request: z.object({ endpoint: z.string() }),
+    response: z.object({ ok: z.boolean(), message: z.string(), status: pushStatusSchema.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      const sub = (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      if (!sub) return { ok: false, message: "This device's subscription was not found. Turn alerts off, then on again.", status: null };
       const keys = await ensureVapid(ctx);
       const payload: PushPayload = {
         title: "Kronos · Test alert",
         body: "Push alerts work on this device.",
         tag: `kronos-test-${Date.now()}`,
-        ...(sub.openUrl ? { url: sub.openUrl } : {}),
-        ...(sub.iconUrl ? { icon: sub.iconUrl } : {}),
       };
-      const res = await sendWebPush({ endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth }, payload, keys);
+      const res = await deliverPush(ctx, sub, payload, keys, "test");
       if (res.gone) {
-        await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, sub.id)).catch(() => undefined);
-        return { ok: false, message: "This device's subscription has expired. Turn alerts off, then on again." };
+        return { ok: false, message: "This device's subscription has expired. Turn alerts off, then on again.", status: null };
       }
+      const current = (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.id, sub.id)).limit(1))[0];
+      const status = current ? pushStatusOf(current) : null;
       if (!res.ok) {
         return { ok: false, message: res.status === 0
-          ? "The push service did not answer. Check the connection and try again."
-          : `The push service refused the test alert (HTTP ${res.status}).` };
+          ? "The push service did not answer after one retry. Check the connection and try again."
+          : `The push service refused the test alert after one retry (HTTP ${res.status}).`, status };
       }
-      return { ok: true, message: "Test alert sent. Check this device's notifications." };
+      return { ok: true, message: "Test alert sent. Check this device's notifications.", status };
     },
   }),
 } satisfies ActionsModule;

@@ -40,6 +40,12 @@ function StatusBadge({ r }: { r: Row }) {
         style={{ borderColor: "var(--crimson)", color: "var(--down)" }}>⚠ MISSED</span>
     );
   }
+  if (r.status === "void") {
+    return (
+      <span className="text-[10px] px-1.5 py-0.5 rounded border font-bold"
+        style={{ borderColor: "var(--crimson)", color: "var(--down)" }}>VOID · NO SETTLEMENT</span>
+    );
+  }
   return (
     <span className="text-[10px] px-1.5 py-0.5 rounded border font-bold"
       style={{ borderColor: "var(--border)", color: "var(--dim)" }}>PENDING</span>
@@ -53,7 +59,9 @@ function SettlementProof({ r }: { r: Row }) {
         <span className="font-bold tracking-[0.14em]">SETTLEMENT PROOF · </span>
         {r.status === "missed"
           ? "No minute-5 call was locked, so this window has no call, trade, or settlement proof. It is excluded from the record."
-          : "Pending — Kalshi has not finalized this market yet. Proof and final P&L appear after settlement."}
+          : r.status === "void"
+            ? "The market was void or cancelled and has no settlement result. This row is excluded from the record and audit checks."
+            : "Pending — Kalshi has not finalized this market yet. Proof and final P&L appear after settlement."}
       </p>
     );
   }
@@ -131,6 +139,14 @@ function SettlementProof({ r }: { r: Row }) {
 }
 
 function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
+  if (r.status === "void") {
+    return (
+      <div className="mt-3">
+        <h4 className="text-[10px] tracking-[0.18em] text-[var(--dim)] font-bold">AUDIT CHECKS</h4>
+        <p className="text-xs leading-snug mt-1 text-[var(--dim)]">— Void or cancelled market — excluded from the record and audit checks.</p>
+      </div>
+    );
+  }
   const items: { label: string; state: "pass" | "fail" | "none"; note?: string }[] = [
     { label: "Card values = recorded row", state: a.cardMatchesRow == null ? "none" : a.cardMatchesRow ? "pass" : "fail", note: a.cardMatchesRow == null ? "No call card for a missed window" : undefined },
     r.trade
@@ -170,14 +186,17 @@ function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
 
 function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary; expanded: boolean; onToggle: () => void }) {
   const resultColor = r.result === "UP" ? "var(--up)" : "var(--down)";
-  const checkText = !a.cardApplicable
-    ? "no call card — missed window"
-    : a.ok
-      ? a.cardMatchesRow ? "✓ CARD = ROW · CHECKS PASS" : "✓ CHECKS PASS"
-      : `⚠ ${a.mismatches} CHECK${a.mismatches === 1 ? "" : "S"} FAIL`;
+  const checkText = r.status === "void"
+    ? "void — excluded from checks"
+    : !a.cardApplicable
+      ? "no call card — missed window"
+      : a.ok
+        ? a.cardMatchesRow ? "✓ CARD = ROW · CHECKS PASS" : "✓ CHECKS PASS"
+        : `⚠ ${a.mismatches} CHECK${a.mismatches === 1 ? "" : "S"} FAIL`;
   const checkColor = !a.cardApplicable ? "var(--dim)" : a.ok ? "var(--up)" : "var(--down)";
-  const proofText = r.status !== "graded" ? "Proof: pending settlement"
-    : a.proofCaptured ? "Proof: raw Kalshi snapshot" : "Proof: legacy row from stored fields";
+  const proofText = r.status === "void" ? "Proof: none (market void)"
+    : r.status !== "graded" ? "Proof: pending settlement"
+      : a.proofCaptured ? "Proof: raw Kalshi snapshot" : "Proof: legacy row from stored fields";
 
   return (
     <article className="border-b border-[var(--border)]" aria-label={`Audit window ${r.ticker}`}>
@@ -195,17 +214,21 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
           <span className="ml-auto text-[10px] font-bold" style={{ color: checkColor }}>{checkText}</span>
         </div>
         <p className="text-xs text-[var(--dim)] mt-0.5 leading-snug">
-          {r.status === "missed" ? "No minute-5 lock — excluded from record" : (
+          {r.status === "missed" ? "No minute-5 lock — excluded from record" : r.status === "void" ? (
+            <>
+              call {dirText(r.direction)} {pct(r.probDir)} · ask {cents(r.askDir)} · edge {pts(r.edge)} · market void or cancelled — excluded from record
+            </>
+          ) : (
             <>
               call {dirText(r.direction)} {pct(r.probDir)} · flip {pct(r.flipRisk)} · ask {cents(r.askDir)} · edge {pts(r.edge)}
               {" · "}{r.trade
-                ? `✓ $5 paper · ${r.contracts?.toFixed(2) ?? "—"} contracts · fee ${money(r.fee)} · entry cost ${money(r.cost)} · ${fmtPnl(r.pnl)}`
-                : "✕ NO TRADE"}
+                ? `${r.fillStatus === "PARTIAL" ? `✓ partial $${r.stake.toFixed(2)} paper` : "✓ $5 paper"} · ${r.contracts?.toFixed(2) ?? "—"} contracts · fee ${money(r.fee)} · entry cost ${money(r.cost)}${r.fillStatus ? ` · fill ${r.fillStatus}` : ""} · ${fmtPnl(r.pnl)}`
+                : r.fillStatus === "THIN" ? "✕ NO TRADE · thin book" : "✕ NO TRADE"}
             </>
           )}
         </p>
         <p className="text-[11px] text-[var(--dim)] mt-0.5">
-          {r.status === "missed" ? "Proof: none (no lock)" : proofText}
+          {r.status === "missed" ? "Proof: none (no lock)" : r.status === "void" ? "Proof: none (market void)" : proofText}
           {" · "}<span style={{ color: "var(--accent)" }}>{expanded ? "Hide proof & checks ▴" : "Show proof & checks ▾"}</span>
         </p>
       </button>
@@ -344,7 +367,7 @@ export function AuditPanel() {
               {" "}· settlement <strong style={{ color: a.settlementMismatches ? "var(--down)" : "var(--up)" }}>{a.settlementMismatches}</strong>.
             </p>
             <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
-              History: {a.total} windows · {a.graded} graded · {a.pending} pending · {a.missed} missed.
+              History: {a.total} windows · {a.graded} graded · {a.pending} pending · {a.missed} missed · {a.void} void.
               Proof: <strong style={{ color: "var(--accent)" }}>{a.proofCaptured}</strong> raw Kalshi snapshots ·
               {" "}<strong style={{ color: a.proofLegacy ? "var(--accent)" : "var(--dim)" }}>{a.proofLegacy}</strong> legacy rows from stored fields.
             </p>
@@ -374,6 +397,7 @@ export function AuditPanel() {
             <option value="graded">Graded</option>
             <option value="pending">Pending</option>
             <option value="missed">Missed</option>
+            <option value="void">Void</option>
           </select>
         </label>
         <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">

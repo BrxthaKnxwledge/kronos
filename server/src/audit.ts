@@ -35,6 +35,7 @@ export type AuditSummary = {
   pending: number;
   graded: number;
   missed: number;
+  void: number;
   failed: AuditFailure[];
 };
 
@@ -138,7 +139,7 @@ export function proofSourceLabel(r: Pick<AuditRowInput, "status" | "settlementRe
 }
 
 function cardFailuresOf(r: AuditRowInput): string[] {
-  if (r.status === "missed") return [];
+  if (r.status === "missed" || r.status === "void") return [];
   const f: string[] = [];
   const dirOk = r.direction === "UP" || r.direction === "DOWN";
   if (!dirOk) f.push("Call direction is missing");
@@ -175,7 +176,10 @@ function lockFailuresOf(r: AuditRowInput): string[] {
   const computed = r.contracts != null && r.askDir != null && r.fee != null ? r.contracts * r.askDir + r.fee : null;
   if (!sameCents(computed, cost)) f.push("Entry cost does not equal contracts × ask + fee");
   if (!sameCents(r.entryCost ?? r.cost, r.cost)) f.push("Ledger cost does not equal stored entry cost");
-  if (cost == null || roundCents(cost) > 500 || r.stake !== 5) f.push("Entry cost or stake is outside the $5 rule");
+  // A full $5 paper trade has stake 5.00; a partial fill keeps the real
+  // entry cost as its stake (<= $5.00). Both pass when cost matches stake.
+  const stakeOk = r.stake === 5 || (r.stake > 0 && r.stake <= 5 && sameCents(r.stake, cost));
+  if (cost == null || roundCents(cost) > 500 || !stakeOk) f.push("Entry cost or stake is outside the $5 rule");
   return f;
 }
 
@@ -214,7 +218,7 @@ function settlementFailuresOf(r: AuditRowInput): string[] {
 }
 
 export function auditRow(r: AuditRowInput): AuditRowSummary {
-  const cardApplicable = r.status !== "missed";
+  const cardApplicable = r.status !== "missed" && r.status !== "void";
   const cardFailures = cardFailuresOf(r);
   const lockFailures = lockFailuresOf(r);
   const settlementFailures = settlementFailuresOf(r);
@@ -252,6 +256,7 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
   let pending = 0;
   let graded = 0;
   let missed = 0;
+  let voided = 0;
   const failed: AuditFailure[] = [];
 
   for (const r of rows) {
@@ -259,9 +264,10 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
     if (r.status === "pending") pending++;
     if (r.status === "graded") graded++;
     if (r.status === "missed") missed++;
+    if (r.status === "void") voided++;
     if (a.proofCaptured) proofCaptured++;
     if (r.status === "graded" && !a.proofCaptured) proofLegacy++;
-    if (r.status === "missed") continue;
+    if (r.status === "missed" || r.status === "void") continue;
     checked++;
     if (a.ok) matched++;
     cardMismatches += a.cardFailures.length;
@@ -286,6 +292,7 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
     pending,
     graded,
     missed,
+    void: voided,
     failed: failed.slice(0, 25),
   };
 }

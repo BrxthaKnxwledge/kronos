@@ -6,10 +6,12 @@
   "scripts": {
     "typecheck": "bun x tsc --noEmit -p client/tsconfig.json && bun x tsc --noEmit -p server/tsconfig.json",
     "test": "bun test",
+    "test:browser": "bun ./scripts/browser-smoke.ts",
     "build": "bun run build:server && bun run build:client",
-    "build:server": "cd server && bun build ./src/actions.ts --target=bun --outfile=./dist/actions.js && bun build ./src/standalone.ts --target=bun --outfile=./dist/standalone.js",
+    "build:server": "cd server && bun build ./src/actions.ts --target=bun --outfile=./dist/actions.js && bun build ./src/standalone.ts --target=bun --outfile=./dist/standalone.js && bun build ./src/restore.ts --target=bun --outfile=./dist/restore.js",
     "build:client": "bun ./client/build.mjs",
-    "start": "bun ./server/src/standalone.ts"
+    "start": "bun ./server/src/standalone.ts",
+    "restore": "bun ./server/src/restore.ts"
   },
   "dependencies": {
     "@hatch/space-sdk": "github:kenn/hatch-space-sdk#f1fe784982aa40e83fbf65d761b8ebb4475e43ba",
@@ -25,6 +27,7 @@
     "@types/bun": "1.4.2",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
+    "playwright": "1.66.1",
     "tailwindcss": "4.1.13",
     "tailwindcss-safe-area": "1.3.0",
     "typescript": "5.6.3"
