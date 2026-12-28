@@ -201,6 +201,7 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
   const proofText = r.status === "void" ? "Proof: none (market void)"
     : r.status !== "graded" ? "Proof: pending settlement"
       : a.proofCaptured ? "Proof: raw Kalshi snapshot" : "Proof: legacy row from stored fields";
+  const overGraceMs = r.lockDelayMs != null ? r.lockDelayMs - MINUTE_5_FETCH_GRACE_MS : null;
 
   return (
     <article className="border-b border-[var(--border)]" aria-label={`Audit window ${r.ticker}`}>
@@ -232,8 +233,16 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
           )}
         </p>
         {(r.fetchMs != null || r.lockDelayMs != null) && (
-          <p className="text-[11px] text-[var(--dim)] mt-0.5">
-            TIMING · fetch {fmtTiming(r.fetchMs)} · lock delay {fmtTiming(r.lockDelayMs)} from minute 5 · grace {fmtTiming(MINUTE_5_FETCH_GRACE_MS)}
+          <p className="text-[11px] text-[var(--dim)] mt-0.5 leading-snug">
+            TIMING · <span className="whitespace-nowrap">fetch {fmtTiming(r.fetchMs)}</span> ·{" "}
+            <span className="whitespace-nowrap">lock delay {fmtTiming(r.lockDelayMs)} from minute 5</span> ·{" "}
+            <span className="whitespace-nowrap">grace {fmtTiming(MINUTE_5_FETCH_GRACE_MS)}</span>
+            {overGraceMs != null && (
+              <> · <span className="whitespace-nowrap font-semibold"
+                style={{ color: overGraceMs > 0 ? "var(--down)" : "var(--up)" }}>
+                {overGraceMs > 0 ? `⚠ over grace by ${fmtTiming(overGraceMs)}` : "✓ within grace"}
+              </span></>
+            )}
           </p>
         )}
         <p className="text-[11px] text-[var(--dim)] mt-0.5">
