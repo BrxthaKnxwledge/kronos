@@ -3,17 +3,19 @@
 // and the checks read the same fields. Checks run on the client from the
 // returned row, so they add no payload to getState.
 
-export type AuditGroup = "card" | "lock" | "settlement";
+export type AuditGroup = "card" | "lock" | "inputs" | "settlement";
 
 export type AuditRowSummary = {
   cardApplicable: boolean;
   cardMatchesRow: boolean | null;
   lockOk: boolean | null;
+  inputOk: boolean | null;
   settlementOk: boolean | null;
   proofCaptured: boolean;
   ok: boolean;
   cardFailures: string[];
   lockFailures: string[];
+  inputFailures: string[];
   settlementFailures: string[];
   failures: string[];
   mismatches: number;
@@ -29,6 +31,7 @@ export type AuditSummary = {
   allMatch: boolean;
   cardMismatches: number;
   lockMismatches: number;
+  inputMismatches: number;
   settlementMismatches: number;
   proofCaptured: number;
   proofLegacy: number;
@@ -37,6 +40,21 @@ export type AuditSummary = {
   missed: number;
   void: number;
   failed: AuditFailure[];
+};
+
+export type AuditPointInTime = {
+  version: number;
+  lockedAt: string | null;
+  ok: boolean;
+  checked: number;
+  afterLock: number[];
+  latestTimestamp: string | null;
+};
+
+export type AuditFactorInput = {
+  rank: number;
+  timestamp: string;
+  fingerprint: string;
 };
 
 export type AuditRowInput = {
@@ -67,6 +85,8 @@ export type AuditRowInput = {
   settlementValue: number | null;
   settlementStatus: string | null;
   settlementTs: string | null;
+  pointInTime?: AuditPointInTime | null;
+  factorInputs?: AuditFactorInput[] | null;
 };
 
 export type RecordedCard = {
@@ -183,6 +203,35 @@ function lockFailuresOf(r: AuditRowInput): string[] {
   return f;
 }
 
+function inputFailuresOf(r: AuditRowInput): string[] {
+  if (r.status === "missed" || r.status === "void") return [];
+  const receipt = r.pointInTime ?? null;
+  if (!receipt) return [];
+  const f: string[] = [];
+  const lockMs = r.lockedAt ? Date.parse(r.lockedAt) : NaN;
+  const isAfter = (timestamp: string | null | undefined): boolean => {
+    if (!timestamp) return false;
+    const ms = Date.parse(timestamp);
+    return Number.isFinite(ms) && Number.isFinite(lockMs) && ms > lockMs;
+  };
+  const afterRanks = new Set<number>(receipt.afterLock ?? []);
+  for (const input of r.factorInputs ?? []) {
+    if (isAfter(input.timestamp)) afterRanks.add(input.rank);
+  }
+  if (isAfter(receipt.latestTimestamp) && afterRanks.size === 0) {
+    f.push("Latest factor input timestamp is after the lock time");
+  }
+  if (afterRanks.size > 0) {
+    const ranks = [...afterRanks].sort((a, b) => a - b).join(", ");
+    f.push(`Factor input is after the lock time (rank ${ranks})`);
+  }
+  if (!receipt.ok && afterRanks.size === 0) f.push("Point-in-time input check failed");
+  if (receipt.lockedAt != null && r.lockedAt != null && receipt.lockedAt !== r.lockedAt) {
+    f.push("Input receipt lock time does not match row lockedAt");
+  }
+  return f;
+}
+
 function settlementFailuresOf(r: AuditRowInput): string[] {
   if (r.status !== "graded") return [];
   const f: string[] = [];
@@ -221,24 +270,29 @@ export function auditRow(r: AuditRowInput): AuditRowSummary {
   const cardApplicable = r.status !== "missed" && r.status !== "void";
   const cardFailures = cardFailuresOf(r);
   const lockFailures = lockFailuresOf(r);
+  const inputFailures = inputFailuresOf(r);
   const settlementFailures = settlementFailuresOf(r);
   const cardMatchesRow = cardApplicable ? cardFailures.length === 0 : null;
   const lockOk = r.trade ? lockFailures.length === 0 : lockFailures.length ? false : null;
+  const inputOk = cardApplicable && r.pointInTime ? inputFailures.length === 0 : null;
   const settlementOk = r.status === "graded" ? settlementFailures.length === 0 : null;
   const failures = [
     ...cardFailures.map((m) => `Card: ${m}`),
     ...lockFailures.map((m) => `Lock: ${m}`),
+    ...inputFailures.map((m) => `Inputs: ${m}`),
     ...settlementFailures.map((m) => `Settlement: ${m}`),
   ];
   return {
     cardApplicable,
     cardMatchesRow,
     lockOk,
+    inputOk,
     settlementOk,
     proofCaptured: isProofCaptured(r),
     ok: failures.length === 0,
     cardFailures,
     lockFailures,
+    inputFailures,
     settlementFailures,
     failures,
     mismatches: failures.length,
@@ -248,6 +302,7 @@ export function auditRow(r: AuditRowInput): AuditRowSummary {
 export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
   let cardMismatches = 0;
   let lockMismatches = 0;
+  let inputMismatches = 0;
   let settlementMismatches = 0;
   let matched = 0;
   let checked = 0;
@@ -272,8 +327,9 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
     if (a.ok) matched++;
     cardMismatches += a.cardFailures.length;
     lockMismatches += a.lockFailures.length;
+    inputMismatches += a.inputFailures.length;
     settlementMismatches += a.settlementFailures.length;
-    for (const [group, list] of [["card", a.cardFailures], ["lock", a.lockFailures], ["settlement", a.settlementFailures]] as const) {
+    for (const [group, list] of [["card", a.cardFailures], ["lock", a.lockFailures], ["inputs", a.inputFailures], ["settlement", a.settlementFailures]] as const) {
       for (const message of list) failed.push({ ticker: r.ticker, group, message });
     }
   }
@@ -286,6 +342,7 @@ export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
     allMatch: failed.length === 0,
     cardMismatches,
     lockMismatches,
+    inputMismatches,
     settlementMismatches,
     proofCaptured,
     proofLegacy,

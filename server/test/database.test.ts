@@ -68,6 +68,7 @@ describe("SQLite migrations", () => {
         "locked_at", "entry_cost", "quiet", "uncapped_prob_dir", "brain_version",
         "extreme_json", "settlement_result_raw", "settlement_value",
         "settlement_status", "settlement_ts", "fill_status", "fill_ask_depth", "fill_planned_contracts",
+        "factor_inputs_json",
       ]));
       expect(await columnNames("push_subscriptions")).toEqual(expect.arrayContaining([
         "minute5", "flip", "quiet", "trade_settled", "feed_health",
@@ -84,7 +85,7 @@ describe("SQLite migrations", () => {
       ]));
 
       const migrationsResult = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsResult.rows[0]?.n)).toBe(14);
+      expect(Number(migrationsResult.rows[0]?.n)).toBe(15);
 
       await opened.db.insert(schema.windows).values({
         ticker: "KXBTC15M-PERSIST-00",
@@ -99,7 +100,7 @@ describe("SQLite migrations", () => {
       const rows = await opened.db.select().from(schema.windows);
       expect(rows.map((r) => r.ticker)).toEqual(["KXBTC15M-PERSIST-00"]);
       const migrationsAgain = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsAgain.rows[0]?.n)).toBe(14);
+      expect(Number(migrationsAgain.rows[0]?.n)).toBe(15);
     } finally {
       try { opened.client.close(); } catch { /* already closed */ }
       await rm(tempDir, { recursive: true, force: true });
@@ -229,7 +230,7 @@ describe("database-backed actions", () => {
       expect(first.rows[1].pnl).toBe(-5);
       expect(first.summary).toEqual({
         total: 4, checked: 3, matched: 3, mismatches: 0, allMatch: true,
-        cardMismatches: 0, lockMismatches: 0, settlementMismatches: 0,
+        cardMismatches: 0, lockMismatches: 0, inputMismatches: 0, settlementMismatches: 0,
         proofCaptured: 2, proofLegacy: 0, pending: 1, graded: 2, missed: 1, void: 0, failed: [],
       });
       expect(first.filtered).toEqual({ right: 1, wrong: 1, trades: 2, pnl: -2 });
@@ -241,6 +242,7 @@ describe("database-backed actions", () => {
       expect(second.rows[0].lockReceipt).toEqual({
         lockedAt: new Date(winClose.getTime() - 10 * minute).toISOString(),
         entryAsk: 0.55, contracts: 8, fee: 0.13, cost: 4.53, brainVersion: "kronos29",
+        pointInTime: null,
       });
 
       const filtered = await callAction(app, "getHistory", {
@@ -342,6 +344,16 @@ describe("database-backed actions", () => {
       expect(row.recordMinute).toBeGreaterThanOrEqual(5);
       expect(row.recordMinute).toBeLessThanOrEqual(6.5);
       expect(row.late).toBe(0);
+      expect(row.factorInputsJson).not.toBeNull();
+      const inputReceipt = JSON.parse(row.factorInputsJson!) as {
+        ok: boolean; checked: number; afterLock: number[];
+        factors: Array<{ rank: number; timestamp: string; fingerprint: string }>;
+      };
+      expect(inputReceipt.ok).toBe(true);
+      expect(inputReceipt.checked).toBe(29);
+      expect(inputReceipt.afterLock).toEqual([]);
+      expect(inputReceipt.factors).toHaveLength(29);
+      expect(inputReceipt.factors.every((f) => typeof f.timestamp === "string" && /^[0-9a-f]{64}$/.test(f.fingerprint))).toBe(true);
       expect(row.closeTime.getTime()).toBe(closeTime.getTime());
       if (row.trade === 1) {
         expect(row.stake).toBe(5);

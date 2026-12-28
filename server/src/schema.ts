@@ -29,6 +29,10 @@ export const windows = sqliteTable("windows", {
   recordMinute: real("record_minute"),
   late: integer("late").notNull().default(0),
   factorsJson: text("factors_json"),
+  // Point-in-time input receipt (migration 0015): per-factor newest input
+  // timestamp and SHA-256 input fingerprint captured at the minute-5 lock.
+  // Null on old rows; history is never backfilled or rewritten.
+  factorInputsJson: text("factor_inputs_json"),
   // Recorded-call Quiet Zone state + uncapped read at minute-5 recording
   // (migration 0009). Nullable: rows recorded before the column exist fall
   // back to the quiet shadow log for display only — never backfilled.

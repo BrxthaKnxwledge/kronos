@@ -152,6 +152,9 @@ function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
     r.trade
       ? { label: "Lock receipt = contracts × ask + fee, cost ≤ $5", state: a.lockOk ? "pass" : "fail" }
       : { label: "Lock receipt", state: a.lockOk === false ? "fail" : "none", note: a.lockOk === false ? undefined : r.status === "missed" ? "No lock" : "No $5 trade" },
+    r.pointInTime
+      ? { label: "Point-in-time inputs = timestamps not after lock", state: a.inputOk ? "pass" : "fail" }
+      : { label: "Point-in-time inputs", state: "none", note: r.status === "missed" ? "No lock" : "Legacy row · no input receipt" },
     r.status === "graded"
       ? { label: "Settlement math = official result and P&L formula", state: a.settlementOk ? "pass" : "fail" }
       : { label: "Settlement math", state: "none", note: r.status === "pending" ? "Runs when Kalshi finalizes" : "No lock, no settlement" },
@@ -361,9 +364,10 @@ export function AuditPanel() {
         {a ? (
           <>
             <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
-              After a window locks, the call card reads its recorded row. This check compares card values, lock receipt, and
-              settlement math to the stored row. Mismatches: card <strong style={{ color: a.cardMismatches ? "var(--down)" : "var(--up)" }}>{a.cardMismatches}</strong>
+              After a window locks, the call card reads its recorded row. This check compares card values, lock receipt,
+              point-in-time inputs, and settlement math to the stored row. Mismatches: card <strong style={{ color: a.cardMismatches ? "var(--down)" : "var(--up)" }}>{a.cardMismatches}</strong>
               {" "}· lock receipt <strong style={{ color: a.lockMismatches ? "var(--down)" : "var(--up)" }}>{a.lockMismatches}</strong>
+              {" "}· inputs <strong style={{ color: a.inputMismatches ? "var(--down)" : "var(--up)" }}>{a.inputMismatches}</strong>
               {" "}· settlement <strong style={{ color: a.settlementMismatches ? "var(--down)" : "var(--up)" }}>{a.settlementMismatches}</strong>.
             </p>
             <p className="text-xs text-[var(--dim)] mt-1 leading-snug">

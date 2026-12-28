@@ -7,6 +7,10 @@ export const CALIBRATION_MIN_SAMPLE = 20;
 export const HEAD_TO_HEAD_INTERIM = 100;
 export const HEAD_TO_HEAD_PRIMARY = 200;
 export const HIGH_WEIGHT_PCT = 2.0;
+export const EDGE_MIN_SAMPLE = 20;
+export const EDGE_POWER_PCT = 80;
+const Z_95 = 1.96;
+const Z_POWER = 0.8416212335729143;
 
 export const CALIBRATION_BANDS = [
   { label: "50–60%", lowPct: 50, highPct: 60 },
@@ -53,9 +57,34 @@ export type HeadToHead = {
   checkpoint: "not enough data" | "interim" | "primary";
 };
 
+export type EdgeVerdict = "ahead" | "behind" | "not clear yet" | "low n";
+
+export type EdgeBaselineResult = {
+  key: "market" | "always_up" | "coin_flip" | "momentum";
+  name: string;
+  description: string;
+  n: number;
+  accuracyPct: number | null;
+  gapPct: number | null;
+  ciLowPct: number | null;
+  ciHighPct: number | null;
+  requiredN: number | null;
+  verdict: EdgeVerdict;
+};
+
+export type EdgeConfidence = {
+  n: number;
+  kronosAccuracyPct: number | null;
+  minSample: number;
+  powerPct: number;
+  baselines: EdgeBaselineResult[];
+  note: string;
+};
+
 export type EvidenceSummary = {
   calibration: CalibrationBand[];
   headToHead: HeadToHead;
+  edgeConfidence: EdgeConfidence;
   factors: FactorScore[];
   totalGraded: number;
   excludedRetired: number;
@@ -73,6 +102,8 @@ export type EvidenceRow = {
   result: string | null;
   factorsJson: string | null;
   brainVersion?: string | null;
+  spot?: number | null;
+  floorStrike?: number | null;
 };
 
 export type RadarEvidenceRow = {
@@ -153,6 +184,127 @@ export function buildHeadToHead(radarRows: RadarEvidenceRow[], extremeTickers: R
     marketBrier: market,
     brainMinusMarket: brain != null && market != null ? round3(brain - market) : null,
     checkpoint: n >= HEAD_TO_HEAD_PRIMARY ? "primary" : n >= HEAD_TO_HEAD_INTERIM ? "interim" : "not enough data",
+  };
+}
+
+function edgeVerdict(n: number, ciLowPct: number | null, ciHighPct: number | null): EdgeVerdict {
+  if (n < EDGE_MIN_SAMPLE) return "low n";
+  if (ciLowPct != null && ciLowPct > 0) return "ahead";
+  if (ciHighPct != null && ciHighPct < 0) return "behind";
+  return "not clear yet";
+}
+
+function requiredPairedN(n: number, meanD: number, sd: number | null): number | null {
+  if (n < 1 || meanD <= 0) return null;
+  if (sd == null || n < 2) return EDGE_MIN_SAMPLE;
+  const factor = (Z_95 + Z_POWER) ** 2;
+  return Math.max(EDGE_MIN_SAMPLE, Math.ceil(factor * sd * sd / (meanD * meanD)));
+}
+
+function requiredCoinN(n: number, p: number, gap: number): number | null {
+  if (n < 1 || gap <= 0) return null;
+  const factor = (Z_95 + Z_POWER) ** 2;
+  return Math.max(EDGE_MIN_SAMPLE, Math.ceil(factor * p * (1 - p) / (gap * gap)));
+}
+
+/**
+ * Edge confidence against simple baselines on identical paired windows.
+ * Hit = the recorded call equals the official result. Kronos uses its stored
+ * minute-5 direction; market favorite uses the side above 50% in the stored
+ * minute-5 market mid; always UP picks UP; momentum picks spot vs floor strike
+ * at lock; coin flip uses the 50% expected hit rate of a fair coin.
+ */
+export function buildEdgeConfidence(rows: EvidenceRow[], radarRows: RadarEvidenceRow[]): EdgeConfidence {
+  const radarByTicker = new Map<string, RadarEvidenceRow>();
+  for (const r of radarRows) if (!radarByTicker.has(r.ticker)) radarByTicker.set(r.ticker, r);
+
+  type Paired = { k: boolean; market: boolean; alwaysUp: boolean; momentum: boolean };
+  const paired: Paired[] = [];
+  for (const row of rows) {
+    if (row.status !== "graded" || row.brainVersion === "extreme-v2") continue;
+    if ((row.result !== "UP" && row.result !== "DOWN") || (row.direction !== "UP" && row.direction !== "DOWN")) continue;
+    const radar = radarByTicker.get(row.ticker);
+    if (!radar || radar.loggedMinute > 6.5) continue;
+    const mid = radar.marketMidUp;
+    if (mid == null || !Number.isFinite(mid) || mid <= 0 || mid >= 100 || mid === 50) continue;
+    const spot = row.spot;
+    const strike = row.floorStrike;
+    if (spot == null || strike == null || !Number.isFinite(spot) || !Number.isFinite(strike)
+      || spot <= 0 || strike <= 0 || spot === strike) continue;
+    const resultUp = row.result === "UP";
+    paired.push({
+      k: (row.direction === "UP") === resultUp,
+      market: (mid > 50) === resultUp,
+      alwaysUp: resultUp,
+      momentum: (spot > strike) === resultUp,
+    });
+  }
+
+  const n = paired.length;
+  const kronosHits = paired.filter((p) => p.k).length;
+  const kronosAccuracyPct = n ? round1((kronosHits / n) * 100) : null;
+
+  const pairedBaseline = (
+    key: "market" | "always_up" | "momentum",
+    name: string,
+    description: string,
+    hit: (p: Paired) => boolean,
+  ): EdgeBaselineResult => {
+    const hits = paired.filter(hit).length;
+    const diffs = paired.map((p) => (p.k ? 1 : 0) - (hit(p) ? 1 : 0));
+    const meanD = n ? diffs.reduce((a, d) => a + d, 0) / n : null;
+    let sd: number | null = null;
+    let ciLowPct: number | null = null;
+    let ciHighPct: number | null = null;
+    let requiredN: number | null = null;
+    if (meanD != null && n >= 2) {
+      sd = Math.sqrt(diffs.reduce((a, d) => a + (d - meanD) ** 2, 0) / (n - 1));
+      const margin = Z_95 * sd / Math.sqrt(n);
+      ciLowPct = round1(clamp01((meanD - margin + 1) / 2) * 200 - 100);
+      ciHighPct = round1(clamp01((meanD + margin + 1) / 2) * 200 - 100);
+      requiredN = requiredPairedN(n, meanD, sd);
+    } else if (meanD != null && n === 1) {
+      requiredN = requiredPairedN(n, meanD, null);
+    }
+    return {
+      key, name, description, n,
+      accuracyPct: n ? round1((hits / n) * 100) : null,
+      gapPct: meanD == null ? null : round1(meanD * 100),
+      ciLowPct, ciHighPct, requiredN,
+      verdict: edgeVerdict(n, ciLowPct, ciHighPct),
+    };
+  };
+
+  const coinFlip = (): EdgeBaselineResult => {
+    const ci = n ? wilsonInterval(kronosHits, n) : null;
+    const gap = n ? kronosHits / n - 0.5 : null;
+    const ciLowPct = ci ? round1(Math.max(-100, ci[0] - 50)) : null;
+    const ciHighPct = ci ? round1(Math.min(100, ci[1] - 50)) : null;
+    return {
+      key: "coin_flip",
+      name: "Coin flip",
+      description: "Fair coin expected hit rate: 50%.",
+      n,
+      accuracyPct: n ? 50 : null,
+      gapPct: gap == null ? null : round1(gap * 100),
+      ciLowPct, ciHighPct,
+      requiredN: n && gap != null ? requiredCoinN(n, kronosHits / n, gap) : null,
+      verdict: edgeVerdict(n, ciLowPct, ciHighPct),
+    };
+  };
+
+  return {
+    n,
+    kronosAccuracyPct,
+    minSample: EDGE_MIN_SAMPLE,
+    powerPct: EDGE_POWER_PCT,
+    baselines: [
+      pairedBaseline("market", "Market favorite", "Picks the side above 50% in the minute-5 market quote.", (p) => p.market),
+      pairedBaseline("always_up", "Always UP", "Picks UP in every window.", (p) => p.alwaysUp),
+      coinFlip(),
+      pairedBaseline("momentum", "Momentum", "Picks the first 5 minutes: lock spot vs floor strike.", (p) => p.momentum),
+    ],
+    note: "Same paired graded 29-factor windows for every row: minute-5 market quote, lock spot, and floor strike; retired extreme-v2, 50–50 market quotes, flat momentum, and rows with missing data are skipped. Kronos hit = recorded direction equals the official result. Gap = Kronos hit rate minus baseline hit rate. The 95% range is a paired normal interval for win/loss baselines and the Wilson interval of Kronos accuracy minus 50% for coin flip. A verdict needs at least 20 paired windows and a range that excludes 0. Required N is the total paired windows for 80% power at the edge seen now (minimum 20); no N shows when the edge is zero or negative.",
   };
 }
 
@@ -242,11 +394,13 @@ export function buildEvidence(rows: EvidenceRow[], radarRows: RadarEvidenceRow[]
   const extremeTickers = new Set(rows.filter((r) => r.brainVersion === "extreme-v2").map((r) => r.ticker));
   const calibration = buildCalibration(rows);
   const head = buildHeadToHead(radarRows, extremeTickers);
+  const edgeConfidence = buildEdgeConfidence(rows, radarRows);
   const factorBoard = buildFactorScoreboard(rows);
   const excludedRetired = rows.filter((r) => r.status === "graded" && r.brainVersion === "extreme-v2").length;
   return {
     calibration: calibration.bands,
     headToHead: head,
+    edgeConfidence,
     factors: factorBoard.factors,
     totalGraded: factorBoard.totalGraded,
     excludedRetired,

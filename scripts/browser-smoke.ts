@@ -107,6 +107,7 @@ async function main(): Promise<number> {
       ["#kronos-brain", "THE 29 FACTORS"],
       ["#kronos-evidence", "FEED HEALTH · EVIDENCE SCORECARDS"],
       ["#kronos-evidence", "CALIBRATION · UNCERTAINTY SCORECARD"],
+      ["#kronos-evidence", "EDGE CONFIDENCE · VS SIMPLE BASELINES"],
       ["#kronos-evidence", "FACTOR SCOREBOARD"],
       ["#kronos-evidence", "Kalshi open market"],
       ["#kronos-audit", "FULL HISTORY · AUDIT"],

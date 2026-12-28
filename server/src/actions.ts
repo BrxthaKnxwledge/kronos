@@ -36,6 +36,10 @@ import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, ty
 import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
 import { summarizeAudit } from "./audit";
 import { buildEvidence } from "./evidence";
+import {
+  buildFactorInputReceipt, factorInputsOf, pointInTimeSummaryOf,
+  type FactorInputProbe,
+} from "./point-in-time";
 
 // ---------- factor registry (rank, tier, base weight) ----------
 const FACTORS = [
@@ -148,7 +152,7 @@ type Snapshot = {
   at: number;
   market: any | null;
   settled: any[];
-  spots: { name: string; price: number; ageSec: number | null }[];
+  spots: { name: string; price: number; ageSec: number | null; at: number }[];
   spot: number;
   candles: Candle[];
   ethCandles: Candle[];
@@ -262,7 +266,10 @@ async function fetchSnapshot(force = false): Promise<Snapshot> {
   const spots: Snapshot["spots"] = [];
   const pushSpot = (name: string, price: any, tsMs?: number) => {
     const p = Number(price);
-    if (isFinite(p) && p > 0) spots.push({ name, price: p, ageSec: tsMs ? Math.max(0, (now - tsMs) / 1000) : null });
+    if (isFinite(p) && p > 0) {
+      const sourceAt = tsMs != null && Number.isFinite(tsMs) && tsMs > 0 ? tsMs : now;
+      spots.push({ name, price: p, ageSec: tsMs ? Math.max(0, (now - tsMs) / 1000) : null, at: sourceAt });
+    }
   };
   pushSpot("Coinbase", cbTick?.price, cbTick?.time ? new Date(cbTick.time).getTime() : undefined);
   pushSpot("Kraken", krTick?.result?.XXBTZUSD?.c?.[0]);
@@ -385,7 +392,7 @@ async function fetchSnapshot(force = false): Promise<Snapshot> {
 // to UNAVAILABLE weight 0 (or a labeled partial) — never invented. ----------
 type LiqData = {
   fetchedAt: number; longUsd: number; shortUsd: number; count: number;
-  newestAgeMin: number; spanMin: number;
+  newestAt: number | null; newestAgeMin: number; spanMin: number;
 };
 type WhaleData = {
   fetchedAt: number;
@@ -394,8 +401,8 @@ type WhaleData = {
 };
 type NewsData = {
   fetchedAt: number;
-  gdeltTone: number | null; gdeltAgeMin: number | null;
-  rssTone: number | null; rssCount3h: number; rssCountPrior9h: number; rssFeeds: string;
+  gdeltTone: number | null; gdeltAgeMin: number | null; gdeltAt: number | null;
+  rssTone: number | null; rssCount3h: number; rssCountPrior9h: number; rssFeeds: string; rssAt: number | null;
 };
 type SlowData = { liq: LiqData | null; whale: WhaleData | null; news: NewsData | null; fetchedAt: number };
 
@@ -440,6 +447,7 @@ async function fetchLiquidations(now: number): Promise<LiqData | null> {
   }
   return {
     fetchedAt: now, longUsd, shortUsd, count,
+    newestAt: newest || null,
     newestAgeMin: newest ? Math.max(0, (now - newest) / 60_000) : Infinity,
     spanMin: newest && isFinite(oldest) ? (newest - oldest) / 60_000 : 0,
   };
@@ -591,10 +599,12 @@ async function refreshSlow(): Promise<SlowData> {
         fetchedAt: after,
         gdeltTone: gdeltFresh?.tone ?? null,
         gdeltAgeMin: gdeltFresh ? (after - gdeltFresh.at) / 60_000 : null,
+        gdeltAt: gdeltFresh?.at ?? null,
         rssTone: rssLeg?.data?.tone ?? null,
         rssCount3h: rssLeg?.data?.count3h ?? 0,
         rssCountPrior9h: rssLeg?.data?.countPrior9h ?? 0,
         rssFeeds: rssLeg?.data?.feeds ?? "",
+        rssAt: rssLeg?.at ?? null,
       }
     : null;
   slowCache = { liq: liqLeg?.data ?? null, whale, news, fetchedAt: after };
@@ -644,6 +654,7 @@ export const BRAIN_VERSION = "kronos29";
 export const BRAIN_VERSION_LABEL = "29-factor brain";
 type Brain = {
   factors: FactorOut[];
+  inputProbes: FactorInputProbe[];
   version: string; versionLabel: string;
   // probUp/probDir/flipRisk are the DISPLAYED (capped in Quiet Zone) values;
   // uncapped* preserve the raw 29-factor brain output for shadow grading.
@@ -712,9 +723,29 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     : 0;
 
   const raw = new Map<number, { score: number | null; status: string; detail: string }>();
-  const set = (rank: number, score: number | null, status: string, detail: string) =>
+  const inputProbes = new Map<number, FactorInputProbe>();
+  const noteInput = (rank: number, at: number, data: unknown) => {
+    inputProbes.set(rank, { rank, at: Number.isFinite(at) && at > 0 ? at : s.at, data });
+  };
+  const set = (rank: number, score: number | null, status: string, detail: string, input?: { at: number; data: unknown }) => {
     raw.set(rank, { score: score == null ? null : clamp(score), status, detail });
-  const unavail = (rank: number, detail: string) => set(rank, null, "UNAVAILABLE", detail);
+    if (input) noteInput(rank, input.at, input.data);
+  };
+  const unavail = (rank: number, detail: string, input?: { at: number; data: unknown }) =>
+    set(rank, null, "UNAVAILABLE", detail, input);
+  const latestAt = (...times: Array<number | null | undefined>): number => {
+    let max = -Infinity;
+    for (const t of times) if (t != null && Number.isFinite(t) && t > max) max = t;
+    return Number.isFinite(max) ? max : s.at;
+  };
+  const lastCandleAt = (cs: Candle[], lastN = cs.length): number =>
+    latestAt(s.at, ...cs.slice(-Math.max(0, lastN)).map((c) => c.t));
+  const lastTradeAt = (lastN = s.trades.length): number =>
+    latestAt(s.at, ...s.trades.slice(0, Math.max(0, lastN)).map((t) => t.time));
+  const spotAt = latestAt(s.at, ...s.spots.map((x) => x.at));
+  const slowAt = (d: { fetchedAt?: number | null } | null | undefined) => latestAt(s.at, d?.fetchedAt);
+  const spotSamples = s.spots.map((x) => [x.name, x.price, x.at]);
+  const coinbaseTape = s.trades.map((t) => [t.side, t.size, t.price, t.time]);
 
   // 1 Settlement-average path: final-60s average vs strike, vol-scaled.
   // Variance time factor (minutes) of the final-60s average: T - 2/3 for
@@ -724,38 +755,51 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   const zSettle = Math.log(spot / target) / (sigma1m * Math.sqrt(effT));
   const pSettle = phi(zSettle);
   set(1, 2 * pSettle - 1, "LIVE",
-    `Spot ${fmt$(spot)} vs target ${fmt$(target)} (${dist >= 0 ? "+" : ""}${fmt$(dist)}), ${minsLeft.toFixed(1)}m left, σ1m ${(sigma1m * 100).toFixed(3)}% → final-60 avg path ${(pSettle * 100).toFixed(1)}% UP`);
+    `Spot ${fmt$(spot)} vs target ${fmt$(target)} (${dist >= 0 ? "+" : ""}${fmt$(dist)}), ${minsLeft.toFixed(1)}m left, σ1m ${(sigma1m * 100).toFixed(3)}% → final-60 avg path ${(pSettle * 100).toFixed(1)}% UP`, {
+    at: latestAt(s.at, spotAt, lastCandleAt(s.candles, 60)),
+    data: { spot, target, openMs, closeMs, sigma1m, spots: spotSamples, candles: s.candles.slice(-60).map((c) => [c.t, c.close]) },
+  });
 
   // 2 BRTI constituent divergence
+  const brtiInput = { at: spotAt, data: { target, spots: spotSamples } };
   if (s.spots.length >= 3) {
     const devs = s.spots.map((x) => x.price - spot);
     const spread = Math.max(...s.spots.map((x) => x.price)) - Math.min(...s.spots.map((x) => x.price));
     const above = s.spots.filter((x) => x.price >= target).length;
     const score = clamp((above / s.spots.length - 0.5) * 2 * Math.min(1, Math.abs(dist) / Math.max(spread, 1)) + tanh(mean(devs) / 25) * 0.2);
     set(2, score, "LIVE",
-      `${s.spots.map((x) => `${x.name} ${fmt$(x.price)}`).join(" · ")} — spread ${fmt$(spread)}, ${above}/${s.spots.length} constituents ≥ target`);
-  } else unavail(2, "Fewer than 3 constituent feeds live");
+      `${s.spots.map((x) => `${x.name} ${fmt$(x.price)}`).join(" · ")} — spread ${fmt$(spread)}, ${above}/${s.spots.length} constituents ≥ target`, brtiInput);
+  } else unavail(2, "Fewer than 3 constituent feeds live", brtiInput);
 
   // 3 Cross-exchange lead-lag: Coinbase vs Kraken 1m return timing
   const krRets = returns(s.krakenCandles);
+  const leadLagInput = {
+    at: latestAt(s.at, lastCandleAt(s.candles, 25), lastCandleAt(s.krakenCandles, 25)),
+    data: {
+      coinbase: s.candles.slice(-25).map((c) => [c.t, c.close]),
+      kraken: s.krakenCandles.slice(-25).map((c) => [c.t, c.close]),
+      sigma1m,
+    },
+  };
   if (rets.length > 20 && krRets.length > 20) {
     const cb5 = mean(rets.slice(-5)), kr5 = mean(krRets.slice(-5));
     const cb1 = rets[rets.length - 1] ?? 0, kr1 = krRets[krRets.length - 1] ?? 0;
     const lead = (cb1 - kr1) + (cb5 - kr5) * 2;
     set(3, tanh(lead / (sigma1m * 2.5)), "LIVE",
-      `Coinbase vs Kraken 1m/5m return gap ${(lead * 10000).toFixed(1)}bp — ${lead >= 0 ? "Coinbase leading up" : "Coinbase leading down / Kraken ahead"}`);
-  } else unavail(3, "Cross-exchange candles unavailable");
+      `Coinbase vs Kraken 1m/5m return gap ${(lead * 10000).toFixed(1)}bp — ${lead >= 0 ? "Coinbase leading up" : "Coinbase leading down / Kraken ahead"}`, leadLagInput);
+  } else unavail(3, "Cross-exchange candles unavailable", leadLagInput);
 
   // 4 Order-book imbalance decay
   let imbalance: number | null = null, bidDepth = 0, askDepth = 0;
+  const bookInput = { at: s.at, data: { spot, book: s.book ? { bids: s.book.bids, asks: s.book.asks } : null, prevImbalance } };
   if (s.book) {
     bidDepth = s.book.bids.filter(([p]) => p > spot - 150).reduce((a, [, q]) => a + q, 0);
     askDepth = s.book.asks.filter(([p]) => p < spot + 150).reduce((a, [, q]) => a + q, 0);
     imbalance = bidDepth + askDepth > 0 ? (bidDepth - askDepth) / (bidDepth + askDepth) : 0;
     const decay = prevImbalance != null ? imbalance - prevImbalance : 0;
     set(4, clamp(imbalance * 1.4 + decay * 1.2), "LIVE",
-      `Coinbase ±$150 depth bid ${bidDepth.toFixed(2)} / ask ${askDepth.toFixed(2)} BTC, imbalance ${(imbalance * 100).toFixed(1)}%${prevImbalance != null ? `, decay Δ ${(decay * 100).toFixed(1)}pts vs prior snapshot` : " (decay arms after next snapshot)"}`);
-  } else unavail(4, "Coinbase book unavailable");
+      `Coinbase ±$150 depth bid ${bidDepth.toFixed(2)} / ask ${askDepth.toFixed(2)} BTC, imbalance ${(imbalance * 100).toFixed(1)}%${prevImbalance != null ? `, decay Δ ${(decay * 100).toFixed(1)}pts vs prior snapshot` : " (decay arms after next snapshot)"}`, bookInput);
+  } else unavail(4, "Coinbase book unavailable", bookInput);
 
   // 5 VPIN / toxicity: signed volume buckets (Coinbase trade side = taker side,
   // cross-checked live against Kraken/OKX taker tape)
@@ -765,11 +809,12 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   }
   const totVol = takerBuyVol + takerSellVol;
   const flowImb = totVol > 0 ? (takerBuyVol - takerSellVol) / totVol : 0;
+  const tapeInput = { at: lastTradeAt(), data: { count: s.trades.length, trades: coinbaseTape } };
   if (s.trades.length >= 50) {
     const vpin = Math.abs(flowImb);
     set(5, clamp(flowImb * (0.6 + vpin)), "LIVE",
-      `VPIN proxy ${vpin.toFixed(2)} over last ${s.trades.length} Coinbase trades; toxic flow ${flowImb >= 0 ? "buy-side" : "sell-side"} ${(Math.abs(flowImb) * 100).toFixed(1)}%`);
-  } else unavail(5, "Trade tape too thin");
+      `VPIN proxy ${vpin.toFixed(2)} over last ${s.trades.length} Coinbase trades; toxic flow ${flowImb >= 0 ? "buy-side" : "sell-side"} ${(Math.abs(flowImb) * 100).toFixed(1)}%`, tapeInput);
+  } else unavail(5, "Trade tape too thin", tapeInput);
 
   // 6 Target-touch + time-to-flip (barrier approximation)
   const barrier = Math.abs(Math.log(spot / target));
@@ -778,9 +823,13 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     : (dist === 0 ? 1 : 0);
   const flipP = dist >= 0 ? 1 - pSettle : pSettle;
   set(6, clamp((dist >= 0 ? 1 : -1) * (1 - touchP) * 0.9 + (2 * pSettle - 1) * 0.4), "LIVE",
-    `P(touch target before close) ${(touchP * 100).toFixed(1)}%, P(final avg flips side) ${(flipP * 100).toFixed(1)}%, ${minsLeft.toFixed(1)}m to flip`);
+    `P(touch target before close) ${(touchP * 100).toFixed(1)}%, P(final avg flips side) ${(flipP * 100).toFixed(1)}%, ${minsLeft.toFixed(1)}m to flip`, {
+    at: latestAt(s.at, spotAt, lastCandleAt(s.candles, 60)),
+    data: { spot, target, minsLeft, sigma1m },
+  });
 
   // 7 Liquidity vacuum / stop-hunt: depth thinness above vs below
+  const vacuumInput = { at: s.at, data: { spot, target, book: s.book ? { bids: s.book.bids, asks: s.book.asks } : null } };
   if (s.book) {
     const depthBand = (lo: number, hi: number, side: [number, number][]) =>
       side.filter(([p]) => p >= lo && p <= hi).reduce((a, [, q]) => a + q, 0);
@@ -789,8 +838,8 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const vacuum = aboveThin + belowThin > 0 ? (belowThin - aboveThin) / (belowThin + aboveThin) : 0;
     const hunt = clamp(-dist / 120) * 0.3; // stops cluster beyond target
     set(7, clamp(vacuum * 1.2 + hunt), "LIVE",
-      `Depth next $100: above ${aboveThin.toFixed(2)} / below ${belowThin.toFixed(2)} BTC — ${vacuum > 0.1 ? "vacuum above, path up is thin" : vacuum < -0.1 ? "vacuum below, path down is thin" : "balanced shelves"}`);
-  } else unavail(7, "Book unavailable for vacuum map");
+      `Depth next $100: above ${aboveThin.toFixed(2)} / below ${belowThin.toFixed(2)} BTC — ${vacuum > 0.1 ? "vacuum above, path up is thin" : vacuum < -0.1 ? "vacuum below, path down is thin" : "balanced shelves"}`, vacuumInput);
+  } else unavail(7, "Book unavailable for vacuum map", vacuumInput);
 
   // 8 Ask replenishment + cancel ratio — snapshot-diff proxy: repeated
   // Coinbase public book snapshots (near-touch depth within $50 of spot).
@@ -803,6 +852,10 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   const spanSec = pts.length >= 2 ? ((pts[pts.length - 1]?.t ?? 0) - (pts[0]?.t ?? 0)) / 1000 : 0;
   const firstPt = pts[0];
   const lastPt = pts[pts.length - 1];
+  const snapDiffInput = {
+    at: latestAt(s.at, ...pts.map((p) => p.t)),
+    data: { points: pts.map((p) => [p.t, p.spot, p.askNear, p.bidNear]) },
+  };
   if (pts.length >= 3 && spanSec >= 50 && firstPt && lastPt) {
     const first = firstPt, last = lastPt;
     const askMin = Math.min(...pts.map((p) => p.askNear));
@@ -820,10 +873,10 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
       0.65 * tanh(askCancel * 2.2) - 0.65 * tanh(askRepl)
       + 0.35 * tanh(bidRepl) - 0.35 * tanh(bidCancel * 2.2),
     ), "LIVE",
-      `Snapshot-diff proxy (Coinbase book, not a true L3 cancel feed): ${pts.length} snapshots over ${(spanSec / 60).toFixed(1)}m; ask depth ≤$50 from spot ${first.askNear.toFixed(2)}→${last.askNear.toFixed(2)} BTC (min ${askMin.toFixed(2)}), cancel proxy ${(askCancel * 100).toFixed(0)}%, replenishment ${(Math.min(askRepl, 9.99) * 100).toFixed(0)}%; bid depth ${first.bidNear.toFixed(2)}→${last.bidNear.toFixed(2)} BTC. Asks pulled = less resistance (+); sellers refilling = resistance (−)`);
+      `Snapshot-diff proxy (Coinbase book, not a true L3 cancel feed): ${pts.length} snapshots over ${(spanSec / 60).toFixed(1)}m; ask depth ≤$50 from spot ${first.askNear.toFixed(2)}→${last.askNear.toFixed(2)} BTC (min ${askMin.toFixed(2)}), cancel proxy ${(askCancel * 100).toFixed(0)}%, replenishment ${(Math.min(askRepl, 9.99) * 100).toFixed(0)}%; bid depth ${first.bidNear.toFixed(2)}→${last.bidNear.toFixed(2)} BTC. Asks pulled = less resistance (+); sellers refilling = resistance (−)`, snapDiffInput);
   } else {
     set(8, null, "UNAVAILABLE",
-      `Snapshot-diff proxy arming: ${pts.length} book snapshot${pts.length === 1 ? "" : "s"} spanning ${spanSec.toFixed(0)}s; needs ≥3 over ≥50s (1-minute capture running). Not a true L3 cancel feed. Weight 0 until armed, never invented.`);
+      `Snapshot-diff proxy arming: ${pts.length} book snapshot${pts.length === 1 ? "" : "s"} spanning ${spanSec.toFixed(0)}s; needs ≥3 over ≥50s (1-minute capture running). Not a true L3 cancel feed. Weight 0 until armed, never invented.`, snapDiffInput);
   }
 
   // 9 Feed latency / stale detector (quality gate, score 0 = pure dilution)
@@ -831,7 +884,10 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   const maxAge = ages.length ? Math.max(...ages) : null;
   const stale = maxAge != null && maxAge > 30;
   set(9, 0, stale ? "STALE" : "LIVE",
-    maxAge != null ? `Freshest constituent ages checked; oldest ${maxAge.toFixed(0)}s${stale ? " — STALE, confidence diluted" : " — feeds fresh"}` : "Constituent timestamps partial; gate neutral");
+    maxAge != null ? `Freshest constituent ages checked; oldest ${maxAge.toFixed(0)}s${stale ? " — STALE, confidence diluted" : " — feeds fresh"}` : "Constituent timestamps partial; gate neutral", {
+    at: spotAt,
+    data: { maxAge, spots: s.spots.map((x) => [x.name, x.price, x.ageSec, x.at]) },
+  });
 
   let hmmChopPct: number | null = null;
   // 10 Regime-switch HMM (3-state Gaussian forward filter on 1m returns)
@@ -854,8 +910,14 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const [pDown = 0, pChop = 0, pUp = 0] = post;
     hmmChopPct = pChop * 100;
     set(10, clamp(pUp - pDown), "LIVE",
-      `HMM posterior — trend-up ${(pUp * 100).toFixed(0)}%, chop ${(pChop * 100).toFixed(0)}%, trend-down ${(pDown * 100).toFixed(0)}%`);
-  } else unavail(10, "Not enough 1m returns for regime filter");
+      `HMM posterior — trend-up ${(pUp * 100).toFixed(0)}%, chop ${(pChop * 100).toFixed(0)}%, trend-down ${(pDown * 100).toFixed(0)}%`, {
+      at: lastCandleAt(s.candles, 92),
+      data: { returns: rets.slice(-90) },
+    });
+  } else unavail(10, "Not enough 1m returns for regime filter", {
+    at: lastCandleAt(s.candles, 62),
+    data: { returns: rets.slice(-60) },
+  });
 
   // 11 Liquidation cascade — OKX public liquidation orders (keyless,
   // BTC-USDT swap only = partial coverage, labeled). Long liquidations are
@@ -864,67 +926,91 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   // stale newest print decays the score. Fetch failure → weight 0.
   const liq = slow?.liq ?? null;
   const liqAgeTxt = liq ? (isFinite(liq.newestAgeMin) ? `${liq.newestAgeMin.toFixed(0)}m ago` : "none in the latest batch") : "";
+  const liqInput = {
+    at: latestAt(s.at, slowAt(liq), liq?.newestAt),
+    data: liq ? {
+      fetchedAt: liq.fetchedAt, longUsd: liq.longUsd, shortUsd: liq.shortUsd, count: liq.count,
+      newestAt: liq.newestAt, newestAgeMin: liq.newestAgeMin, spanMin: liq.spanMin,
+    } : { liquidations: null },
+  };
   if (liq && liq.newestAgeMin > 75) {
     // Batch feed too stale to speak for the last-60m window — weight 0
     // rather than presenting old liquidations as a current cascade.
-    unavail(11, `OKX liquidation feed stale: newest print: ${liqAgeTxt}, outside the last-60m score window. Weight 0 until it refreshes, never invented.`);
+    unavail(11, `OKX liquidation feed stale: newest print: ${liqAgeTxt}, outside the last-60m score window. Weight 0 until it refreshes, never invented.`, liqInput);
   } else if (liq) {
     const total = liq.longUsd + liq.shortUsd;
     const imb = total > 0 ? (liq.shortUsd - liq.longUsd) / total : 0;
     const ageDecay = liq.newestAgeMin > 30 ? 0.7 : 1;
     set(11, clamp(imb * 1.3) * tanh(total / 800_000) * ageDecay, "LIVE",
-      `OKX-only liquidation orders, last 60m (partial coverage, other venues not included): long $${(liq.longUsd / 1000).toFixed(0)}k vs short $${(liq.shortUsd / 1000).toFixed(0)}k liquidated, ${liq.count} orders in window, newest: ${liqAgeTxt} (batch feed, refreshed ~3m). Long liqs = forced selling (−), short liqs = forced buying (+); quiet tape scales toward 0`);
+      `OKX-only liquidation orders, last 60m (partial coverage, other venues not included): long $${(liq.longUsd / 1000).toFixed(0)}k vs short $${(liq.shortUsd / 1000).toFixed(0)}k liquidated, ${liq.count} orders in window, newest: ${liqAgeTxt} (batch feed, refreshed ~3m). Long liqs = forced selling (−), short liqs = forced buying (+); quiet tape scales toward 0`, liqInput);
   } else {
-    unavail(11, "OKX public liquidation-orders fetch failed this refresh. Weight 0, never invented.");
+    unavail(11, "OKX public liquidation-orders fetch failed this refresh. Weight 0, never invented.", liqInput);
   }
 
   // 12 Perp basis divergence
+  const perpInput = { at: latestAt(s.at, spotAt), data: { perp: s.perp, spot } };
   if (s.perp) {
     const basisBps = ((s.perp - spot) / spot) * 10000;
     set(12, clamp(tanh(basisBps / 6) * 0.85), "LIVE",
-      `OKX perp ${fmt$(s.perp)} vs spot median ${fmt$(spot)} — basis ${basisBps >= 0 ? "+" : ""}${basisBps.toFixed(1)}bp`);
-  } else unavail(12, "OKX perp unavailable");
+      `OKX perp ${fmt$(s.perp)} vs spot median ${fmt$(spot)} — basis ${basisBps >= 0 ? "+" : ""}${basisBps.toFixed(1)}bp`, perpInput);
+  } else unavail(12, "OKX perp unavailable", perpInput);
 
   // 13 CVD / footprint / absorption
+  const cvdInput = {
+    at: latestAt(s.at, lastTradeAt(), lastCandleAt(s.candles, 6)),
+    data: { trades: coinbaseTape, candles: s.candles.slice(-6).map((c) => [c.t, c.close]), sigma1m },
+  };
   if (s.trades.length >= 50 && s.candles.length > 6) {
     const pxMove = Math.log(spot / (s.candles[s.candles.length - 6]?.close ?? spot));
     const absorption = Math.abs(flowImb) > 0.25 && Math.abs(pxMove) < sigma1m * 0.7
       ? -Math.sign(flowImb) * 0.45 : 0;
     set(13, clamp(flowImb * 1.1 + absorption + tanh(pxMove / (sigma1m * 2)) * 0.3), "LIVE",
-      `CVD imbalance ${(flowImb * 100).toFixed(1)}% vs 5m price move ${(pxMove * 100).toFixed(3)}%${absorption ? " — absorption: heavy flow, no progress, fade it" : ""}`);
-  } else unavail(13, "Trade tape unavailable");
+      `CVD imbalance ${(flowImb * 100).toFixed(1)}% vs 5m price move ${(pxMove * 100).toFixed(3)}%${absorption ? " — absorption: heavy flow, no progress, fade it" : ""}`, cvdInput);
+  } else unavail(13, "Trade tape unavailable", cvdInput);
 
   let vol5m: number | null = null;
   // 14 Vol term structure + jump risk
+  const volInput = {
+    at: lastCandleAt(s.candles, 62),
+    data: { rets60, rets15: rets.slice(-15), trend15 },
+  };
   if (rets.length >= 60) {
     const v5 = stdev(rets.slice(-5)), v15 = stdev(rets.slice(-15)), v60 = sigma1m;
     vol5m = v5;
     const jump = Math.max(...rets.slice(-15).map(Math.abs)) / Math.max(v60, 1e-6);
     const expansion = v5 / Math.max(v60, 1e-6) - 1;
     set(14, clamp(Math.sign(trend15) * tanh(expansion) * 0.7 + (jump > 3.5 ? -Math.sign(rets[rets.length - 1] ?? 0) * 0.3 : 0)), "LIVE",
-      `Realized vol 5m ${(v5 * 100).toFixed(3)}% / 15m ${(v15 * 100).toFixed(3)}% / 60m ${(v60 * 100).toFixed(3)}% per min; jump ratio ${jump.toFixed(1)}×${jump > 3.5 ? " — jump risk live" : ""}`);
-  } else unavail(14, "Not enough returns for vol term");
+      `Realized vol 5m ${(v5 * 100).toFixed(3)}% / 15m ${(v15 * 100).toFixed(3)}% / 60m ${(v60 * 100).toFixed(3)}% per min; jump ratio ${jump.toFixed(1)}×${jump > 3.5 ? " — jump risk live" : ""}`, volInput);
+  } else unavail(14, "Not enough returns for vol term", volInput);
 
   // 15 Final-minute pressure — arms at T-60s only
+  const finalMinuteInput = {
+    at: latestAt(s.at, lastTradeAt(100)),
+    data: { minsLeft, imbalance, trades: s.trades.slice(0, 100).map((t) => [t.side, t.size, t.time]) },
+  };
   if (minsLeft <= 1.0 && s.book && s.trades.length >= 30) {
     const recent = s.trades.slice(0, 100);
     let b = 0, sl = 0;
     for (const t of recent) { if (t.side === "buy") b += t.size; else sl += t.size; }
     const pImb = b + sl > 0 ? (b - sl) / (b + sl) : 0;
     set(15, clamp(pImb * 1.3 + (imbalance ?? 0) * 0.6), "LIVE",
-      `Final-minute tape imbalance ${(pImb * 100).toFixed(1)}% into settlement average`);
+      `Final-minute tape imbalance ${(pImb * 100).toFixed(1)}% into settlement average`, finalMinuteInput);
   } else {
-    set(15, null, "NOT YET", `Arms at T-60s (${minsLeft.toFixed(1)}m left). Weight 0 until the settlement minute — at minute 5 this factor is honestly silent.`);
+    set(15, null, "NOT YET", `Arms at T-60s (${minsLeft.toFixed(1)}m left). Weight 0 until the settlement minute — at minute 5 this factor is honestly silent.`, finalMinuteInput);
   }
 
   // 16 Prediction-market gap: Kalshi implied vs settlement-path fair
   const yesAsk = Number(m.yes_ask_dollars), yesBid = Number(m.yes_bid_dollars);
+  const marketGapInput = {
+    at: latestAt(s.at, spotAt, lastCandleAt(s.candles, 60)),
+    data: { yesAsk: m.yes_ask_dollars, yesBid: m.yes_bid_dollars, spot, target, sigma1m, minsLeft },
+  };
   if (isFinite(yesAsk) && yesAsk > 0) {
     const implied = isFinite(yesBid) && yesBid > 0 ? (yesAsk + yesBid) / 2 : yesAsk;
     const gap = implied - pSettle;
     set(16, clamp(gap * 3.2), "LIVE",
-      `Kalshi implied UP ${(implied * 100).toFixed(1)}% (bid ${(yesBid * 100).toFixed(1)} / ask ${(yesAsk * 100).toFixed(1)}) vs settlement-path fair ${(pSettle * 100).toFixed(1)}% — gap ${gap >= 0 ? "+" : ""}${(gap * 100).toFixed(1)}pts`);
-  } else unavail(16, "Kalshi quote unavailable");
+      `Kalshi implied UP ${(implied * 100).toFixed(1)}% (bid ${(yesBid * 100).toFixed(1)} / ask ${(yesAsk * 100).toFixed(1)}) vs settlement-path fair ${(pSettle * 100).toFixed(1)}% — gap ${gap >= 0 ? "+" : ""}${(gap * 100).toFixed(1)}pts`, marketGapInput);
+  } else unavail(16, "Kalshi quote unavailable", marketGapInput);
 
   // 17 Taker ratio by exchange
   const ratios: { name: string; buyPct: number }[] = [];
@@ -935,13 +1021,25 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   const okB = s.okxTrades.filter((t) => t.side === "buy").reduce((a, t) => a + t.size, 0);
   const okS = s.okxTrades.filter((t) => t.side === "sell").reduce((a, t) => a + t.size, 0);
   if (okB + okS > 0) ratios.push({ name: "OKX perp", buyPct: okB / (okB + okS) });
+  const takerInput = {
+    at: lastTradeAt(),
+    data: {
+      coinbase: coinbaseTape,
+      kraken: s.krakenTrades.map((t) => [t.side, t.size]),
+      okx: s.okxTrades.map((t) => [t.side, t.size]),
+    },
+  };
   if (ratios.length) {
     const avgBuy = mean(ratios.map((r) => r.buyPct));
     set(17, clamp((avgBuy - 0.5) * 2.4), "LIVE",
-      ratios.map((r) => `${r.name} taker-buy ${(r.buyPct * 100).toFixed(1)}%`).join(" · "));
-  } else unavail(17, "No taker tape available");
+      ratios.map((r) => `${r.name} taker-buy ${(r.buyPct * 100).toFixed(1)}%`).join(" · "), takerInput);
+  } else unavail(17, "No taker tape available", takerInput);
 
   // 18 Volume profile migration
+  const volumeInput = {
+    at: latestAt(s.at, lastCandleAt(s.candles, 240), spotAt),
+    data: { candles: s.candles.slice(-240).map((c) => [c.t, c.close, c.vol]), spot },
+  };
   if (s.candles.length >= 180) {
     const poc = (cs: Candle[]) => {
       const buckets = new Map<number, number>();
@@ -957,18 +1055,22 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const pocPrior = poc(s.candles.slice(-240, -60));
     const mig = pocRecent - pocPrior;
     set(18, clamp(tanh(mig / 150) * 0.8 + tanh((spot - pocRecent) / 200) * 0.3), "LIVE",
-      `POC migrated ${fmt$(pocPrior)} → ${fmt$(pocRecent)} (${mig >= 0 ? "+" : ""}${fmt$(mig)}); spot ${spot >= pocRecent ? "above" : "below"} value`);
-  } else unavail(18, "Not enough candles for volume profile");
+      `POC migrated ${fmt$(pocPrior)} → ${fmt$(pocRecent)} (${mig >= 0 ? "+" : ""}${fmt$(mig)}); spot ${spot >= pocRecent ? "above" : "below"} value`, volumeInput);
+  } else unavail(18, "Not enough candles for volume profile", volumeInput);
 
   // 19 Anchored VWAP deviation (anchored at window open; session fallback)
   const windowCandles = s.candles.filter((c) => c.t >= openMs - 60_000);
   const anchorSet = windowCandles.length >= 2 ? windowCandles : s.candles.slice(-60);
+  const vwapInput = {
+    at: latestAt(s.at, lastCandleAt(anchorSet), spotAt),
+    data: { openMs, windowCount: windowCandles.length, anchor: anchorSet.map((c) => [c.t, c.close, c.vol]), spot },
+  };
   if (anchorSet.length >= 2) {
     const vwap = anchorSet.reduce((a, c) => a + c.close * c.vol, 0) / Math.max(anchorSet.reduce((a, c) => a + c.vol, 0), 1e-9);
     const devBps = ((spot - vwap) / vwap) * 10000;
     set(19, clamp(tanh(devBps / 18) * 0.75), "LIVE",
-      `Anchored VWAP ${fmt$(vwap)} (${windowCandles.length >= 2 ? "window anchor" : "60m anchor"}), spot deviation ${devBps >= 0 ? "+" : ""}${devBps.toFixed(1)}bp`);
-  } else unavail(19, "VWAP anchor unavailable");
+      `Anchored VWAP ${fmt$(vwap)} (${windowCandles.length >= 2 ? "window anchor" : "60m anchor"}), spot deviation ${devBps >= 0 ? "+" : ""}${devBps.toFixed(1)}bp`, vwapInput);
+  } else unavail(19, "VWAP anchor unavailable", vwapInput);
 
   // 20 Correlation break (BTC vs ETH 1m)
   const ethByT = new Map(s.ethCandles.map((c) => [c.t, c.close]));
@@ -979,22 +1081,31 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const e0 = ethByT.get(c0.t), e1 = ethByT.get(c1.t);
     if (e0 && e1) { alignedA.push(Math.log(c1.close / c0.close)); alignedB.push(Math.log(e1 / e0)); }
   }
+  const correlationInput = {
+    at: latestAt(s.at, lastCandleAt(s.candles, 61), lastCandleAt(s.ethCandles, 61)),
+    data: {
+      btc: s.candles.slice(-61).map((c) => [c.t, c.close]),
+      eth: s.ethCandles.slice(-61).map((c) => [c.t, c.close]),
+      trend15, sigma1m,
+    },
+  };
   if (alignedA.length >= 60) {
     const a = alignedA.slice(-60), b = alignedB.slice(-60);
     const ma = mean(a), mb = mean(b);
     const cov = mean(a.map((v, i) => (v - ma) * ((b[i] ?? 0) - mb)));
     const corr = cov / Math.max(stdev(a) * stdev(b), 1e-12);
     set(20, clamp(Math.sign(trend15) * (1 - Math.abs(corr)) * 0.8 + tanh(trend15 / (sigma1m * 4)) * Math.abs(corr) * 0.3), "LIVE",
-      `BTC–ETH 60m correlation ${corr.toFixed(2)}${Math.abs(corr) < 0.45 ? " — correlation break, BTC moving on its own flow" : " — moving with the complex"}`);
-  } else unavail(20, "ETH candles unavailable");
+      `BTC–ETH 60m correlation ${corr.toFixed(2)}${Math.abs(corr) < 0.45 ? " — correlation break, BTC moving on its own flow" : " — moving with the complex"}`, correlationInput);
+  } else unavail(20, "ETH candles unavailable", correlationInput);
 
   // 21 Funding / OI / long-short (borrow unavailable subpart)
+  const positioningInput = { at: latestAt(s.at, spotAt), data: { funding: s.funding, longShort: s.longShort, oiUsd: s.oiUsd } };
   if (s.funding != null || s.longShort != null) {
     const fundScore = s.funding != null ? -tanh(s.funding / 0.0003) * 0.5 : 0;
     const lsScore = s.longShort != null ? -tanh((s.longShort - 1.15) / 0.45) * 0.6 : 0;
     set(21, clamp(fundScore + lsScore), "LIVE",
-      `OKX funding ${s.funding != null ? (s.funding * 100).toFixed(4) + "%" : "n/a"}, long/short ${s.longShort?.toFixed(2) ?? "n/a"}, OI ${s.oiUsd ? "$" + (s.oiUsd / 1e9).toFixed(2) + "B" : "n/a"}; borrow rate unavailable (subpart weight 0)`);
-  } else unavail(21, "OKX positioning unavailable");
+      `OKX funding ${s.funding != null ? (s.funding * 100).toFixed(4) + "%" : "n/a"}, long/short ${s.longShort?.toFixed(2) ?? "n/a"}, OI ${s.oiUsd ? "$" + (s.oiUsd / 1e9).toFixed(2) + "B" : "n/a"}; borrow rate unavailable (subpart weight 0)`, positioningInput);
+  } else unavail(21, "OKX positioning unavailable", positioningInput);
 
   // 22 Whale / stablecoin flows — two honestly-labeled keyless legs.
   // Directional leg: DeFiLlama total USD-stablecoin supply change (mint/
@@ -1003,6 +1114,15 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   // direction unlabeled) scales magnitude only, never sign. Either leg
   // alone runs labeled partial; both down → weight 0.
   const whale = slow?.whale ?? null;
+  const whaleInput = {
+    at: latestAt(s.at, slowAt(whale)),
+    data: whale ? {
+      fetchedAt: whale.fetchedAt, stableTotalUsd: whale.stableTotalUsd,
+      stableChg1dPct: whale.stableChg1dPct, stableChg7dPct: whale.stableChg7dPct,
+      whaleCount: whale.whaleCount, whaleLargestBtc: whale.whaleLargestBtc,
+      whaleSampleMin: whale.whaleSampleMin,
+    } : { whale: null },
+  };
   if (whale && (whale.stableChg1dPct != null || whale.whaleCount != null)) {
     const whaleBoost = whale.whaleCount != null
       ? clamp(0.8 + Math.min(whale.whaleCount, 8) * 0.05, 0.8, 1.2)
@@ -1016,12 +1136,16 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const whalePart = whale.whaleCount != null
       ? `whale proxy (mempool.space sampled ~${whale.whaleSampleMin.toFixed(0)}m): ${whale.whaleCount} tx ≥10 BTC${whale.whaleLargestBtc ? `, largest ${whale.whaleLargestBtc.toFixed(1)} BTC` : ""}; outputs include change and direction is unlabeled, so this leg scales magnitude only, never sign`
       : "whale leg unavailable this refresh (partial)";
-    set(22, clamp(stableScore * whaleBoost), "LIVE", `${stablePart}; ${whalePart}`);
+    set(22, clamp(stableScore * whaleBoost), "LIVE", `${stablePart}; ${whalePart}`, whaleInput);
   } else {
-    unavail(22, "mempool.space and DeFiLlama fetches both failed this refresh. Weight 0, never invented.");
+    unavail(22, "mempool.space and DeFiLlama fetches both failed this refresh. Weight 0, never invented.", whaleInput);
   }
 
   // 23 Options gamma / IV gap
+  const optionsInput = {
+    at: latestAt(s.at, spotAt),
+    data: { options: s.options.map((o) => [o.strike, o.oi, o.iv]), dvol: s.dvol, spot, sigma1m, trend15 },
+  };
   if (s.options.length > 20) {
     const byStrike = new Map<number, number>();
     for (const o of s.options) byStrike.set(o.strike, (byStrike.get(o.strike) ?? 0) + o.oi);
@@ -1031,8 +1155,8 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const realizedAnn = sigma1m * Math.sqrt(60 * 24 * 365) * 100;
     const ivGap = s.dvol != null ? s.dvol - realizedAnn : 0;
     set(23, clamp(magnet * 0.7 - Math.sign(trend15) * tanh(ivGap / 25) * 0.25), "LIVE",
-      `Max OI strike ${fmt$(maxPain)} (${maxOi.toFixed(0)} contracts) magnet; DVOL ${s.dvol?.toFixed(1) ?? "n/a"} vs realized ${realizedAnn.toFixed(1)} IV gap ${ivGap >= 0 ? "+" : ""}${ivGap.toFixed(1)}`);
-  } else unavail(23, "Deribit options unavailable");
+      `Max OI strike ${fmt$(maxPain)} (${maxOi.toFixed(0)} contracts) magnet; DVOL ${s.dvol?.toFixed(1) ?? "n/a"} vs realized ${realizedAnn.toFixed(1)} IV gap ${ivGap >= 0 ? "+" : ""}${ivGap.toFixed(1)}`, optionsInput);
+  } else unavail(23, "Deribit options unavailable", optionsInput);
 
   // 24 Macro / ETF / news velocity — news-velocity/tone proxy only. ETF
   // flows themselves have no keyless source and are NOT included, ever.
@@ -1041,6 +1165,14 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   // keyword tone. Velocity amplifies tone; it never sets direction alone.
   // Both legs down → weight 0.
   const news = slow?.news ?? null;
+  const newsInput = {
+    at: latestAt(s.at, slowAt(news), news?.gdeltAt, news?.rssAt),
+    data: news ? {
+      fetchedAt: news.fetchedAt, gdeltTone: news.gdeltTone, gdeltAgeMin: news.gdeltAgeMin,
+      gdeltAt: news.gdeltAt, rssTone: news.rssTone, rssCount3h: news.rssCount3h,
+      rssCountPrior9h: news.rssCountPrior9h, rssFeeds: news.rssFeeds, rssAt: news.rssAt,
+    } : { news: null },
+  };
   if (news && (news.gdeltTone != null || news.rssTone != null)) {
     const legs: number[] = [];
     if (news.gdeltTone != null) legs.push(tanh(news.gdeltTone / 2.5));
@@ -1056,9 +1188,9 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
       ? `RSS ${news.rssFeeds}: ${news.rssCount3h} BTC/macro headlines last 3h vs ${news.rssCountPrior9h} prior 9h (velocity ${rateRatio.toFixed(1)}×), keyword tone ${news.rssTone >= 0 ? "+" : ""}${news.rssTone.toFixed(2)} (transparent word list)`
       : "RSS leg unavailable this refresh (partial)";
     set(24, clamp(mean(legs) * velBoost), "LIVE",
-      `News-velocity/tone proxy only — ETF flows have no keyless source and are NOT included. ${gdeltPart}; ${rssPart}. Velocity amplifies tone, never sets direction alone`);
+      `News-velocity/tone proxy only — ETF flows have no keyless source and are NOT included. ${gdeltPart}; ${rssPart}. Velocity amplifies tone, never sets direction alone`, newsInput);
   } else {
-    unavail(24, "GDELT and RSS news fetches both failed/rate-limited this refresh. ETF flows have no keyless source and are never invented. Weight 0.");
+    unavail(24, "GDELT and RSS news fetches both failed/rate-limited this refresh. ETF flows have no keyless source and are never invented. Weight 0.", newsInput);
   }
 
   // 25 Session / seasonality / weekend
@@ -1066,12 +1198,23 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   const weekend = /Sat|Sun/.test(et);
   const hourEt = Number(new Date(now).toLocaleString("en-US", { timeZone: "America/New_York", hour12: false, hour: "numeric" })) % 24;
   const session = hourEt >= 8 && hourEt < 16 ? "NY" : hourEt >= 3 && hourEt < 8 ? "London" : "Asia";
-  const sessionRet = s.candles.length > 60
-    ? Math.log(spot / (s.candles[s.candles.length - 61]?.close ?? spot)) : 0;
+  const trailingCandle = s.candles.length > 60 ? s.candles[s.candles.length - 61] : null;
+  const sessionRet = trailingCandle
+    ? Math.log(spot / (trailingCandle.close ?? spot)) : 0;
   set(25, clamp(tanh(sessionRet / (sigma1m * 8)) * (weekend ? 0.35 : 0.7)), "LIVE",
-    `${session} session${weekend ? ", weekend liquidity discount applied" : ""}; trailing 60m drift ${(sessionRet * 100).toFixed(3)}%`);
+    `${session} session${weekend ? ", weekend liquidity discount applied" : ""}; trailing 60m drift ${(sessionRet * 100).toFixed(3)}%`, {
+      at: latestAt(now, s.at, lastCandleAt(s.candles, 61), spotAt),
+      data: {
+        now, hourEt, session, weekend, spot, sigma1m,
+        trailingCandle: trailingCandle ? [trailingCandle.t, trailingCandle.close] : null,
+      },
+    });
 
   // 26 Mean-reversion half-life / trend exhaustion
+  const meanReversionInput = {
+    at: lastCandleAt(s.candles, 90),
+    data: { closes: s.candles.slice(-90).map((c) => [c.t, c.close]), sigma1m, trend15 },
+  };
   if (s.candles.length >= 90) {
     const closes = s.candles.slice(-90).map((c) => Math.log(c.close));
     const m90 = mean(closes);
@@ -1086,10 +1229,14 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const reversion = isFinite(halfLife) && halfLife < 45 ? -tanh(lastDev / (sigma1m * 6)) * 0.7 : 0;
     const exhaustion = Math.abs(trend15) > sigma1m * 6 ? -Math.sign(trend15) * 0.35 : 0;
     set(26, clamp(reversion + exhaustion), "LIVE",
-      `AR(1) φ ${phiAr.toFixed(2)}, half-life ${isFinite(halfLife) ? halfLife.toFixed(0) + "m" : "∞ (trending)"}; deviation from 90m mean ${(lastDev * 100).toFixed(3)}%`);
-  } else unavail(26, "Not enough candles for half-life");
+      `AR(1) φ ${phiAr.toFixed(2)}, half-life ${isFinite(halfLife) ? halfLife.toFixed(0) + "m" : "∞ (trending)"}; deviation from 90m mean ${(lastDev * 100).toFixed(3)}%`, meanReversionInput);
+  } else unavail(26, "Not enough candles for half-life", meanReversionInput);
 
   // 27 Market structure / sweep / Wyckoff
+  const structureInput = {
+    at: latestAt(s.at, lastCandleAt(s.candles, 60), spotAt),
+    data: { candles: s.candles.slice(-60).map((c) => [c.t, c.high, c.low, c.close]), spot },
+  };
   if (s.candles.length >= 60) {
     const prior = s.candles.slice(-60, -10);
     const swingHi = Math.max(...prior.map((c) => c.high));
@@ -1099,8 +1246,8 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const sweptLo = recent.some((c) => c.low < swingLo) && spot > swingLo;
     const bos = spot > swingHi ? 0.6 : spot < swingLo ? -0.6 : tanh((spot - (swingHi + swingLo) / 2) / Math.max(swingHi - swingLo, 1)) * 0.4;
     set(27, clamp(bos + (sweptLo ? 0.45 : 0) - (sweptHi ? 0.45 : 0)), "LIVE",
-      `60m structure ${fmt$(swingLo)}–${fmt$(swingHi)}${sweptLo ? "; downside sweep + reclaim (Wyckoff spring)" : sweptHi ? "; upside sweep + rejection (upthrust)" : spot > swingHi ? "; break of structure up" : spot < swingLo ? "; break of structure down" : "; inside range"}`);
-  } else unavail(27, "Not enough candles for structure");
+      `60m structure ${fmt$(swingLo)}–${fmt$(swingHi)}${sweptLo ? "; downside sweep + reclaim (Wyckoff spring)" : sweptHi ? "; upside sweep + rejection (upthrust)" : spot > swingHi ? "; break of structure up" : spot < swingLo ? "; break of structure down" : "; inside range"}`, structureInput);
+  } else unavail(27, "Not enough candles for structure", structureInput);
 
   // 28 Round-number / prior-window
   const round500 = Math.round(spot / 500) * 500;
@@ -1111,9 +1258,19 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     .slice(0, 4);
   const streak = priorResults.reduce((acc, x) => acc + (x.result === "yes" ? 1 : -1), 0);
   set(28, clamp(magnetScore - streak * 0.12), "LIVE",
-    `Nearest round ${fmt$(round500)} (${fmt$(Math.abs(round500 - spot))} away) magnet; prior windows ${priorResults.map((x) => (x.result === "yes" ? "UP" : "DOWN")).join(", ") || "n/a"} carryover fade`);
+    `Nearest round ${fmt$(round500)} (${fmt$(Math.abs(round500 - spot))} away) magnet; prior windows ${priorResults.map((x) => (x.result === "yes" ? "UP" : "DOWN")).join(", ") || "n/a"} carryover fade`, {
+      at: latestAt(s.at, spotAt, ...priorResults.map((x) => new Date(x.close_time).getTime())),
+      data: {
+        spot, round500,
+        prior: priorResults.map((x) => [x.ticker ?? null, x.result ?? null, x.close_time ?? null]),
+      },
+    });
 
   // 29 Fib (tiny) — harmonics/Elliott/miner unavailable subparts
+  const fibInput = {
+    at: latestAt(s.at, lastCandleAt(s.candles, 120), spotAt),
+    data: { candles: s.candles.slice(-120).map((c) => [c.t, c.high, c.low, c.close]), spot },
+  };
   if (s.candles.length >= 120) {
     const seg = s.candles.slice(-120);
     const hi = Math.max(...seg.map((c) => c.high));
@@ -1123,8 +1280,8 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     const fibLevels = [0.382, 0.5, 0.618];
     const nearest = fibLevels.reduce((best, f) => (Math.abs(pos - f) < Math.abs(pos - best) ? f : best), 0.5);
     set(29, clamp(tanh((nearest - pos) * 4) * 0.6), "LIVE",
-      `120m range ${fmt$(lo)}–${fmt$(hi)}, spot at ${(pos * 100).toFixed(0)}% (nearest fib ${(nearest * 100).toFixed(1)}%); harmonics/Elliott/miner subparts unavailable, weight ~0`);
-  } else unavail(29, "Not enough candles for fib range");
+      `120m range ${fmt$(lo)}–${fmt$(hi)}, spot at ${(pos * 100).toFixed(0)}% (nearest fib ${(nearest * 100).toFixed(1)}%); harmonics/Elliott/miner subparts unavailable, weight ~0`, fibInput);
+  } else unavail(29, "Not enough candles for fib range", fibInput);
 
   // ---- renormalize over available, weighted score → probability ----
   const availBase = FACTORS.reduce((a, [rank, , , w]) => a + (raw.get(rank)?.score != null ? w : 0), 0);
@@ -1175,8 +1332,12 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
   const cappedProbUp = direction === "UP" ? probDir : r1(100 - probDir);
 
   const buyersPct = ratios.length ? r1(mean(ratios.map((r) => r.buyPct)) * 100) : null;
+  for (const [rank] of FACTORS) {
+    if (!inputProbes.has(rank)) noteInput(rank, s.at, { rank, missing: true });
+  }
   return {
     factors,
+    inputProbes: [...inputProbes.values()].sort((a, b) => a.rank - b.rank),
     version: BRAIN_VERSION, versionLabel: BRAIN_VERSION_LABEL,
     probUp: cappedProbUp, direction, probDir,
     flipRisk: r1(100 - probDir),
@@ -1363,6 +1524,7 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
   const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
   const dec = paperDecision(brain.probDir, askDir, brain.quiet);
   const lockedAt = new Date();
+  const pointInTime = buildFactorInputReceipt(brain.inputProbes, lockedAt.getTime());
   // Paper fill check against the ask ladder. Missing book data keeps the
   // quoted-ask fill and labels it UNKNOWN; a thin book is NO TRADE; a partial
   // fill keeps only affordable contracts and stores the real entry cost as
@@ -1421,6 +1583,7 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
     recordMinute: Math.round(elapsedMin * 10) / 10,
     late: elapsedMin > 6.5 ? 1 : 0,
     factorsJson: JSON.stringify(brain.factors),
+    factorInputsJson: JSON.stringify(pointInTime),
     quiet: brain.quiet.active ? 1 : 0,
     uncappedProbDir: brain.uncappedProbDir,
     brainVersion: brain.version,
@@ -1770,9 +1933,17 @@ const factorSchema = z.object({
   rank: z.number(), tier: z.string(), name: z.string(), baseWeight: z.number(),
   weight: z.number(), score: z.number().nullable(), status: z.string(), detail: z.string(),
 });
+const factorInputSchema = z.object({
+  rank: z.number(), timestamp: z.string(), fingerprint: z.string(),
+});
+const pointInTimeSummarySchema = z.object({
+  version: z.number(), lockedAt: z.string().nullable(), ok: z.boolean(),
+  checked: z.number(), afterLock: z.array(z.number()), latestTimestamp: z.string().nullable(),
+});
 const lockReceiptSchema = z.object({
   lockedAt: z.string(), entryAsk: z.number(), contracts: z.number(),
   fee: z.number(), cost: z.number(), brainVersion: z.string().nullable(),
+  pointInTime: pointInTimeSummarySchema.nullable(),
 });
 function lockReceiptOf(r: typeof schema.windows.$inferSelect): z.infer<typeof lockReceiptSchema> | null {
   if (r.trade !== 1 || r.contracts == null || r.fee == null || r.askDir == null
@@ -1780,6 +1951,7 @@ function lockReceiptOf(r: typeof schema.windows.$inferSelect): z.infer<typeof lo
   return {
     lockedAt: r.lockedAt.toISOString(), entryAsk: r.askDir, contracts: r.contracts,
     fee: r.fee, cost: r.entryCost, brainVersion: r.brainVersion ?? null,
+    pointInTime: pointInTimeSummaryOf(r.factorInputsJson),
   };
 }
 const windowSchema = z.object({
@@ -1799,6 +1971,10 @@ const windowSchema = z.object({
   quiet: z.boolean(), uncappedProbDir: z.number().nullable(),
   brainVersion: z.string().nullable(),
   fillStatus: z.string().nullable(), fillAskDepth: z.number().nullable(), fillPlannedContracts: z.number().nullable(),
+  pointInTime: pointInTimeSummarySchema.nullable(),
+});
+const historyRowSchema = windowSchema.extend({
+  factorInputs: z.array(factorInputSchema),
 });
 
 // The live poll carries only recent rows (the current window is included).
@@ -1843,6 +2019,7 @@ function ledgerRowOf(
     fillStatus: r.fillStatus ?? null,
     fillAskDepth: r.fillAskDepth ?? null,
     fillPlannedContracts: r.fillPlannedContracts ?? null,
+    pointInTime: pointInTimeSummaryOf(r.factorInputsJson),
   };
 }
 const quietSchema = z.object({
@@ -2004,6 +2181,19 @@ const stateResponse = z.object({
       brainMinusMarket: z.number().nullable(),
       checkpoint: z.enum(["not enough data", "interim", "primary"]),
     }),
+    edgeConfidence: z.object({
+      n: z.number(), kronosAccuracyPct: z.number().nullable(),
+      minSample: z.number(), powerPct: z.number(),
+      baselines: z.array(z.object({
+        key: z.enum(["market", "always_up", "coin_flip", "momentum"]),
+        name: z.string(), description: z.string(), n: z.number(),
+        accuracyPct: z.number().nullable(), gapPct: z.number().nullable(),
+        ciLowPct: z.number().nullable(), ciHighPct: z.number().nullable(),
+        requiredN: z.number().nullable(),
+        verdict: z.enum(["ahead", "behind", "not clear yet", "low n"]),
+      })),
+      note: z.string(),
+    }),
     factors: z.array(z.object({
       rank: z.number(), name: z.string(), baseWeight: z.number().nullable(),
       gradedN: z.number(), availableN: z.number(), availabilityPct: z.number().nullable(),
@@ -2047,7 +2237,7 @@ const stateResponse = z.object({
 });
 
 const auditFailureSchema = z.object({
-  ticker: z.string(), group: z.enum(["card", "lock", "settlement"]), message: z.string(),
+  ticker: z.string(), group: z.enum(["card", "lock", "inputs", "settlement"]), message: z.string(),
 });
 const historyRequest = z.object({
   limit: z.number().int().min(1).max(HISTORY_MAX_LIMIT).default(25),
@@ -2060,11 +2250,11 @@ const historyRequest = z.object({
   search: z.string().max(100).default(""),
 });
 const historyResponse = z.object({
-  rows: z.array(windowSchema),
+  rows: z.array(historyRowSchema),
   total: z.number(), filteredTotal: z.number(), hasMore: z.boolean(),
   summary: z.object({
     total: z.number(), checked: z.number(), matched: z.number(), mismatches: z.number(), allMatch: z.boolean(),
-    cardMismatches: z.number(), lockMismatches: z.number(), settlementMismatches: z.number(),
+    cardMismatches: z.number(), lockMismatches: z.number(), inputMismatches: z.number(), settlementMismatches: z.number(),
     proofCaptured: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(), void: z.number(),
     failed: z.array(auditFailureSchema),
   }),
@@ -2080,7 +2270,10 @@ async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof
     ticker: schema.quietZoneLog.ticker, uncappedProbDir: schema.quietZoneLog.uncappedProbDir,
   }).from(schema.quietZoneLog).catch(() => []);
   const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
-  const allRows = rows.map((r) => ledgerRowOf(r, quietByTicker));
+  const allRows = rows.map((r) => ({
+    ...ledgerRowOf(r, quietByTicker),
+    factorInputs: factorInputsOf(r.factorInputsJson),
+  }));
   const cutoff = args.range === "all" ? null : Date.now() - HISTORY_RANGE_MS[args.range];
   const search = args.search.trim().toLowerCase();
   const filteredRows = allRows.filter((r) => {

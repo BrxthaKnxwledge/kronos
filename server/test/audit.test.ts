@@ -111,6 +111,46 @@ describe("audit rows", () => {
     expect(incomplete.lockFailures).toContain("Lock receipt is incomplete");
   });
 
+  test("checks point-in-time input timestamps against the lock time", () => {
+    const lockedAt = "2026-12-28T00:05:00.000Z";
+    const validReceipt = {
+      version: 1, lockedAt, ok: true, checked: 29, afterLock: [],
+      latestTimestamp: "2026-12-28T00:04:59.500Z",
+    };
+    const valid = auditRow(baseRow({ lockedAt, pointInTime: validReceipt }));
+    expect(valid.inputOk).toBe(true);
+    expect(valid.ok).toBe(true);
+
+    const late = auditRow(baseRow({
+      lockedAt,
+      pointInTime: {
+        ...validReceipt, ok: false, afterLock: [9], latestTimestamp: "2026-12-28T00:05:00.500Z",
+      },
+    }));
+    expect(late.inputOk).toBe(false);
+    expect(late.inputFailures).toEqual(["Factor input is after the lock time (rank 9)"]);
+    expect(late.failures).toContain("Inputs: Factor input is after the lock time (rank 9)");
+
+    const lateFactor = auditRow(baseRow({
+      lockedAt, pointInTime: validReceipt,
+      factorInputs: [{ rank: 2, timestamp: "2026-12-28T00:05:01.000Z", fingerprint: "abc" }],
+    }));
+    expect(lateFactor.inputOk).toBe(false);
+    expect(lateFactor.inputFailures)
+      .toContain("Factor input is after the lock time (rank 2)");
+
+    const summary = summarizeAudit([
+      baseRow({ lockedAt, pointInTime: validReceipt }),
+      baseRow({ ticker: "KXBTC15M-LATE-00", lockedAt, pointInTime: { ...validReceipt, ok: false, afterLock: [9] } }),
+    ]);
+    expect(summary.inputMismatches).toBe(1);
+    expect(summary.failed).toEqual([{
+      ticker: "KXBTC15M-LATE-00",
+      group: "inputs",
+      message: "Factor input is after the lock time (rank 9)",
+    }]);
+  });
+
   test("flags settlement proof, result, and P&L mismatches", () => {
     const wrongPnl = auditRow(baseRow({ pnl: 2 }));
     expect(wrongPnl.settlementOk).toBe(false);

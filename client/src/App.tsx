@@ -53,8 +53,15 @@ const etTime = (iso: string) =>
   new Date(iso).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
 const etDateTime = (iso: string) =>
   new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-const fmtLockReceipt = (receipt: NonNullable<LedgerRow["lockReceipt"]>) =>
-  `Locked ${etDateTime(receipt.lockedAt)} ET · entry ask ${cents(receipt.entryAsk)} · ${receipt.contracts.toFixed(2)} contracts · fee $${receipt.fee.toFixed(2)} · entry cost $${receipt.cost.toFixed(2)} · ${brainVersionLabel(receipt.brainVersion)}`;
+const fmtLockReceipt = (receipt: NonNullable<LedgerRow["lockReceipt"]>) => {
+  const base = `Locked ${etDateTime(receipt.lockedAt)} ET · entry ask ${cents(receipt.entryAsk)} · ${receipt.contracts.toFixed(2)} contracts · fee $${receipt.fee.toFixed(2)} · entry cost $${receipt.cost.toFixed(2)} · ${brainVersionLabel(receipt.brainVersion)}`;
+  const pit = receipt.pointInTime;
+  if (!pit) return base;
+  const check = pit.ok
+    ? `inputs ${pit.checked} ✓ before lock`
+    : `inputs ${pit.checked} ✕ after lock${pit.afterLock.length ? ` (rank ${pit.afterLock.join(", ")})` : ""}`;
+  return `${base} · ${check}`;
+};
 function LockReceiptLine({ receipt, className = "" }: {
   receipt: NonNullable<LedgerRow["lockReceipt"]> | null | undefined; className?: string;
 }) {
@@ -867,9 +874,13 @@ function AlertsCard({ ticker }: { ticker: string | null }) {
 
 function EvidencePanel({ d }: { d: State }) {
   const ev = d.evidence;
+  const ec = ev.edgeConfidence;
   const fh = d.feedHealth;
   const pct = (v: number | null) => v == null ? "—" : `${v.toFixed(1)}%`;
   const brier = (v: number | null) => v == null ? "—" : v.toFixed(3);
+  const pts = (v: number | null) => v == null ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(1)} pts`;
+  const verdictColor = (v: string) => v === "ahead" ? "var(--up)" : v === "behind" ? "var(--down)" : "var(--dim)";
+  const verdictText = (v: string) => v === "ahead" ? "Kronos ahead" : v === "behind" ? "Kronos behind" : v === "low n" ? `low n (need ${ec.minSample})` : "not clear yet";
   return (
     <section id="kronos-evidence" aria-label="Feed health and evidence scorecards" className="panel p-4 mt-3" style={{ scrollMarginTop: 16 }}>
       <h2 className="panel-title">◈ FEED HEALTH · EVIDENCE SCORECARDS</h2>
@@ -940,6 +951,41 @@ function EvidencePanel({ d }: { d: State }) {
           {ev.headToHead.brainMinusMarket != null && <> · brain − market <strong style={{ color: ev.headToHead.brainMinusMarket <= 0 ? "var(--up)" : "var(--down)" }}>{ev.headToHead.brainMinusMarket >= 0 ? "+" : ""}{ev.headToHead.brainMinusMarket.toFixed(3)}</strong></>}
           {" · "}checkpoint: <strong>{ev.headToHead.checkpoint}</strong>
         </p>
+      </div>
+
+      <div className="mt-4 border-t border-[var(--border)] pt-3">
+        <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">EDGE CONFIDENCE · VS SIMPLE BASELINES</h3>
+        <p className="text-sm mt-1 leading-snug">
+          n={ec.n} paired graded windows · Kronos hit rate <strong>{pct(ec.kronosAccuracyPct)}</strong>
+          {" · "}{ec.minSample}+ paired windows before a verdict · required N = total paired windows for {ec.powerPct}% power at the edge seen now.
+        </p>
+        <div className="mt-2 overflow-x-auto">
+          <table className="w-full text-xs" aria-label="Edge confidence against market favorite, always UP, coin flip, and momentum">
+            <thead>
+              <tr className="text-[var(--dim)] text-left">
+                <th>Baseline</th><th>Hit rate</th><th>Gap</th><th>95% range</th><th>N needed</th><th>Verdict</th>
+              </tr>
+            </thead>
+            <tbody>
+              {ec.baselines.map((b) => (
+                <tr key={b.key} className="border-t border-[var(--border)] align-top">
+                  <td className="py-1.5 pr-2">
+                    <div className="font-semibold">{b.name}</div>
+                    <div className="text-[10px] text-[var(--dim)] leading-snug">{b.description}</div>
+                  </td>
+                  <td>{pct(b.accuracyPct)}</td>
+                  <td style={{ color: b.gapPct == null ? undefined : b.gapPct > 0 ? "var(--up)" : b.gapPct < 0 ? "var(--down)" : undefined }}>{pts(b.gapPct)}</td>
+                  <td>{b.ciLowPct == null || b.ciHighPct == null ? "—" : `${b.ciLowPct.toFixed(1)} to ${b.ciHighPct.toFixed(1)} pts`}</td>
+                  <td>
+                    {b.requiredN == null ? "—" : <>{b.requiredN.toLocaleString()}{b.requiredN > ec.n && <span className="text-[var(--dim)]"> ({b.requiredN - ec.n} more)</span>}</>}
+                  </td>
+                  <td style={{ color: verdictColor(b.verdict) }}>{verdictText(b.verdict)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <Note>{ec.note}</Note>
       </div>
 
       <div className="mt-4 border-t border-[var(--border)] pt-3">

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  buildCalibration, buildEvidence, buildFactorScoreboard, buildHeadToHead, wilsonInterval,
-  CALIBRATION_MIN_SAMPLE, type EvidenceRow, type RadarEvidenceRow,
+  buildCalibration, buildEdgeConfidence, buildEvidence, buildFactorScoreboard, buildHeadToHead, wilsonInterval,
+  CALIBRATION_MIN_SAMPLE, EDGE_MIN_SAMPLE, type EvidenceRow, type RadarEvidenceRow,
 } from "../src/evidence";
 
 function gradedRow(overrides: Partial<EvidenceRow> = {}): EvidenceRow {
@@ -172,19 +172,149 @@ describe("factor scoreboard", () => {
 
   test("buildEvidence carries totals, retired rows, thresholds, and notes", () => {
     const rows: EvidenceRow[] = [
-      gradedRow({ ticker: "E-1", factorsJson: JSON.stringify([factorRow(1, 0.5, 2.0, "Momentum")]) }),
-      gradedRow({ ticker: "E-2", result: "DOWN", correct: false, factorsJson: JSON.stringify([factorRow(1, -0.2, 1.0, "Momentum")]) }),
+      gradedRow({ ticker: "E-1", factorsJson: JSON.stringify([factorRow(1, 0.5, 2.0, "Momentum")]), spot: 50010, floorStrike: 50000 }),
+      gradedRow({ ticker: "E-2", result: "DOWN", correct: false, factorsJson: JSON.stringify([factorRow(1, -0.2, 1.0, "Momentum")]), spot: 49990, floorStrike: 50000 }),
       gradedRow({ ticker: "E-EXTREME", brainVersion: "extreme-v2" }),
     ];
-    const radar: RadarEvidenceRow[] = [radarRow({ ticker: "E-1" }), radarRow({ ticker: "E-2", result: "DOWN" })];
+    const radar: RadarEvidenceRow[] = [
+      radarRow({ ticker: "E-1", marketMidUp: 60 }),
+      radarRow({ ticker: "E-2", result: "DOWN", marketMidUp: 40 }),
+    ];
     const evidence = buildEvidence(rows, radar);
     expect(evidence.totalGraded).toBe(2);
     expect(evidence.excludedRetired).toBe(1);
     expect(evidence.calibrationMinSample).toBe(20);
     expect(evidence.highWeightPct).toBe(2);
     expect(evidence.headToHead.n).toBe(2);
+    expect(evidence.edgeConfidence.n).toBe(2);
+    expect(evidence.edgeConfidence.baselines.map((b) => b.key))
+      .toEqual(["market", "always_up", "coin_flip", "momentum"]);
     expect(evidence.factors).toHaveLength(1);
     expect(evidence.note).toContain("Wilson");
     expect(evidence.note).toContain("excluded");
+  });
+});
+
+describe("edge confidence against simple baselines", () => {
+  test("pairs all four baselines on identical windows and computes accuracy, range, and N", () => {
+    const specs = [
+      { direction: "UP", result: "UP", marketMidUp: 60, spot: 50010 },
+      { direction: "DOWN", result: "DOWN", marketMidUp: 40, spot: 49990 },
+      { direction: "UP", result: "DOWN", marketMidUp: 40, spot: 49995 },
+      { direction: "DOWN", result: "UP", marketMidUp: 55, spot: 50005 },
+      { direction: "UP", result: "UP", marketMidUp: 45, spot: 49995 },
+    ] as const;
+    const rows = specs.map((s, i) => gradedRow({
+      ticker: `EDGE-${i}`, direction: s.direction, result: s.result,
+      correct: s.direction === s.result, spot: s.spot, floorStrike: 50000,
+    }));
+    const radar = specs.map((s, i) => radarRow({
+      ticker: `EDGE-${i}`, result: s.result, marketMidUp: s.marketMidUp,
+    }));
+    const edge = buildEdgeConfidence(rows, radar);
+    expect(edge.n).toBe(5);
+    expect(edge.kronosAccuracyPct).toBe(60);
+    expect(edge.minSample).toBe(EDGE_MIN_SAMPLE);
+    expect(edge.powerPct).toBe(80);
+    expect(edge.baselines.map((b) => b.key)).toEqual(["market", "always_up", "coin_flip", "momentum"]);
+    const byKey = Object.fromEntries(edge.baselines.map((b) => [b.key, b]));
+
+    expect(byKey.market!).toMatchObject({
+      n: 5, accuracyPct: 80, gapPct: -20, ciLowPct: -93.34, ciHighPct: 53.34,
+      requiredN: null, verdict: "low n",
+    });
+    expect(byKey.always_up!).toMatchObject({
+      accuracyPct: 60, gapPct: 0, ciLowPct: -61.98, ciHighPct: 61.98,
+      requiredN: null, verdict: "low n",
+    });
+    expect(byKey.coin_flip!).toMatchObject({
+      accuracyPct: 50, gapPct: 10, requiredN: 189, verdict: "low n",
+    });
+    expect(byKey.coin_flip!.ciLowPct!).toBeCloseTo(-26.9, 1);
+    expect(byKey.coin_flip!.ciHighPct!).toBeCloseTo(38.2, 1);
+    expect(byKey.momentum!).toMatchObject({
+      accuracyPct: 80, gapPct: -20, ciLowPct: -93.34, ciHighPct: 53.34,
+      requiredN: null, verdict: "low n",
+    });
+    expect(edge.note).toContain("80% power");
+  });
+
+  test("shows ahead, unclear, and required N with 25 paired windows; skips unusable rows", () => {
+    const rows: EvidenceRow[] = [];
+    const radar: RadarEvidenceRow[] = [];
+    const add = (i: number, direction: "UP" | "DOWN", result: "UP" | "DOWN", marketMidUp: number, spot = 49990) => {
+      const ticker = `EDGE25-${i}`;
+      rows.push(gradedRow({
+        ticker, direction, result, correct: direction === result, spot, floorStrike: 50000,
+      }));
+      radar.push(radarRow({ ticker, result, marketMidUp }));
+    };
+    // 10: Kronos hit, market favorite and momentum miss. 10: all three hit.
+    // 5: Kronos misses, market favorite and momentum hit.
+    for (let i = 0; i < 10; i++) add(i, "UP", "UP", 40);
+    for (let i = 10; i < 20; i++) add(i, "DOWN", "DOWN", 40);
+    for (let i = 20; i < 25; i++) add(i, "UP", "DOWN", 40);
+
+    const excluded: Array<{ row: Partial<EvidenceRow>; radar?: Partial<RadarEvidenceRow> }> = [
+      { row: { ticker: "EX-EXTREME", brainVersion: "extreme-v2" }, radar: { ticker: "EX-EXTREME", marketMidUp: 60 } },
+      { row: { ticker: "EX-PENDING", status: "pending" }, radar: { ticker: "EX-PENDING", marketMidUp: 60 } },
+      { row: { ticker: "EX-LATE" }, radar: { ticker: "EX-LATE", loggedMinute: 7, marketMidUp: 60 } },
+      { row: { ticker: "EX-TIE" }, radar: { ticker: "EX-TIE", marketMidUp: 50 } },
+      { row: { ticker: "EX-FLAT", spot: 50000 } },
+      { row: { ticker: "EX-NOSPOT", spot: null }, radar: { ticker: "EX-NOSPOT", marketMidUp: 60 } },
+      { row: { ticker: "EX-NOSTRIKE", floorStrike: null }, radar: { ticker: "EX-NOSTRIKE", marketMidUp: 60 } },
+      { row: { ticker: "EX-NORADAR" } },
+      { row: { ticker: "EX-NOMID" }, radar: { ticker: "EX-NOMID", marketMidUp: null } },
+    ];
+    for (const e of excluded) {
+      rows.push(gradedRow({ spot: 50010, floorStrike: 50000, ...e.row } as Partial<EvidenceRow>));
+      if (e.radar) radar.push(radarRow(e.radar));
+    }
+
+    const edge = buildEdgeConfidence(rows, radar);
+    expect(edge.n).toBe(25);
+    expect(edge.kronosAccuracyPct).toBe(80);
+    const byKey = Object.fromEntries(edge.baselines.map((b) => [b.key, b]));
+
+    expect(byKey.market!).toMatchObject({
+      n: 25, accuracyPct: 60, gapPct: 20, ciLowPct: -9.94, ciHighPct: 49.94,
+      requiredN: 115, verdict: "not clear yet",
+    });
+    expect(byKey.always_up!).toMatchObject({
+      accuracyPct: 40, gapPct: 40, ciLowPct: 20.4, ciHighPct: 59.6,
+      requiredN: 20, verdict: "ahead",
+    });
+    expect(byKey.coin_flip!).toMatchObject({
+      accuracyPct: 50, gapPct: 30, requiredN: 20, verdict: "ahead",
+    });
+    expect(byKey.coin_flip!.ciLowPct!).toBeGreaterThan(0);
+    expect(byKey.coin_flip!.ciHighPct!).toBeLessThan(50);
+    expect(byKey.momentum!).toMatchObject({
+      accuracyPct: 60, gapPct: 20, ciLowPct: -9.94, ciHighPct: 49.94,
+      requiredN: 115, verdict: "not clear yet",
+    });
+    expect(edge.note).toContain("50–50 market quotes");
+  });
+
+  test("reports behind when the range stays below zero", () => {
+    const rows: EvidenceRow[] = [];
+    const radar: RadarEvidenceRow[] = [];
+    for (let i = 0; i < EDGE_MIN_SAMPLE; i++) {
+      const ticker = `BEHIND-${i}`;
+      rows.push(gradedRow({ ticker, direction: "UP", result: "DOWN", correct: false, spot: 49990, floorStrike: 50000 }));
+      radar.push(radarRow({ ticker, result: "DOWN", marketMidUp: 40 }));
+    }
+    const edge = buildEdgeConfidence(rows, radar);
+    expect(edge.n).toBe(EDGE_MIN_SAMPLE);
+    expect(edge.kronosAccuracyPct).toBe(0);
+    const byKey = Object.fromEntries(edge.baselines.map((b) => [b.key, b]));
+    expect(byKey.market!).toMatchObject({
+      accuracyPct: 100, gapPct: -100, ciLowPct: -100, ciHighPct: -100,
+      requiredN: null, verdict: "behind",
+    });
+    expect(byKey.coin_flip!).toMatchObject({
+      gapPct: -50, requiredN: null, verdict: "behind",
+    });
+    expect(byKey.coin_flip!.ciHighPct!).toBeLessThan(0);
   });
 });
