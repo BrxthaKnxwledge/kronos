@@ -988,6 +988,140 @@ function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshS
   );
 }
 
+// ---------- Discord webhook alerts (device-local) ----------
+// Same behavior as the static-preview build: the webhook URL is stored only
+// on this device (localStorage, password input, never embedded in the bundle
+// or sent to the Kronos server), and the minute-5 call is posted while this
+// page is open. Closed-page alerts need the server (Web Push above).
+const DISCORD_PREF_KEY = "kronos-discord-alerts";
+const DISCORD_SENT_KEY = "kronos-discord-sent";
+type DiscordPref = { enabled: boolean; webhook: string };
+
+function readDiscordPref(): DiscordPref {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(DISCORD_PREF_KEY) || "{}") as Partial<DiscordPref>;
+    return {
+      enabled: parsed.enabled === true,
+      webhook: typeof parsed.webhook === "string" ? parsed.webhook : "",
+    };
+  } catch {
+    return { enabled: false, webhook: "" };
+  }
+}
+
+function validDiscordWebhook(value: string): boolean {
+  return /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/\d+\/[\w-]+$/.test(value.trim());
+}
+
+async function sendDiscord(webhook: string, content: string): Promise<void> {
+  const res = await fetch(webhook.trim(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content: content.slice(0, 1900) }),
+  });
+  if (!res.ok) throw new Error(`Discord ${res.status}`);
+}
+
+function DiscordAlertsCard({ win, recorded }: {
+  win: State["window"];
+  recorded: State["recorded"];
+}) {
+  const [pref, setPref] = useState<DiscordPref>(() =>
+    typeof localStorage === "undefined" ? { enabled: false, webhook: "" } : readDiscordPref());
+  const [note, setNote] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const save = (next: DiscordPref) => {
+    setPref(next);
+    try { localStorage.setItem(DISCORD_PREF_KEY, JSON.stringify(next)); } catch { /* session only */ }
+  };
+
+  // Minute-5 alert while the page is open: once per window ticker, only for
+  // the recorded call (never a live preview read).
+  useEffect(() => {
+    if (!pref.enabled || !validDiscordWebhook(pref.webhook) || !win || !recorded?.direction) return;
+    let sent: string[] = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem(DISCORD_SENT_KEY) || "[]") as unknown;
+      if (Array.isArray(parsed)) sent = parsed.filter((t): t is string => typeof t === "string");
+    } catch { /* fresh list */ }
+    if (sent.includes(win.ticker)) return;
+    const side = recorded.direction === "UP" ? "▲ UP" : "▼ DOWN";
+    const prob = recorded.probDir != null ? ` ${recorded.probDir.toFixed(1)}%` : "";
+    const outcome = recorded.trade ? "$5 paper trade" : "NO TRADE";
+    const content = `⏱️ KRONOS minute-5 — ${etTime(win.openTime)}–${etTime(win.closeTime)} ET · ${side}${prob} · ${outcome} · Paper only.`;
+    let cancelled = false;
+    void sendDiscord(pref.webhook, content)
+      .then(() => {
+        if (cancelled) return;
+        try {
+          localStorage.setItem(DISCORD_SENT_KEY, JSON.stringify([...sent, win.ticker].slice(-50)));
+        } catch { /* dedupe best effort */ }
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [pref.enabled, pref.webhook, win, recorded]);
+
+  const sendTest = async () => {
+    if (!validDiscordWebhook(pref.webhook)) {
+      setNote("Enter a valid Discord webhook URL first.");
+      return;
+    }
+    setSending(true);
+    setNote("Sending test…");
+    try {
+      await sendDiscord(pref.webhook, "⏱️ KRONOS test alert — Discord alerts connected. Paper only.");
+      setNote("✓ Test sent to Discord.");
+    } catch (e) {
+      setNote(`Test failed: ${e instanceof Error ? e.message : "network error"}`);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <section id="kronos-discord" aria-label="Discord alerts" className="panel p-4 mt-3" style={{ scrollMarginTop: 16 }}>
+      <h2 className="panel-title" style={{ fontSize: 11, letterSpacing: "0.16em" }}>DISCORD ALERTS</h2>
+      <p className="text-sm mt-2 leading-snug">
+        Minute-5 Kronos call to your Discord channel while this page is open. Webhook is stored only on this device. Closed-page alerts need a server.
+      </p>
+      <label className="block mt-3 text-xs font-bold">
+        Discord webhook URL
+        <input
+          type="password"
+          autoComplete="off"
+          value={pref.webhook}
+          onChange={(e) => save({ ...pref, webhook: e.target.value })}
+          placeholder="https://discord.com/api/webhooks/…"
+          className="mt-1 block w-full min-h-12 px-3 rounded border border-[var(--border)] bg-transparent text-sm font-normal"
+        />
+      </label>
+      <label className="mt-3 flex items-center gap-3 text-sm min-h-12">
+        <input
+          type="checkbox"
+          checked={pref.enabled}
+          onChange={(e) => save({ ...pref, enabled: e.target.checked })}
+          className="h-5 w-5"
+        />
+        Send the minute-5 call to Discord while this page is open
+      </label>
+      <div className="mt-2 flex gap-2 flex-wrap">
+        <button type="button" onClick={() => void sendTest()} disabled={sending}
+          className="px-4 py-2 min-h-12 rounded border border-[var(--border)] font-bold text-sm disabled:opacity-50">
+          {sending ? "Sending…" : "Send test"}
+        </button>
+        {pref.webhook && (
+          <button type="button" onClick={() => { save({ enabled: false, webhook: "" }); setNote("Webhook cleared from this device."); }}
+            className="px-4 py-2 min-h-12 rounded border border-[var(--border)] font-bold text-sm">
+            Clear
+          </button>
+        )}
+      </div>
+      {note && <p className="text-xs text-[var(--dim)] mt-2">{note}</p>}
+    </section>
+  );
+}
+
 const EvidencePanel = memo(function EvidencePanel({ d }: { d: State }) {
   const ev = d.evidence;
   const ec = ev.edgeConfidence;
@@ -2325,6 +2459,7 @@ export function App() {
             {/* DEEP THINK QUIET ZONE CARD + DETAIL + RADAR (all radar shadow weight 0) */}
             <QuietZoneCard d={d} pref={quietPref} setPref={setQuietPref} eff={eff} counters={quietCounters} />
             <AlertsCard ticker={win?.ticker ?? null} refreshSignal={`${win?.ticker ?? ""}|${ledgerTotal}|${d.record.right + d.record.wrong}`} />
+            <DiscordAlertsCard win={win ?? null} recorded={d.recorded} />
             <QuietPanel d={d} />
             {d.radar ? (
               <>
@@ -2454,6 +2589,9 @@ export function App() {
               <p className="mt-1">Quiet Zone: your $ threshold (default $40, Kronos pick) replaces the near-target distance in the live read; canonical brain near target (≤5bp/≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min), or chop+low vol+low edge (&lt;4.0pts) → QUIET/WAIT, confidence capped at the server Quiet cap{brain ? ` (currently ${brain.quiet.cap.toFixed(1)})` : ""}, NO TRADE forced, exact reasons labeled, uncapped vs capped shadow-logged and graded on official settlement. Record rules unchanged.</p>
               <p className="mt-1">Brain: the original 29 factors alone (including factor 16's Kalshi market-price input) — available factors weighted, unavailable weight 0, labeled, never invented, renormalized transparently. Flip Radar, Settlement Lens, Weather Ensemble (10,000 paths), Scalp Radar, Shadow12, and the τ<sub>eff</sub> lens are shadow/display weight 0 and never move the call, $5 book, or record; minute-5 radar readings are logged and Brier-graded. Earlier windows keep their recorded brain tag and graded history exactly as recorded — nothing rewritten or regraded.</p>
               <p className="mt-1">A ~50% lean is a coin flip. NO TRADE never means no call — it means the price wasn't worth $5.</p>
+              {typeof window !== "undefined" && window.__KRONOS_BUILD__ && (
+                <p className="mt-1">Build {window.__KRONOS_BUILD__.version} · {window.__KRONOS_BUILD__.builtAt.slice(0, 10)}</p>
+              )}
             </footer>
           </>
         )}

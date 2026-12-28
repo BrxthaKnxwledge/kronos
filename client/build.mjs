@@ -6,15 +6,41 @@
 // define, asset naming, tailwind plugin).
 
 import { buildClient } from "@hatch/space-sdk/build";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The Space builder normally sets this flag. GitHub builds run this script
 // directly, so set it here to allow the SDK client build.
 process.env.HATCH_SPACES_BUILD_DRIVER ||= "1";
+
+// Clean previously built assets first: hashed filenames change every build,
+// and a deploy that only adds files (the old gh-pages flatten-overwrite)
+// accumulated orphan bundles that stayed publicly served. The output tree
+// must contain exactly this build's files — a clean-tree deploy source.
+const distAssets = join(dirname(fileURLToPath(import.meta.url)), "dist", "assets");
+await rm(distAssets, { recursive: true, force: true });
+
 await buildClient();
+
+// ---- Build version stamp ---------------------------------------------------
+// Shown in the client footer so a served page always says which build it is
+// (the static preview previously carried no version label). Source order:
+// KRONOS_BUILD_VERSION, CI commit SHA, local git HEAD, package version.
+const buildVersion = (() => {
+  const fromEnv = process.env.KRONOS_BUILD_VERSION?.trim();
+  if (fromEnv) return fromEnv.slice(0, 40);
+  const sha = process.env.GITHUB_SHA?.trim();
+  if (sha) return sha.slice(0, 7);
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim().slice(0, 40);
+  } catch {
+    return "unknown";
+  }
+})();
+const builtAt = new Date().toISOString();
 
 // ---- Kronos PWA files (iOS Home Screen + Web Push) -------------------------
 // The Space daemon serves index.html at the document base and built files
@@ -52,10 +78,22 @@ const icon512 = await emitHashed("icon-512.png", "icon-512");
 const iconMaskable = await emitHashed("icon-maskable-512.png", "icon-maskable-512");
 const swFile = await emitHashed("sw.js", "sw");
 
+// Manifest scope/start_url/id are injected here, not hand-kept in the source
+// manifest: the manifest is served from assets/pwa/, so "../../" resolves to
+// the app root at any mount prefix (Space slug path, Pages subpath, proxy
+// prefix). A bare "./" would scope the installed app to assets/pwa/ and the
+// page itself would fall outside the scope.
+const APP_ROOT_FROM_PWA = "../../";
 const manifestText = (await readFile(join(srcDir, "manifest.json"), "utf8"))
   .replaceAll("__ICON_192__", icon192)
   .replaceAll("__ICON_512__", icon512)
-  .replaceAll("__ICON_MASKABLE_512__", iconMaskable);
+  .replaceAll("__ICON_MASKABLE_512__", iconMaskable)
+  .replaceAll("__APP_ROOT__", APP_ROOT_FROM_PWA);
+const manifestParsed = JSON.parse(manifestText);
+if (manifestParsed.scope !== APP_ROOT_FROM_PWA || manifestParsed.start_url !== APP_ROOT_FROM_PWA) {
+  throw new Error("manifest scope/start_url injection failed");
+}
+if (manifestText.includes("__")) throw new Error("manifest has unreplaced placeholders");
 const manifestBytes = Buffer.from(manifestText, "utf8");
 const manifestFile = `manifest.${shortHash(manifestBytes)}.json`;
 await writeFile(join(outDir, manifestFile), manifestBytes);
@@ -75,6 +113,12 @@ const tags = [
   // Manifest fetches omit cookies unless asked otherwise; the Space host
   // requires its session cookie for built assets, so request credentials.
   `<link rel="manifest" href="./assets/pwa/${manifestFile}" crossorigin="use-credentials" />`,
-  `<script>window.__KRONOS_PWA__=${pwaConfig};</script>`,
+  `<script>window.__KRONOS_PWA__=${pwaConfig};window.__KRONOS_BUILD__=${JSON.stringify({ version: buildVersion, builtAt })};</script>`,
 ].join("\n    ");
 await writeFile(distIndex, html.replace(MARKER, tags));
+// Machine-readable stamp beside index.html for deploy verification.
+await writeFile(
+  join(here, "dist", "build-stamp.json"),
+  JSON.stringify({ version: buildVersion, builtAt }, null, 2) + "\n",
+);
+console.log(`[build] Kronos client ${buildVersion} built ${builtAt}`);

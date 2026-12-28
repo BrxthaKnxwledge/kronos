@@ -18,6 +18,18 @@ function fallbackUrl() {
   }
 }
 
+// Only same-origin URLs may be opened/shown: a push payload must never steer
+// a notification click (or icon fetch) to an arbitrary site.
+function sameOriginUrl(value) {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const url = new URL(value, fallbackUrl());
+    return url.origin === self.location.origin ? url.href : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 self.addEventListener("push", (event) => {
   let data = {};
   try {
@@ -29,17 +41,18 @@ self.addEventListener("push", (event) => {
   const title = typeof data.title === "string" && data.title ? data.title : "Kronos";
   const options = {
     body: typeof data.body === "string" ? data.body : "",
-    data: { url: typeof data.url === "string" && data.url ? data.url : fallbackUrl() },
+    data: { url: sameOriginUrl(data.url) ?? fallbackUrl() },
   };
   if (typeof data.tag === "string" && data.tag) options.tag = data.tag;
-  if (typeof data.icon === "string" && data.icon) options.icon = data.icon;
+  const icon = sameOriginUrl(data.icon);
+  if (icon) options.icon = icon;
   event.waitUntil(self.registration.showNotification(title, options));
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification.data || {};
-  const target = typeof data.url === "string" && data.url ? data.url : fallbackUrl();
+  const target = sameOriginUrl(data.url) ?? fallbackUrl();
   event.waitUntil((async () => {
     try {
       const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
