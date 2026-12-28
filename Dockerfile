@@ -57,7 +57,7 @@ COPY --from=build /app/node_modules/@libsql ./node_modules/@libsql
 COPY --from=build /app/node_modules/libsql ./node_modules/libsql
 
 USER bun
-VOLUME ["/data"]
+# VOLUME ["/data"]
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
