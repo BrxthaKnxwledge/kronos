@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  auditRow, isProofCaptured, proofSourceLabel, recordedCardOf, summarizeAudit,
-  type AuditRowInput,
+  auditRow, isOverGrace, isProofCaptured, proofSourceLabel, recordedCardOf, rowOverGraceMs,
+  summarizeAudit, summarizeTiming, type AuditRowInput,
 } from "../src/audit";
 
 function baseRow(overrides: Partial<AuditRowInput> = {}): AuditRowInput {
@@ -343,5 +343,48 @@ describe("audit summary", () => {
     expect(summary.proofCaptured).toBe(0);
     expect(summary.proofLegacy).toBe(1);
     expect(summary.allMatch).toBe(true);
+  });
+});
+
+describe("lock timing summary", () => {
+  test("counts over-grace rows with stored and legacy grace", () => {
+    const rows = [
+      baseRow({ fetchMs: 1_000, lockDelayMs: 25_000, graceMs: 20_000 }),
+      baseRow({ ticker: "KXBTC15M-WIDE-00", fetchMs: 3_000, lockDelayMs: 25_000, graceMs: 30_000 }),
+      baseRow({ ticker: "KXBTC15M-LEGACY-00", fetchMs: 2_000, lockDelayMs: 21_000, graceMs: null }),
+      baseRow({ ticker: "KXBTC15M-MISSED-00", fetchMs: null, lockDelayMs: null, graceMs: null }),
+    ];
+    expect(rowOverGraceMs(rows[0]!)).toBe(5_000);
+    expect(isOverGrace(rows[0]!)).toBe(true);
+    expect(rowOverGraceMs(rows[1]!)).toBe(-5_000);
+    expect(isOverGrace(rows[1]!)).toBe(false);
+    expect(isOverGrace(rows[2]!)).toBe(true);
+    expect(rowOverGraceMs(rows[3]!)).toBeNull();
+    expect(isOverGrace(rows[3]!)).toBe(false);
+    expect(summarizeTiming(rows)).toEqual({
+      timed: 3,
+      withinGrace: 1,
+      overGrace: 2,
+      fetchAvgMs: 2_000,
+      fetchMaxMs: 3_000,
+      lockDelayAvgMs: 23_667,
+      lockDelayMaxMs: 25_000,
+      maxOverGraceMs: 5_000,
+    });
+  });
+
+  test("returns zero counts and null values when no row has lock timing", () => {
+    expect(summarizeTiming([
+      baseRow({ fetchMs: null, lockDelayMs: null, graceMs: null }),
+    ])).toEqual({
+      timed: 0,
+      withinGrace: 0,
+      overGrace: 0,
+      fetchAvgMs: null,
+      fetchMaxMs: null,
+      lockDelayAvgMs: null,
+      lockDelayMaxMs: null,
+      maxOverGraceMs: null,
+    });
   });
 });

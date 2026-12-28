@@ -34,7 +34,10 @@ import * as schema from "./schema";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
 import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, type VapidKeys } from "./push";
 import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
-import { MINUTE_5_FETCH_GRACE_MS, MINUTE_5_LOCK_OFFSET_MS, minute5InputCutoffMs, summarizeAudit } from "./audit";
+import {
+  MINUTE_5_FETCH_GRACE_MS, MINUTE_5_LOCK_OFFSET_MS, isOverGrace, minute5InputCutoffMs,
+  summarizeAudit, summarizeTiming,
+} from "./audit";
 import { buildEvidence } from "./evidence";
 import {
   buildFactorInputReceipt, factorInputsOf, pointInTimeSummaryOf,
@@ -2262,9 +2265,15 @@ const historyRequest = z.object({
   status: z.enum(["all", "graded", "pending", "missed", "void"]).default("all"),
   result: z.enum(["all", "UP", "DOWN"]).default("all"),
   trade: z.enum(["all", "trade", "none"]).default("all"),
-  flag: z.enum(["all", "quiet", "late"]).default("all"),
+  flag: z.enum(["all", "quiet", "late", "over-grace"]).default("all"),
   range: z.enum(["all", "24h", "7d", "30d"]).default("all"),
   search: z.string().max(100).default(""),
+});
+const timingSummarySchema = z.object({
+  timed: z.number(), withinGrace: z.number(), overGrace: z.number(),
+  fetchAvgMs: z.number().nullable(), fetchMaxMs: z.number().nullable(),
+  lockDelayAvgMs: z.number().nullable(), lockDelayMaxMs: z.number().nullable(),
+  maxOverGraceMs: z.number().nullable(),
 });
 const historyResponse = z.object({
   rows: z.array(historyRowSchema),
@@ -2275,7 +2284,8 @@ const historyResponse = z.object({
     proofCaptured: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(), void: z.number(),
     failed: z.array(auditFailureSchema),
   }),
-  filtered: z.object({ right: z.number(), wrong: z.number(), trades: z.number(), pnl: z.number() }),
+  timing: timingSummarySchema,
+  filtered: z.object({ right: z.number(), wrong: z.number(), trades: z.number(), pnl: z.number(), overGrace: z.number() }),
 });
 
 type HistoryArgs = z.infer<typeof historyRequest>;
@@ -2300,12 +2310,14 @@ async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof
     if (args.trade === "none" && r.trade) return false;
     if (args.flag === "quiet" && !r.quiet) return false;
     if (args.flag === "late" && !r.late) return false;
+    if (args.flag === "over-grace" && !isOverGrace(r)) return false;
     if (cutoff != null && new Date(r.closeTime).getTime() < cutoff) return false;
     if (search && !r.ticker.toLowerCase().includes(search)) return false;
     return true;
   });
-  let right = 0, wrong = 0, trades = 0, pnlTotal = 0;
+  let right = 0, wrong = 0, trades = 0, pnlTotal = 0, overGrace = 0;
   for (const r of filteredRows) {
+    if (isOverGrace(r)) overGrace++;
     if (r.status !== "graded") continue;
     if (r.correct === true) right++;
     else if (r.correct === false) wrong++;
@@ -2319,7 +2331,8 @@ async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof
     filteredTotal: filteredRows.length,
     hasMore: args.offset + page.length < filteredRows.length,
     summary: summarizeAudit(allRows),
-    filtered: { right, wrong, trades, pnl: Math.round(pnlTotal * 100) / 100 },
+    timing: summarizeTiming(allRows),
+    filtered: { right, wrong, trades, pnl: Math.round(pnlTotal * 100) / 100, overGrace },
   };
 }
 
@@ -2921,7 +2934,7 @@ export const Actions = {
   }),
 
   getHistory: defineAction({
-    description: "Returns one page of the full Kronos window history (newest first) with server-side filters (status, result, paper trade, flag, date range, ticker search), totals across all history and matching filters, audit summary over all rows, and filtered record totals. Pages are limited to 100 rows; no live feed fetch.",
+    description: "Returns one page of the full Kronos window history (newest first) with server-side filters (status, result, paper trade, flag including over-grace, date range, ticker search), totals across all history and matching filters, audit summary and lock timing summary over all rows, and filtered record totals including over-grace count. Pages are limited to 100 rows; no live feed fetch.",
     request: historyRequest,
     response: historyResponse,
     async handler(ctx, args) {

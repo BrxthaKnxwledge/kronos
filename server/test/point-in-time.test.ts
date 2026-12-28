@@ -551,6 +551,19 @@ describe("point-in-time recording and audit", () => {
         ticker: "KXBTC15M-PIT-GRACE-NARROW", group: "inputs",
         message: "Factor input is after the lock time (rank 2)",
       });
+      expect(history.timing).toEqual({
+        timed: 2, withinGrace: 1, overGrace: 1,
+        fetchAvgMs: 25_000, fetchMaxMs: 25_000,
+        lockDelayAvgMs: 25_000, lockDelayMaxMs: 25_000,
+        maxOverGraceMs: 5_000,
+      });
+      expect(history.filtered.overGrace).toBe(1);
+
+      const overGrace = await callAction(app, "getHistory", { limit: 10, flag: "over-grace" });
+      expect(overGrace.filteredTotal).toBe(1);
+      expect(overGrace.rows.map((r: { ticker: string }) => r.ticker)).toEqual(["KXBTC15M-PIT-GRACE-NARROW"]);
+      expect(overGrace.timing.overGrace).toBe(1);
+      expect(overGrace.filtered.overGrace).toBe(1);
     } finally {
       await db.cleanup();
     }

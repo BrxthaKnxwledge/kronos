@@ -42,6 +42,17 @@ export type AuditSummary = {
   failed: AuditFailure[];
 };
 
+export type TimingSummary = {
+  timed: number;
+  withinGrace: number;
+  overGrace: number;
+  fetchAvgMs: number | null;
+  fetchMaxMs: number | null;
+  lockDelayAvgMs: number | null;
+  lockDelayMaxMs: number | null;
+  maxOverGraceMs: number | null;
+};
+
 export type AuditPointInTime = {
   version: number;
   lockedAt: string | null;
@@ -60,6 +71,8 @@ export type AuditFactorInput = {
 export type AuditRowInput = {
   ticker: string;
   openTime?: string | null;
+  fetchMs?: number | null;
+  lockDelayMs?: number | null;
   graceMs?: number | null;
   status: string;
   direction: string | null;
@@ -131,6 +144,19 @@ export function rowGraceMs(r: { graceMs?: number | null }): number {
   return typeof stored === "number" && Number.isFinite(stored) && stored >= 0
     ? stored
     : LEGACY_MINUTE_5_FETCH_GRACE_MS;
+}
+
+// Positive means the lock landed after this row's stored grace. Null means
+// the row has no lock-delay measurement (missed or old rows).
+export function rowOverGraceMs(r: { lockDelayMs?: number | null; graceMs?: number | null }): number | null {
+  const delay = r.lockDelayMs;
+  if (typeof delay !== "number" || !Number.isFinite(delay)) return null;
+  return delay - rowGraceMs(r);
+}
+
+export function isOverGrace(r: { lockDelayMs?: number | null; graceMs?: number | null }): boolean {
+  const excess = rowOverGraceMs(r);
+  return excess != null && excess > 0;
 }
 
 export function minute5InputCutoffMs(openMs: number, graceMs: number = MINUTE_5_FETCH_GRACE_MS): number {
@@ -325,6 +351,53 @@ export function auditRow(r: AuditRowInput): AuditRowSummary {
     settlementFailures,
     failures,
     mismatches: failures.length,
+  };
+}
+
+export function summarizeTiming(
+  rows: Array<Pick<AuditRowInput, "fetchMs" | "lockDelayMs" | "graceMs">>,
+): TimingSummary {
+  let timed = 0;
+  let withinGrace = 0;
+  let overGrace = 0;
+  let fetchCount = 0;
+  let fetchSum = 0;
+  let fetchMaxMs: number | null = null;
+  let delayCount = 0;
+  let delaySum = 0;
+  let lockDelayMaxMs: number | null = null;
+  let maxOverGraceMs: number | null = null;
+
+  for (const r of rows) {
+    const fetchMs = r.fetchMs;
+    if (typeof fetchMs === "number" && Number.isFinite(fetchMs)) {
+      fetchCount++;
+      fetchSum += fetchMs;
+      fetchMaxMs = fetchMaxMs == null ? fetchMs : Math.max(fetchMaxMs, fetchMs);
+    }
+    const excess = rowOverGraceMs(r);
+    if (excess == null || r.lockDelayMs == null) continue;
+    timed++;
+    delayCount++;
+    delaySum += r.lockDelayMs;
+    lockDelayMaxMs = lockDelayMaxMs == null ? r.lockDelayMs : Math.max(lockDelayMaxMs, r.lockDelayMs);
+    if (excess > 0) {
+      overGrace++;
+      maxOverGraceMs = maxOverGraceMs == null ? excess : Math.max(maxOverGraceMs, excess);
+    } else {
+      withinGrace++;
+    }
+  }
+
+  return {
+    timed,
+    withinGrace,
+    overGrace,
+    fetchAvgMs: fetchCount ? Math.round(fetchSum / fetchCount) : null,
+    fetchMaxMs,
+    lockDelayAvgMs: delayCount ? Math.round(delaySum / delayCount) : null,
+    lockDelayMaxMs,
+    maxOverGraceMs,
   };
 }
 

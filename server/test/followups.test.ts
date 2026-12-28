@@ -251,7 +251,7 @@ describe("void markets", () => {
       expect(history.summary.void).toBe(1);
       expect(history.summary.checked).toBe(0);
       expect(history.summary.allMatch).toBe(true);
-      expect(history.filtered).toEqual({ right: 0, wrong: 0, trades: 0, pnl: 0 });
+      expect(history.filtered).toEqual({ right: 0, wrong: 0, trades: 0, pnl: 0, overGrace: 0 });
     } finally {
       await db.cleanup();
     }

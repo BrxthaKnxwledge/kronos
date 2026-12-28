@@ -2,13 +2,13 @@ import { api, type ApiResponse } from "./api";
 
 export type HistoryPage = ApiResponse<typeof api, "getHistory">;
 export type HistoryRow = HistoryPage["rows"][number];
-export type HistoryMeta = Pick<HistoryPage, "total" | "filteredTotal" | "summary" | "filtered">;
+export type HistoryMeta = Pick<HistoryPage, "total" | "filteredTotal" | "summary" | "filtered" | "timing">;
 
 export type HistoryFilters = {
   status: "all" | "graded" | "pending" | "missed" | "void";
   result: "all" | "UP" | "DOWN";
   trade: "all" | "trade" | "none";
-  flag: "all" | "quiet" | "late";
+  flag: "all" | "quiet" | "late" | "over-grace";
   range: "all" | "24h" | "7d" | "30d";
   search: string;
 };
@@ -22,6 +22,7 @@ const HISTORY_EXPORT_LIMIT = 100;
 
 export const historyMetaOf = (page: HistoryPage): HistoryMeta => ({
   total: page.total, filteredTotal: page.filteredTotal, summary: page.summary, filtered: page.filtered,
+  timing: page.timing,
 });
 
 /**

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { auditRow, isProofCaptured, proofSourceLabel, rowGraceMs, type AuditRowSummary } from "../../server/src/audit";
+import { auditRow, isProofCaptured, proofSourceLabel, rowGraceMs, rowOverGraceMs, type AuditRowSummary } from "../../server/src/audit";
 import {
   DEFAULT_HISTORY_FILTERS, HISTORY_PAGE_SIZE, downloadHistoryRows, fetchAllHistoryRows, historyMetaOf,
   type HistoryFilters, type HistoryMeta, type HistoryRow,
@@ -202,7 +202,7 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
     : r.status !== "graded" ? "Proof: pending settlement"
       : a.proofCaptured ? "Proof: raw Kalshi snapshot" : "Proof: legacy row from stored fields";
   const graceMs = rowGraceMs(r);
-  const overGraceMs = r.lockDelayMs != null ? r.lockDelayMs - graceMs : null;
+  const overGraceMs = rowOverGraceMs(r);
 
   return (
     <article className="border-b border-[var(--border)]" aria-label={`Audit window ${r.ticker}`}>
@@ -336,6 +336,7 @@ export function AuditPanel() {
     || filters.flag !== "all" || filters.range !== "all" || filters.search.trim() !== "";
   const set = <K extends keyof HistoryFilters,>(key: K, value: HistoryFilters[K]) => setFilters((prev) => ({ ...prev, [key]: value }));
   const a = meta?.summary ?? null;
+  const t = meta?.timing ?? null;
   const f = meta?.filtered ?? null;
   const allMatch = a ? a.allMatch : true;
   const hasMore = !loading && !!meta && rows.length < meta.filteredTotal;
@@ -391,6 +392,23 @@ export function AuditPanel() {
               Proof: <strong style={{ color: "var(--accent)" }}>{a.proofCaptured}</strong> raw Kalshi snapshots ·
               {" "}<strong style={{ color: a.proofLegacy ? "var(--accent)" : "var(--dim)" }}>{a.proofLegacy}</strong> legacy rows from stored fields.
             </p>
+            {t && (
+              <div className="mt-2 pt-2 border-t border-[var(--border)]" role="group" aria-label="Timing summary">
+                <div className="flex items-baseline justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] font-bold tracking-[0.16em] text-[var(--dim)]">⏱ TIMING SUMMARY</span>
+                  <strong className="text-sm" style={{ color: t.overGrace > 0 ? "var(--down)" : "var(--up)" }}>
+                    {t.overGrace > 0 ? `⚠ ${t.overGrace} OVER GRACE` : "✓ 0 OVER GRACE"}
+                  </strong>
+                </div>
+                <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+                  {t.timed} timed rows · {t.withinGrace} within grace · {t.overGrace} over grace.
+                  Fetch avg {fmtTiming(t.fetchAvgMs)} · max {fmtTiming(t.fetchMaxMs)}.
+                  Lock delay avg {fmtTiming(t.lockDelayAvgMs)} · max {fmtTiming(t.lockDelayMaxMs)}.
+                  {t.maxOverGraceMs != null && <> Largest excess {fmtTiming(t.maxOverGraceMs)}.</>}
+                  {t.timed === 0 && " New locks store fetch time, lock delay, and grace."}
+                </p>
+              </div>
+            )}
             {a.failed.length > 0 && (
               <ul className="mt-2 space-y-1" aria-label="Audit mismatches">
                 {a.failed.map((failure, i) => (
@@ -445,6 +463,7 @@ export function AuditPanel() {
             <option value="all">All</option>
             <option value="quiet">Quiet Zone</option>
             <option value="late">Late lock</option>
+            <option value="over-grace">Over grace</option>
           </select>
         </label>
         <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">
@@ -473,7 +492,12 @@ export function AuditPanel() {
         )}
         <span className="text-xs text-[var(--dim)]">
           {f && !loading
-            ? `Filtered record: ${f.right}R–${f.wrong}W · $5 book ${f.pnl >= 0 ? "+" : "−"}$${Math.abs(f.pnl).toFixed(2)} on ${f.trades} trades`
+            ? (
+              <>
+                Filtered record: {f.right}R–{f.wrong}W · $5 book {f.pnl >= 0 ? "+" : "−"}${Math.abs(f.pnl).toFixed(2)} on {f.trades} trades ·{" "}
+                <strong style={{ color: f.overGrace > 0 ? "var(--down)" : "var(--dim)" }}>{f.overGrace} over grace</strong>
+              </>
+            )
             : !loading && error ? "Filtered record unavailable" : "Loading filtered record…"}
         </span>
         {meta && meta.filteredTotal > 0 && !loading && (
