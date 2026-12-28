@@ -366,7 +366,7 @@ export function AuditPanel() {
         }}>
         <div className="flex items-baseline justify-between gap-2 flex-wrap">
           <span className="text-[11px] font-bold tracking-[0.16em]" style={{ color: allMatch ? "var(--up)" : "var(--down)" }}>
-            ✓ CARD ↔ ROW CHECK
+            ✓ CARD ↔ ROW CHECK · ALL ROWS
           </span>
           <strong className="text-sm" style={{ color: allMatch ? "var(--up)" : "var(--down)" }}>
             {!a
@@ -380,6 +380,11 @@ export function AuditPanel() {
         </div>
         {a ? (
           <>
+            {activeFilters && (
+              <p className="text-xs mt-1 leading-snug" style={{ color: "var(--accent)" }}>
+                Scope: all rows. This check covers all {a.total} recorded rows, not only the {meta?.filteredTotal ?? 0} matching windows.
+              </p>
+            )}
             <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
               After a window locks, the call card reads its recorded row. This check compares card values, lock receipt,
               point-in-time inputs, and settlement math to the stored row. Mismatches: card <strong style={{ color: a.cardMismatches ? "var(--down)" : "var(--up)" }}>{a.cardMismatches}</strong>
@@ -410,7 +415,7 @@ export function AuditPanel() {
               </div>
             )}
             {a.failed.length > 0 && (
-              <ul className="mt-2 space-y-1" aria-label="Audit mismatches">
+              <ul className="mt-2 space-y-1" aria-label="Audit mismatches, all rows">
                 {a.failed.map((failure, i) => (
                   <li key={`${failure.ticker}-${failure.group}-${i}`} className="text-xs leading-snug" style={{ color: "var(--down)" }}>
                     ⚠ {failure.ticker} · {failure.message}
