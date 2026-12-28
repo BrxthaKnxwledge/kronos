@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#0a0405" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Kronos" />
+    <!-- Empty inline icon: stops the browser fetching /favicon.ico before
+         the build runs. Kronos PWA links (hashed favicon, apple-touch-icon,
+         manifest + service worker config) are injected by client/build.mjs
+         under ./assets/pwa/ at the marker below (the Space daemon serves
+         built files only under ./assets/*; root files 404). -->
+    <!-- kronos-pwa -->
+    <title>Kronos</title>
+    <script src="./src/main.tsx" type="module"></script>
+  </head>
+  <body>
+    <div
+      data-generated-space-root=""
+    ></div>
+  </body>
+</html>

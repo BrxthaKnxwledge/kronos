@@ -1,0 +1,62 @@
+# Deploy Kronos with Docker
+
+This runs the standalone server in one container. It serves the web app and `/actions`, applies the database migrations at startup (up to 0013), and runs its own minute-aligned lock/grade timer. No browser tab, manual refresh, or external cron is needed for the minute-5 lock and settlement grading. The container listens on plain HTTP port 3000. Put HTTPS in front of it (Caddy, nginx, or your host's HTTPS proxy), because iPhone Home Screen push alerts need HTTPS.
+
+## 1. Build the image
+
+```bash
+docker build -t kronos .
+```
+
+## 2. Run with a persistent disk
+
+```bash
+docker volume create kronos-data
+
+docker run -d --name kronos --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 \
+  -v kronos-data:/data \
+  -e AUTH_USER=kronos \
+  -e AUTH_PASSWORD='choose-a-long-password' \
+  kronos
+```
+
+- `/data` holds the SQLite database at `/data/kronos.db`. Keep one container using this disk. Do not run several copies on the same file database.
+- The container runs as user `bun` (uid 1000). Docker named volumes work as they are. For a host bind mount or a platform disk at `/data`, make it writable by uid 1000, for example: `sudo chown -R 1000:1000 /srv/kronos-data`. If your host cannot do that, start the container with `--user 0:0`.
+- Set `AUTH_USER` and `AUTH_PASSWORD` to require a browser username/password prompt (HTTP Basic auth). If both are empty, anyone with the URL can open the app and call `/actions`. Do not expose the action endpoint without auth.
+- Optional: set `LOCK_INTERVAL_MS` (default `60000`, minimum `5000`; `0` turns the lock timer off for local tests only) and `ALERT_INTERVAL_MS` (default `60000`; `0` makes timer ticks skip push alert checks, but keeps the lock/grade timer running). Set `BASE_PATH` only when serving under a path prefix. Do not set `LOCK_INTERVAL_MS=0` in production.
+- Check it with `curl http://127.0.0.1:3000/healthz` (it should return `{"ok":true}`). The image also has a Docker health check on `/healthz`.
+
+## 3. Put HTTPS in front
+
+Point your domain at the host and reverse-proxy HTTPS to `127.0.0.1:3000`. Caddy example (`/etc/caddy/Caddyfile`):
+
+```
+kronos.example.com {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+Caddy gets and renews the certificate automatically. nginx or your host's HTTPS proxy works too. Forward all paths: `/`, `/actions`, `/assets`, and `/healthz`.
+
+Because requests come from the proxy, the action rate limit (60 requests per minute) applies to the proxy address, which all clients share. That is usually enough for a few open tabs. Keep `AUTH_USER` and `AUTH_PASSWORD` set (or add auth in the proxy) before public use.
+
+## Deployment checklist
+
+- Keep one container/instance using the `/data` SQLite file. Do not run two servers on the same database file.
+- Persist `/data` so the schedule heartbeat, ledger, and lock receipts survive restarts.
+- Set `AUTH_USER` and `AUTH_PASSWORD`. Terminate HTTPS before the container.
+- Leave `LOCK_INTERVAL_MS` at its default (`60000`) or another value of at least `5000`. The timer starts with an immediate tick and then aligns to clock boundaries. `ALERT_INTERVAL_MS=0` is safe: it turns off timer-driven push alert checks only, not locking or grading.
+- Check `/healthz`, then open the app and confirm the SIGNAL panel shows the live call and no lock-timer warning. After a settle, confirm the ledger row shows the lock receipt (`locked at`, entry ask, contracts, fee, entry cost, brain version) and `P&L`. Enable alerts on a device and confirm the Alerts card shows the Paper trade settled switch; one settlement alert sends Result and P&L for each locked trade.
+- Open Menu → History · Audit. Confirm the `CARD ↔ ROW CHECK` shows all recorded rows match, filters work, and a graded window shows its settlement proof (raw Kalshi snapshot for rows graded on this version; legacy rows show the stored result and expiration value). Confirm the call card matches the recorded row after lock.
+- Run `bun run typecheck` and `bun run build` (or let the image build run them) before shipping. The image applies migration 0013 automatically on startup.
+
+## Managed hosts
+
+On Fly.io, Render, Railway, or a similar host: deploy this repository with the `Dockerfile`, attach a persistent disk or volume at `/data`, set `AUTH_USER` and `AUTH_PASSWORD`, and let the host provide HTTPS. Use container port `3000` and health path `/healthz`. Keep one instance.
+
+## After deploy
+
+- On iPhone: open the HTTPS URL in Safari, tap Share, then Add to Home Screen. Open Kronos from its icon, then turn alerts on.
+- Back up the database by stopping the container and copying the whole `/data` folder (including any `-wal` and `-shm` files). Start the container again after the copy.
+- The server needs outbound HTTPS for the market feeds and push services. The image includes CA certificates for this.

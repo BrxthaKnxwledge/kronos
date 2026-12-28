@@ -1,0 +1,23 @@
+CREATE TABLE radar_shadow_log (
+  id integer PRIMARY KEY AUTOINCREMENT,
+  ticker text NOT NULL UNIQUE,
+  open_time integer NOT NULL,
+  close_time integer NOT NULL,
+  floor_strike real NOT NULL,
+  logged_at integer NOT NULL,
+  logged_minute real NOT NULL,
+  direction text NOT NULL,
+  quiet integer NOT NULL DEFAULT 0,
+  flip_settle_pct real,
+  flip_level text,
+  lens_up_pct real,
+  weather_up_pct real,
+  scalp_state text,
+  scalp_side text,
+  shadow12_agreeing integer,
+  shadow12_available integer,
+  result text,
+  expiration_value real,
+  graded_at integer,
+  created_at integer NOT NULL
+);

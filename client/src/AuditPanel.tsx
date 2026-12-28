@@ -1,0 +1,491 @@
+import { useEffect, useRef, useState } from "react";
+import { api } from "./api";
+import { auditRow, isProofCaptured, proofSourceLabel, type AuditRowSummary } from "../../server/src/audit";
+import {
+  DEFAULT_HISTORY_FILTERS, HISTORY_PAGE_SIZE, downloadHistoryRows, fetchAllHistoryRows, historyMetaOf,
+  type HistoryFilters, type HistoryMeta, type HistoryRow,
+} from "./history";
+
+type Row = HistoryRow;
+
+const money = (n: number | null | undefined) =>
+  n == null ? "—" : "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const cents = (n: number | null | undefined) => (n == null ? "—" : (n * 100).toFixed(1) + "¢");
+const pct = (n: number | null | undefined) => (n == null ? "—" : n.toFixed(1) + "%");
+const pts = (n: number | null | undefined) => (n == null ? "—" : (n * 100).toFixed(1) + "pts");
+const fmtPnl = (pnl: number | null | undefined) =>
+  pnl == null ? "P&L pending" : `P&L ${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(2)}`;
+const etTime = (iso: string) =>
+  new Date(iso).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
+const etDateTime = (iso: string) =>
+  new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const etFull = (iso: string) =>
+  new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
+const dirText = (d: string | null) => (d === "UP" ? "▲ UP" : d === "DOWN" ? "▼ DOWN" : "—");
+const marketApiUrl = (ticker: string) =>
+  `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(ticker)}`;
+
+const selectClass = "w-full min-h-12 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]";
+
+function StatusBadge({ r }: { r: Row }) {
+  if (r.status === "graded") {
+    return (
+      <span className="text-[10px] px-1.5 py-0.5 rounded border font-bold"
+        style={{ borderColor: "var(--accent)", color: "var(--up)" }}>GRADED</span>
+    );
+  }
+  if (r.status === "missed") {
+    return (
+      <span className="text-[10px] px-1.5 py-0.5 rounded border font-bold"
+        style={{ borderColor: "var(--crimson)", color: "var(--down)" }}>⚠ MISSED</span>
+    );
+  }
+  return (
+    <span className="text-[10px] px-1.5 py-0.5 rounded border font-bold"
+      style={{ borderColor: "var(--border)", color: "var(--dim)" }}>PENDING</span>
+  );
+}
+
+function SettlementProof({ r }: { r: Row }) {
+  if (r.status !== "graded") {
+    return (
+      <p className="text-xs text-[var(--dim)] mt-3 leading-snug">
+        <span className="font-bold tracking-[0.14em]">SETTLEMENT PROOF · </span>
+        {r.status === "missed"
+          ? "No minute-5 call was locked, so this window has no call, trade, or settlement proof. It is excluded from the record."
+          : "Pending — Kalshi has not finalized this market yet. Proof and final P&L appear after settlement."}
+      </p>
+    );
+  }
+  const captured = isProofCaptured(r);
+  const rawMapped = r.settlementResultRaw === "yes" ? "UP" : r.settlementResultRaw === "no" ? "DOWN" : null;
+  const derivedResult = r.expirationValue != null ? (r.expirationValue >= r.floorStrike ? "UP" : "DOWN") : null;
+  const ruleOk = derivedResult != null && derivedResult === r.result;
+  return (
+    <div className="mt-3 rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+      <div className="flex items-baseline justify-between gap-2 flex-wrap">
+        <h4 className="text-[10px] tracking-[0.18em] text-[var(--dim)] font-bold">SETTLEMENT PROOF</h4>
+        <span className="text-[10px] px-1.5 py-0.5 rounded border font-bold"
+          style={captured
+            ? { borderColor: "var(--accent)", color: "var(--up)" }
+            : { borderColor: "var(--border)", color: "var(--dim)" }}>
+          {captured ? "RAW KALSHI SNAPSHOT" : "LEGACY ROW · STORED FIELDS"}
+        </span>
+      </div>
+      <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+        {captured
+          ? proofSourceLabel(r)
+          : "This window was graded before raw Kalshi proof capture; proof is rebuilt from the stored result and expiration value."}
+      </p>
+      <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 mt-2 text-xs">
+        <div>
+          <dt className="text-[10px] tracking-[0.14em] text-[var(--dim)]">KALSHI TICKER</dt>
+          <dd className="font-semibold break-all">
+            {r.ticker}{" "}
+            <a href={marketApiUrl(r.ticker)} target="_blank" rel="noreferrer"
+              className="font-semibold underline" style={{ color: "var(--accent)" }}>JSON ↗</a>
+          </dd>
+        </div>
+        <div>
+          <dt className="text-[10px] tracking-[0.14em] text-[var(--dim)]">OFFICIAL RESULT</dt>
+          <dd className="font-semibold" style={{ color: r.result === "UP" ? "var(--up)" : "var(--down)" }}>
+            {r.result ?? "—"}
+            {r.settlementResultRaw != null
+              ? ` · raw "${r.settlementResultRaw}"${rawMapped ? ` → ${rawMapped}` : ""}`
+              : " · raw result not captured"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-[10px] tracking-[0.14em] text-[var(--dim)]">EXPIRATION VALUE / FLOOR STRIKE</dt>
+          <dd className="font-semibold">{money(r.expirationValue)} vs {money(r.floorStrike)}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] tracking-[0.14em] text-[var(--dim)]">STRIKE CHECK</dt>
+          <dd className="font-semibold" style={{ color: ruleOk ? "var(--up)" : "var(--down)" }}>
+            {ruleOk ? "✓" : "✕"} {derivedResult != null && r.expirationValue != null
+              ? `${money(r.expirationValue)} ${r.expirationValue >= r.floorStrike ? "≥" : "<"} ${money(r.floorStrike)} → ${derivedResult}${ruleOk ? " (tie = UP)" : `, but recorded ${r.result ?? "—"}`}`
+              : "expiration value missing"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-[10px] tracking-[0.14em] text-[var(--dim)]">SETTLEMENT</dt>
+          <dd className="font-semibold">
+            {r.settlementStatus ?? "—"}{r.settlementTs ? ` · ${r.settlementTs}` : " · time not captured"}
+            {r.settlementValue != null ? ` · payout $${r.settlementValue.toFixed(2)}` : ""}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-[10px] tracking-[0.14em] text-[var(--dim)]">GRADED AT</dt>
+          <dd className="font-semibold">{r.gradedAt ? `${etFull(r.gradedAt)} ET` : "—"}</dd>
+        </div>
+      </dl>
+      <p className="text-xs mt-2 border-t border-[var(--border)] pt-2 leading-snug">
+        <span className="text-[var(--dim)]">RESULT / P&amp;L: </span>
+        {r.result ?? "—"} · call {r.direction ?? "—"} · {r.correct ? "RIGHT" : "WRONG"}
+        {r.trade
+          ? ` · ${r.contracts?.toFixed(2) ?? "—"} contracts, stake ${money(r.stake)} → ${fmtPnl(r.pnl)}`
+          : " · no $5 trade → no P&L"}
+      </p>
+    </div>
+  );
+}
+
+function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
+  const items: { label: string; state: "pass" | "fail" | "none"; note?: string }[] = [
+    { label: "Card values = recorded row", state: a.cardMatchesRow == null ? "none" : a.cardMatchesRow ? "pass" : "fail", note: a.cardMatchesRow == null ? "No call card for a missed window" : undefined },
+    r.trade
+      ? { label: "Lock receipt = contracts × ask + fee, cost ≤ $5", state: a.lockOk ? "pass" : "fail" }
+      : { label: "Lock receipt", state: a.lockOk === false ? "fail" : "none", note: a.lockOk === false ? undefined : r.status === "missed" ? "No lock" : "No $5 trade" },
+    r.status === "graded"
+      ? { label: "Settlement math = official result and P&L formula", state: a.settlementOk ? "pass" : "fail" }
+      : { label: "Settlement math", state: "none", note: r.status === "pending" ? "Runs when Kalshi finalizes" : "No lock, no settlement" },
+  ];
+  const color = (state: "pass" | "fail" | "none") =>
+    state === "pass" ? "var(--up)" : state === "fail" ? "var(--down)" : "var(--dim)";
+  return (
+    <div className="mt-3">
+      <h4 className="text-[10px] tracking-[0.18em] text-[var(--dim)] font-bold">AUDIT CHECKS</h4>
+      <ul className="mt-1 space-y-1">
+        {items.map((item) => (
+          <li key={item.label} className="text-xs leading-snug flex items-start gap-2">
+            <span aria-hidden className="font-bold shrink-0" style={{ color: color(item.state) }}>
+              {item.state === "pass" ? "✓" : item.state === "fail" ? "✕" : "—"}
+            </span>
+            <span style={{ color: color(item.state) }}>
+              {item.label}{item.note ? ` · ${item.note}` : ""}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {a.failures.length > 0 && (
+        <ul className="mt-2 space-y-1" aria-label="Checks that failed">
+          {a.failures.map((message) => (
+            <li key={message} className="text-xs leading-snug" style={{ color: "var(--down)" }}>⚠ {message}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary; expanded: boolean; onToggle: () => void }) {
+  const resultColor = r.result === "UP" ? "var(--up)" : "var(--down)";
+  const checkText = !a.cardApplicable
+    ? "no call card — missed window"
+    : a.ok
+      ? a.cardMatchesRow ? "✓ CARD = ROW · CHECKS PASS" : "✓ CHECKS PASS"
+      : `⚠ ${a.mismatches} CHECK${a.mismatches === 1 ? "" : "S"} FAIL`;
+  const checkColor = !a.cardApplicable ? "var(--dim)" : a.ok ? "var(--up)" : "var(--down)";
+  const proofText = r.status !== "graded" ? "Proof: pending settlement"
+    : a.proofCaptured ? "Proof: raw Kalshi snapshot" : "Proof: legacy row from stored fields";
+
+  return (
+    <article className="border-b border-[var(--border)]" aria-label={`Audit window ${r.ticker}`}>
+      <button type="button" onClick={onToggle} aria-expanded={expanded} className="w-full text-left py-3 min-h-12">
+        <div className="flex items-baseline gap-2 flex-wrap">
+          <span className="text-xs text-[var(--accent)] shrink-0">{etDateTime(r.openTime)}</span>
+          <span className="text-sm font-semibold">{etTime(r.openTime)}–{etTime(r.closeTime)} ET</span>
+          <StatusBadge r={r} />
+          {r.status === "graded" && (
+            <span className="text-xs font-bold" style={{ color: resultColor }}>{r.correct ? "RIGHT" : "WRONG"} · {r.result}</span>
+          )}
+          {r.quiet && <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--crimson)] text-[var(--down)]">⧗ QUIET</span>}
+          {r.late && <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--crimson)] text-[var(--down)]">⚠ LATE</span>}
+          <span className="text-[10px] text-[var(--dim)] break-all">{r.ticker}</span>
+          <span className="ml-auto text-[10px] font-bold" style={{ color: checkColor }}>{checkText}</span>
+        </div>
+        <p className="text-xs text-[var(--dim)] mt-0.5 leading-snug">
+          {r.status === "missed" ? "No minute-5 lock — excluded from record" : (
+            <>
+              call {dirText(r.direction)} {pct(r.probDir)} · flip {pct(r.flipRisk)} · ask {cents(r.askDir)} · edge {pts(r.edge)}
+              {" · "}{r.trade
+                ? `✓ $5 paper · ${r.contracts?.toFixed(2) ?? "—"} contracts · fee ${money(r.fee)} · entry cost ${money(r.cost)} · ${fmtPnl(r.pnl)}`
+                : "✕ NO TRADE"}
+            </>
+          )}
+        </p>
+        <p className="text-[11px] text-[var(--dim)] mt-0.5">
+          {r.status === "missed" ? "Proof: none (no lock)" : proofText}
+          {" · "}<span style={{ color: "var(--accent)" }}>{expanded ? "Hide proof & checks ▴" : "Show proof & checks ▾"}</span>
+        </p>
+      </button>
+      {expanded && (
+        <div className="pb-3">
+          <SettlementProof r={r} />
+          <RowChecks r={r} a={a} />
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function AuditPanel() {
+  const [filters, setFilters] = useState<HistoryFilters>(DEFAULT_HISTORY_FILTERS);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [meta, setMeta] = useState<HistoryMeta | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [exporting, setExporting] = useState<"json" | "csv" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const requestSeq = useRef(0);
+
+  const loadPage = async (offset: number, append: boolean) => {
+    const seq = ++requestSeq.current;
+    if (append) setLoadingMore(true);
+    else { setLoading(true); setRows([]); setMeta(null); }
+    setError(null);
+    try {
+      const res = await api.getHistory({ ...filters, limit: HISTORY_PAGE_SIZE, offset });
+      if (seq !== requestSeq.current) return;
+      setMeta(historyMetaOf(res));
+      setRows((prev) => (append ? [...prev, ...res.rows] : res.rows));
+    } catch (e) {
+      if (seq === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === requestSeq.current) { setLoading(false); setLoadingMore(false); }
+    }
+  };
+
+  useEffect(() => {
+    setExpanded(null);
+    void loadPage(0, false);
+    // Filters are the request inputs; reload the first page when any changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filters.status, filters.result, filters.trade, filters.flag, filters.range, filters.search]);
+
+  const loadMore = () => {
+    if (loading || loadingMore) return;
+    void loadPage(rows.length, true);
+  };
+
+  const loadAll = async () => {
+    if (loading || loadingMore || !meta) return;
+    const seq = ++requestSeq.current;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      await fetchAllHistoryRows(filters, (allRows, page) => {
+        if (seq !== requestSeq.current) return false;
+        setRows([...allRows]);
+        setMeta(historyMetaOf(page));
+      });
+    } catch (e) {
+      if (seq === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === requestSeq.current) setLoadingMore(false);
+    }
+  };
+
+  const exportFiltered = async (kind: "json" | "csv") => {
+    if (exporting) return;
+    setExporting(kind);
+    setError(null);
+    try {
+      downloadHistoryRows(kind, await fetchAllHistoryRows(filters));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const activeFilters = filters.status !== "all" || filters.result !== "all" || filters.trade !== "all"
+    || filters.flag !== "all" || filters.range !== "all" || filters.search.trim() !== "";
+  const set = <K extends keyof HistoryFilters,>(key: K, value: HistoryFilters[K]) => setFilters((prev) => ({ ...prev, [key]: value }));
+  const a = meta?.summary ?? null;
+  const f = meta?.filtered ?? null;
+  const allMatch = a ? a.allMatch : true;
+  const hasMore = !loading && !!meta && rows.length < meta.filteredTotal;
+
+  return (
+    <section id="kronos-audit" aria-label="Full history and audit" className="panel p-4 mt-3" style={{ scrollMarginTop: 16 }}>
+      <div className="flex items-baseline justify-between gap-2 pb-2 mb-1 border-b border-[var(--border)] flex-wrap">
+        <h2 className="panel-title">▤ FULL HISTORY · AUDIT</h2>
+        <span className="flex items-center gap-2 flex-wrap">
+          <span className="text-xs text-[var(--dim)]">
+            {meta ? `${meta.filteredTotal} of ${meta.total} windows${activeFilters ? " (filtered)" : ""}` : error ? "History unavailable" : "Loading history…"}
+          </span>
+          <button type="button" aria-label="Refresh history" onClick={() => void loadPage(0, false)}
+            disabled={loading || loadingMore}
+            className="px-2 py-1 min-h-12 rounded border border-[var(--border)] text-xs font-semibold disabled:opacity-50">
+            ⟳ Refresh
+          </button>
+        </span>
+      </div>
+
+      <div role="status" aria-label="Card to recorded row audit check"
+        className="rounded border px-3 py-2.5 mt-2"
+        style={{
+          borderColor: allMatch ? "var(--accent)" : "var(--crimson)",
+          background: "var(--surface)",
+          boxShadow: allMatch ? undefined : "0 0 16px rgba(193,39,45,.35)",
+        }}>
+        <div className="flex items-baseline justify-between gap-2 flex-wrap">
+          <span className="text-[11px] font-bold tracking-[0.16em]" style={{ color: allMatch ? "var(--up)" : "var(--down)" }}>
+            ✓ CARD ↔ ROW CHECK
+          </span>
+          <strong className="text-sm" style={{ color: allMatch ? "var(--up)" : "var(--down)" }}>
+            {!a
+              ? (error ? "HISTORY UNAVAILABLE" : "LOADING HISTORY…")
+              : a.checked === 0
+                ? "NO RECORDED ROWS YET"
+                : a.allMatch
+                  ? `ALL MATCH · ${a.matched}/${a.checked} RECORDED ROWS`
+                  : `⚠ ${a.mismatches} MISMATCH${a.mismatches === 1 ? "" : "ES"}`}
+          </strong>
+        </div>
+        {a ? (
+          <>
+            <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+              After a window locks, the call card reads its recorded row. This check compares card values, lock receipt, and
+              settlement math to the stored row. Mismatches: card <strong style={{ color: a.cardMismatches ? "var(--down)" : "var(--up)" }}>{a.cardMismatches}</strong>
+              {" "}· lock receipt <strong style={{ color: a.lockMismatches ? "var(--down)" : "var(--up)" }}>{a.lockMismatches}</strong>
+              {" "}· settlement <strong style={{ color: a.settlementMismatches ? "var(--down)" : "var(--up)" }}>{a.settlementMismatches}</strong>.
+            </p>
+            <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+              History: {a.total} windows · {a.graded} graded · {a.pending} pending · {a.missed} missed.
+              Proof: <strong style={{ color: "var(--accent)" }}>{a.proofCaptured}</strong> raw Kalshi snapshots ·
+              {" "}<strong style={{ color: a.proofLegacy ? "var(--accent)" : "var(--dim)" }}>{a.proofLegacy}</strong> legacy rows from stored fields.
+            </p>
+            {a.failed.length > 0 && (
+              <ul className="mt-2 space-y-1" aria-label="Audit mismatches">
+                {a.failed.map((failure, i) => (
+                  <li key={`${failure.ticker}-${failure.group}-${i}`} className="text-xs leading-snug" style={{ color: "var(--down)" }}>
+                    ⚠ {failure.ticker} · {failure.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        ) : (
+          <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+            {error ? `History could not load: ${error}` : "Loading the audit summary and first page of windows…"}
+          </p>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mt-3" role="group" aria-label="History filters">
+        <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">
+          STATUS
+          <select aria-label="Filter by status" className={selectClass} value={filters.status}
+            onChange={(e) => set("status", e.target.value as HistoryFilters["status"])}>
+            <option value="all">All</option>
+            <option value="graded">Graded</option>
+            <option value="pending">Pending</option>
+            <option value="missed">Missed</option>
+          </select>
+        </label>
+        <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">
+          RESULT
+          <select aria-label="Filter by result" className={selectClass} value={filters.result}
+            onChange={(e) => set("result", e.target.value as HistoryFilters["result"])}>
+            <option value="all">All</option>
+            <option value="UP">UP</option>
+            <option value="DOWN">DOWN</option>
+          </select>
+        </label>
+        <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">
+          PAPER
+          <select aria-label="Filter by paper trade" className={selectClass} value={filters.trade}
+            onChange={(e) => set("trade", e.target.value as HistoryFilters["trade"])}>
+            <option value="all">All</option>
+            <option value="trade">$5 paper trade</option>
+            <option value="none">No trade</option>
+          </select>
+        </label>
+        <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">
+          FLAG
+          <select aria-label="Filter by flag" className={selectClass} value={filters.flag}
+            onChange={(e) => set("flag", e.target.value as HistoryFilters["flag"])}>
+            <option value="all">All</option>
+            <option value="quiet">Quiet Zone</option>
+            <option value="late">Late lock</option>
+          </select>
+        </label>
+        <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">
+          RANGE
+          <select aria-label="Filter by date range" className={selectClass} value={filters.range}
+            onChange={(e) => set("range", e.target.value as HistoryFilters["range"])}>
+            <option value="all">All time</option>
+            <option value="24h">Last 24 hours</option>
+            <option value="7d">Last 7 days</option>
+            <option value="30d">Last 30 days</option>
+          </select>
+        </label>
+        <label className="block text-[10px] tracking-[0.14em] text-[var(--dim)]">
+          TICKER
+          <input type="search" aria-label="Search by ticker" placeholder="KXBTC15M…" value={filters.search}
+            onChange={(e) => set("search", e.target.value)}
+            className={`${selectClass} placeholder:text-[var(--dim)]`} />
+        </label>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 mt-2">
+        {activeFilters && (
+          <button type="button" onClick={() => setFilters(DEFAULT_HISTORY_FILTERS)}
+            className="px-3 py-2 min-h-12 rounded border border-[var(--border)] text-xs font-semibold">
+            Clear filters
+          </button>
+        )}
+        <span className="text-xs text-[var(--dim)]">
+          {f && !loading
+            ? `Filtered record: ${f.right}R–${f.wrong}W · $5 book ${f.pnl >= 0 ? "+" : "−"}$${Math.abs(f.pnl).toFixed(2)} on ${f.trades} trades`
+            : !loading && error ? "Filtered record unavailable" : "Loading filtered record…"}
+        </span>
+        {meta && meta.filteredTotal > 0 && !loading && (
+          <span className="ml-auto flex gap-2 flex-wrap">
+            <button type="button" disabled={exporting !== null} onClick={() => void exportFiltered("json")}
+              className="px-3 py-2 min-h-12 rounded border border-[var(--border)] text-xs font-semibold disabled:opacity-50">
+              {exporting === "json" ? "Exporting…" : "Export filtered JSON"}</button>
+            <button type="button" disabled={exporting !== null} onClick={() => void exportFiltered("csv")}
+              className="px-3 py-2 min-h-12 rounded border border-[var(--border)] text-xs font-semibold disabled:opacity-50">
+              {exporting === "csv" ? "Exporting…" : "Export filtered CSV"}</button>
+          </span>
+        )}
+      </div>
+
+      <div className="mt-3">
+        {loading && rows.length === 0 ? (
+          <p className="text-sm text-[var(--dim)] py-4">Loading history…</p>
+        ) : error && rows.length === 0 ? (
+          <p className="text-sm py-4" style={{ color: "var(--down)" }}>
+            Could not load history: {error}{" "}
+            <button type="button" onClick={() => void loadPage(0, false)}
+              className="px-3 py-2 min-h-12 rounded border border-[var(--border)] text-xs font-semibold">Retry</button>
+          </p>
+        ) : meta && meta.total === 0 ? (
+          <p className="text-sm text-[var(--dim)] py-4">No windows recorded yet. History starts with the first minute-5 call — nothing backfilled, nothing invented.</p>
+        ) : meta && meta.filteredTotal === 0 ? (
+          <p className="text-sm text-[var(--dim)] py-4">No windows match these filters. Clear or change a filter to see history.</p>
+        ) : (
+          <>
+            {rows.map((r) => (
+              <AuditRowCard key={r.id} r={r} a={auditRow(r)} expanded={expanded === r.ticker}
+                onToggle={() => setExpanded((cur) => cur === r.ticker ? null : r.ticker)} />
+            ))}
+            <div className="flex flex-wrap items-center gap-2 mt-3">
+              <span className="text-xs text-[var(--dim)]">
+                Showing {rows.length} of {meta?.filteredTotal ?? 0} matching windows · full history {meta?.total ?? 0} rows
+              </span>
+              {error && rows.length > 0 && (
+                <span className="text-xs" style={{ color: "var(--down)" }}>Last request failed; showing loaded rows.</span>
+              )}
+              {hasMore && (
+                <>
+                  <button type="button" disabled={loadingMore} onClick={loadMore}
+                    className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold disabled:opacity-50">
+                    {loadingMore ? "Loading…" : "Show 25 more"}
+                  </button>
+                  <button type="button" disabled={loadingMore} onClick={() => void loadAll()}
+                    className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold disabled:opacity-50">
+                    Show all {meta?.filteredTotal ?? 0}
+                  </button>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,9 @@
+.git
+.github
+node_modules
+.bun-cache
+*.tsbuildinfo*
+client/dist
+server/dist
+data
+.env

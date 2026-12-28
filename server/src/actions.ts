@@ -1,0 +1,2519 @@
+// Kronos — paper-only BTC 15-minute analyzer.
+// BRAIN: the original 29 ranked factors in FACTORS below, and nothing
+// else. Available factors weighted, unavailable weight 0, labeled, never
+// invented, renormalized transparently. The 29-factor probability IS the
+// call everywhere (cockpit, flip risk, edge/NO TRADE gates, minute-5
+// recording/grading); the Quiet Zone cap (58.0 + NO TRADE) applies on top.
+// Extreme Equation v2 was REMOVED completely on 2026-12-26 at the owner's
+// direction — no blend, no chart/ensemble/settlement/flip components in
+// the call. Windows recorded under it keep brain_version='extreme-v2'
+// plus their stored component breakdown, preserved and separately tagged,
+// never rewritten or regraded; new rows carry brain_version='kronos29'.
+// Radar suite (Flip/Lens/Weather/Scalp/Shadow12/Tau_eff) is shadow/display
+// weight 0 only — it never moves the call, $5 book, or graded record.
+// Live public feeds only, no keys, no orders. Exact Kalshi floor_strike;
+// settlement = final-60s BRTI average, tie (>= strike) resolves UP.
+//
+// Quiet Zone: when price is near target with chop and/or low volatility
+// (or chop + low vol + low edge), state = QUIET/WAIT, displayed confidence
+// is capped at 58.0, and the $5 paper book is forced NO TRADE with the exact
+// reasons labeled from real data. Direction and all 29 factors are unchanged;
+// uncapped vs capped confidence is shadow-logged (quiet_zone_log) and graded
+// against official settlement without touching the graded record rules.
+//
+// Factors 8/11/22/24 run on honestly-labeled keyless proxies (see each
+// factor's detail string): #8 snapshot-diff of Coinbase book depth (not a
+// true L3 cancel feed), #11 OKX-only liquidation orders (partial coverage),
+// #22 mempool.space large-tx sampling + DeFiLlama stablecoin supply change,
+// #24 GDELT tone + CoinDesk/Cointelegraph RSS headline velocity/tone (ETF
+// flows have no keyless source and are never included). Any proxy fetch
+// failure → that factor is UNAVAILABLE at weight 0, never invented.
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, desc, eq, lt } from "drizzle-orm";
+import * as schema from "./schema";
+import { computeRadar, type KalshiNear, type Radar } from "./radar";
+import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, type VapidKeys } from "./push";
+import { paperCost, paperSize } from "./paper";
+import { summarizeAudit } from "./audit";
+
+// ---------- factor registry (rank, tier, base weight) ----------
+const FACTORS = [
+  [1, "S", "Settlement-average path", 14],
+  [2, "S", "BRTI constituent divergence", 7],
+  [3, "S", "Cross-exchange lead-lag", 7],
+  [4, "S", "Order-book imbalance decay", 6],
+  [5, "S", "Microstructure toxicity / VPIN", 6],
+  [6, "S", "Target-touch + time-to-flip", 8],
+  [7, "S", "Liquidity vacuum / stop-hunt", 5],
+  [8, "S", "Ask replenishment + cancel ratio", 4],
+  [9, "S", "Feed latency / stale detector", 3],
+  [10, "S", "Regime-switch HMM", 6],
+  [11, "A", "Liquidation cascade", 4],
+  [12, "A", "Perp basis divergence", 4],
+  [13, "A", "CVD / footprint / absorption", 4],
+  [14, "A", "Vol term structure + jump risk", 3.5],
+  [15, "A", "Final-minute pressure", 3.5],
+  [16, "A", "Prediction-market gap", 3.5],
+  [17, "A", "Taker ratio by exchange", 3],
+  [18, "A", "Volume profile migration", 2.5],
+  [19, "A", "Anchored VWAP deviation", 2.5],
+  [20, "A", "Correlation break", 2],
+  [21, "B", "Funding / OI / long-short / borrow", 2],
+  [22, "B", "Whale / stablecoin flows", 1.5],
+  [23, "B", "Options gamma / IV gap", 1.5],
+  [24, "B", "Macro / ETF / news velocity", 1.5],
+  [25, "B", "Session / seasonality / weekend", 1],
+  [26, "B", "Mean-reversion half-life / trend exhaustion", 1.5],
+  [27, "B", "Market structure / sweep / Wyckoff", 1.5],
+  [28, "B", "Round-number / prior-window", 1],
+  [29, "C", "Fib / harmonics / Elliott / miner stress", 0.5],
+] as const;
+
+type FactorOut = {
+  rank: number; tier: string; name: string; baseWeight: number;
+  weight: number; score: number | null; status: string; detail: string;
+};
+
+// ---------- helpers ----------
+const clamp = (x: number, lo = -1, hi = 1) => Math.max(lo, Math.min(hi, x));
+const tanh = (x: number) => Math.tanh(x);
+const mean = (a: number[]) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+const stdev = (a: number[]) => {
+  if (a.length < 2) return 0;
+  const m = mean(a);
+  return Math.sqrt(mean(a.map((v) => (v - m) ** 2)));
+};
+const median = (a: number[]) => {
+  const s = [...a].sort((x, y) => x - y);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? (s[mid] ?? 0) : ((s[mid - 1] ?? 0) + (s[mid] ?? 0)) / 2;
+};
+// standard normal CDF (Abramowitz-Stegun)
+function phi(x: number): number {
+  const t = 1 / (1 + 0.2316419 * Math.abs(x));
+  const d = 0.3989423 * Math.exp(-x * x / 2);
+  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+  return x >= 0 ? 1 - p : p;
+}
+const r1 = (x: number) => Math.round(x * 10) / 10;
+const fmt$ = (x: number) => "$" + x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+async function getJson(url: string, timeoutMs = 7000): Promise<any | null> {
+  try {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "user-agent": "Kronos-paper-analyzer/1.0", accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function getText(url: string, timeoutMs = 9000): Promise<string | null> {
+  try {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "user-agent": "Kronos-paper-analyzer/1.0", accept: "application/rss+xml, application/xml, text/xml" },
+    });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  }
+}
+
+type Candle = { t: number; low: number; high: number; open: number; close: number; vol: number };
+function cbCandles(raw: any): Candle[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((c: any[]) => ({ t: Number(c[0]) * 1000, low: Number(c[1]), high: Number(c[2]), open: Number(c[3]), close: Number(c[4]), vol: Number(c[5]) }))
+    .filter((c) => isFinite(c.close) && c.close > 0)
+    .sort((a, b) => a.t - b.t);
+}
+function returns(c: Candle[]): number[] {
+  const out: number[] = [];
+  for (let i = 1; i < c.length; i++) {
+    const a = c[i - 1]?.close ?? 0, b = c[i]?.close ?? 0;
+    if (a > 0 && b > 0) out.push(Math.log(b / a));
+  }
+  return out;
+}
+
+// ---------- live snapshot ----------
+type Snapshot = {
+  at: number;
+  market: any | null;
+  settled: any[];
+  spots: { name: string; price: number; ageSec: number | null }[];
+  spot: number;
+  candles: Candle[];
+  ethCandles: Candle[];
+  krakenCandles: Candle[];
+  book: { bids: [number, number][]; asks: [number, number][] } | null;
+  trades: { side: string; size: number; price: number; time: number }[];
+  krakenTrades: { side: string; size: number }[];
+  okxTrades: { side: string; size: number }[];
+  perp: number | null;
+  funding: number | null;
+  oiUsd: number | null;
+  longShort: number | null;
+  dvol: number | null;
+  options: { strike: number; oi: number; iv: number }[];
+  kalshiNear: KalshiNear;
+  errors: string[];
+};
+
+let cache: { at: number; snap: Snapshot } | null = null;
+
+async function fetchSnapshot(force = false): Promise<Snapshot> {
+  if (!force && cache && Date.now() - cache.at < 8000) return cache.snap;
+  const now = Date.now();
+  const dvolStart = now - 26 * 3600_000;
+  const [
+    kalshiOpen, kalshiSettled, cbTick, krTick, bsTick, gmTick,
+    cbCand, ethCand, krCand, cbBook, cbTrades, krTrades,
+    okxTick, okxFund, okxOi, okxLs, okxTrades, deribitOpts, deribitDvol,
+  ] = await Promise.all([
+    getJson("https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=open&limit=5"),
+    getJson("https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=6"),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/ticker"),
+    getJson("https://api.kraken.com/0/public/Ticker?pair=XBTUSD"),
+    getJson("https://www.bitstamp.net/api/v2/ticker/btcusd/"),
+    getJson("https://api.gemini.com/v1/pubticker/btcusd"),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60"),
+    getJson("https://api.exchange.coinbase.com/products/ETH-USD/candles?granularity=60"),
+    getJson(`https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1&since=${Math.floor((now - 4 * 3600_000) / 1000)}`),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/book?level=2"),
+    getJson("https://api.exchange.coinbase.com/products/BTC-USD/trades?limit=300"),
+    getJson("https://api.kraken.com/0/public/Trades?pair=XBTUSD"),
+    getJson("https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP"),
+    getJson("https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP"),
+    getJson("https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP"),
+    getJson("https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy=BTC&period=5m"),
+    getJson("https://www.okx.com/api/v5/market/trades?instId=BTC-USDT-SWAP&limit=100"),
+    getJson("https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=option"),
+    getJson(`https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${dvolStart}&end_timestamp=${now}&resolution=3600`),
+  ]);
+
+  let settledRaw = kalshiSettled;
+  if (!settledRaw?.markets?.length) {
+    settledRaw = await getJson("https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=6");
+  }
+  const errors: string[] = [];
+  const markets: any[] = kalshiOpen?.markets ?? [];
+  const market = markets
+    .filter((m) => new Date(m.close_time).getTime() > now - 60_000)
+    .sort((a, b) => new Date(a.close_time).getTime() - new Date(b.close_time).getTime())[0] ?? null;
+  if (!market) errors.push("Kalshi open market unavailable");
+  // Kalshi near-market book for Flip/Scalp Radar shadows (weight 0).
+  // Near = within 10c of best bid; failure -> null, labeled unavailable.
+  let kalshiNear: KalshiNear = null;
+  if (market?.ticker) {
+    const obRaw = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${market.ticker}/orderbook`, 6000);
+    const ob = obRaw?.orderbook_fp ?? obRaw?.orderbook ?? null;
+    if (ob) {
+      const levels = (lv: any) => (Array.isArray(lv) ? lv : [])
+        .map((l: any) => ({ price: parseFloat(l[0]), size: parseFloat(l[1]) }))
+        .filter((l: any) => isFinite(l.price) && isFinite(l.size) && l.price > 0.005 && l.price < 0.995 && l.size > 0);
+      const yes = levels(ob.yes_dollars ?? ob.yes);
+      const no = levels(ob.no_dollars ?? ob.no);
+      const near = (lv: { price: number; size: number }[]) => {
+        if (!lv.length) return 0;
+        const best = Math.max(...lv.map((l) => l.price));
+        return Math.round(lv.filter((l) => l.price >= best - 0.10).reduce((a, l) => a + l.size, 0));
+      };
+      const wall = (lv: { price: number; size: number }[]) => {
+        if (!lv.length) return null;
+        const best = Math.max(...lv.map((l) => l.price));
+        let top: { price: number; size: number } | null = null;
+        for (const l of lv) {
+          if (l.price < best - 0.10) continue;
+          if (!top || l.size > top.size) top = l;
+        }
+        return top ? { priceCents: Math.round(top.price * 1000) / 10, size: Math.round(top.size) } : null;
+      };
+      const yesNear = near(yes), noNear = near(no);
+      kalshiNear = {
+        yesNear, noNear,
+        imbalance: yesNear + noNear > 0 ? (yesNear - noNear) / (yesNear + noNear) : null,
+        yesWall: wall(yes), noWall: wall(no),
+      };
+    }
+  }
+
+  const spots: Snapshot["spots"] = [];
+  const pushSpot = (name: string, price: any, tsMs?: number) => {
+    const p = Number(price);
+    if (isFinite(p) && p > 0) spots.push({ name, price: p, ageSec: tsMs ? Math.max(0, (now - tsMs) / 1000) : null });
+  };
+  pushSpot("Coinbase", cbTick?.price, cbTick?.time ? new Date(cbTick.time).getTime() : undefined);
+  pushSpot("Kraken", krTick?.result?.XXBTZUSD?.c?.[0]);
+  pushSpot("Bitstamp", bsTick?.last, bsTick?.timestamp ? Number(bsTick.timestamp) * 1000 : undefined);
+  pushSpot("Gemini", gmTick?.last);
+  if (spots.length < 2) errors.push("Spot constituents degraded");
+
+  const krRaw: any[] = krCand?.result?.XXBTZUSD ?? [];
+  const krakenCandles: Candle[] = krRaw.map((c: any[]) => ({
+    t: Number(c[0]) * 1000, open: Number(c[1]), high: Number(c[2]), low: Number(c[3]), close: Number(c[4]), vol: Number(c[6]),
+  })).filter((c) => c.close > 0);
+
+  const book = cbBook?.bids && cbBook?.asks
+    ? {
+        bids: (cbBook.bids as any[]).slice(0, 200).map((b) => [Number(b[0]), Number(b[1])] as [number, number]),
+        asks: (cbBook.asks as any[]).slice(0, 200).map((a) => [Number(a[0]), Number(a[1])] as [number, number]),
+      }
+    : null;
+
+  const trades = Array.isArray(cbTrades)
+    ? cbTrades.map((t: any) => ({ side: String(t.side), size: Number(t.size), price: Number(t.price), time: new Date(t.time).getTime() }))
+    : [];
+  const krTr: any[] = krTrades?.result?.XXBTZUSD ?? [];
+  const krakenTrades = krTr.slice(-300).map((t: any[]) => ({ side: String(t[3]), size: Number(t[1]) }));
+  const okxTr: any[] = okxTrades?.data ?? [];
+  const okxTradeList = okxTr.map((t: any) => ({ side: String(t.side), size: Number(t.sz) }));
+
+  const opts: Snapshot["options"] = [];
+  if (Array.isArray(deribitOpts?.result)) {
+    for (const o of deribitOpts.result) {
+      const parts = String(o.instrument_name).split("-");
+      const strike = Number(parts[2]);
+      if (isFinite(strike) && Number(o.open_interest) > 0) {
+        opts.push({ strike, oi: Number(o.open_interest), iv: Number(o.mark_iv) || 0 });
+      }
+    }
+  }
+  const dvolData: any[] = deribitDvol?.result?.data ?? [];
+  const dvol = dvolData.length ? Number(dvolData[dvolData.length - 1]?.[4]) : null;
+
+  const snap: Snapshot = {
+    at: now,
+    market,
+    settled: settledRaw?.markets ?? [],
+    spots,
+    spot: spots.length ? median(spots.map((s) => s.price)) : 0,
+    candles: cbCandles(cbCand),
+    ethCandles: cbCandles(ethCand),
+    krakenCandles,
+    book,
+    trades,
+    krakenTrades,
+    okxTrades: okxTradeList,
+    perp: okxTick?.data?.[0]?.last ? Number(okxTick.data[0].last) : null,
+    funding: okxFund?.data?.[0]?.fundingRate != null ? Number(okxFund.data[0].fundingRate) : null,
+    oiUsd: okxOi?.data?.[0]?.oiUsd ? Number(okxOi.data[0].oiUsd) : null,
+    longShort: okxLs?.data?.[0]?.[1] ? Number(okxLs.data[0][1]) : null,
+    dvol: dvol && isFinite(dvol) ? dvol : null,
+    options: opts,
+    kalshiNear,
+    errors,
+  };
+  cache = { at: now, snap };
+  return snap;
+}
+
+// ---------- slow proxy factors (#11 liquidations, #22 whale/stablecoin,
+// #24 news) — keyless public sources, cached server-side, refreshed every
+// few minutes, never every tick. Each leg caches independently with its own
+// TTL and retry floor; a failed leg yields null and the factor falls back
+// to UNAVAILABLE weight 0 (or a labeled partial) — never invented. ----------
+type LiqData = {
+  fetchedAt: number; longUsd: number; shortUsd: number; count: number;
+  newestAgeMin: number; spanMin: number;
+};
+type WhaleData = {
+  fetchedAt: number;
+  stableTotalUsd: number | null; stableChg1dPct: number | null; stableChg7dPct: number | null;
+  whaleCount: number | null; whaleLargestBtc: number | null; whaleSampleMin: number;
+};
+type NewsData = {
+  fetchedAt: number;
+  gdeltTone: number | null; gdeltAgeMin: number | null;
+  rssTone: number | null; rssCount3h: number; rssCountPrior9h: number; rssFeeds: string;
+};
+type SlowData = { liq: LiqData | null; whale: WhaleData | null; news: NewsData | null; fetchedAt: number };
+
+let slowCache: SlowData | null = null;
+let slowInFlight: Promise<SlowData> | null = null;
+// Per-leg caches: { at, data } — data null means last attempt failed; the
+// TTL doubles as a retry floor so a down/rate-limited source isn't hammered.
+let liqLeg: { at: number; data: LiqData | null } | null = null;
+let stableLeg: { at: number; data: { totalUsd: number; chg1dPct: number; chg7dPct: number } | null } | null = null;
+let rssLeg: { at: number; data: { tone: number; count3h: number; countPrior9h: number; feeds: string } | null } | null = null;
+let lastGdeltAttempt = 0;
+let lastGoodGdelt: { tone: number; at: number } | null = null;
+// mempool.space /mempool/recent returns only the ~10 newest mempool txs, so
+// whale activity is sampled by accumulating seen txids across refreshes.
+const whaleTxSeen = new Map<string, { btc: number; seenAt: number }>();
+let whaleSamplingSince = 0;
+
+async function fetchLiquidations(now: number): Promise<LiqData | null> {
+  // OKX public keyless liquidation orders, BTC-USDT swap only (partial
+  // coverage — other venues are NOT included and the factor says so).
+  // Contract value 0.01 BTC (verified via public instruments endpoint).
+  const raw = await getJson(
+    "https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&uly=BTC-USDT&state=filled&limit=100",
+    9000,
+  );
+  const details: any[] = raw?.data?.[0]?.details ?? [];
+  if (!Array.isArray(details) || raw?.code !== "0") return null;
+  // Score window is the last 60 minutes only; older orders in the batch
+  // are context for the newest-print age, never part of the signal.
+  let longUsd = 0, shortUsd = 0, newest = 0, oldest = Infinity, count = 0;
+  for (const d of details) {
+    const notional = Number(d.sz) * 0.01 * Number(d.bkPx);
+    const ts = Number(d.ts ?? d.time);
+    if (!isFinite(notional) || notional <= 0 || !isFinite(ts)) continue;
+    if (d.posSide !== "long" && d.posSide !== "short") continue;
+    newest = Math.max(newest, ts);
+    if (now - ts > 60 * 60_000) continue;
+    if (d.posSide === "long") longUsd += notional;
+    else shortUsd += notional;
+    oldest = Math.min(oldest, ts);
+    count++;
+  }
+  return {
+    fetchedAt: now, longUsd, shortUsd, count,
+    newestAgeMin: newest ? Math.max(0, (now - newest) / 60_000) : Infinity,
+    spanMin: newest && isFinite(oldest) ? (newest - oldest) / 60_000 : 0,
+  };
+}
+
+async function fetchStablecoins(): Promise<{ totalUsd: number; chg1dPct: number; chg7dPct: number } | null> {
+  // DeFiLlama free stablecoin supply: total USD-pegged circulating and its
+  // 1d/7d change — a mint/burn (dry-powder) proxy, not exchange flows.
+  const raw = await getJson("https://stablecoins.llama.fi/stablecoins?includePrices=false", 15000);
+  const assets: any[] = raw?.peggedAssets ?? [];
+  if (!Array.isArray(assets) || !assets.length) return null;
+  let total = 0, prevDay = 0, prevWeek = 0;
+  for (const a of assets) {
+    if (a?.pegType !== "peggedUSD") continue;
+    total += Number(a.circulating?.peggedUSD) || 0;
+    prevDay += Number(a.circulatingPrevDay?.peggedUSD) || 0;
+    prevWeek += Number(a.circulatingPrevWeek?.peggedUSD) || 0;
+  }
+  if (total <= 0 || prevDay <= 0 || prevWeek <= 0) return null;
+  return {
+    totalUsd: total,
+    chg1dPct: (total / prevDay - 1) * 100,
+    chg7dPct: (total / prevWeek - 1) * 100,
+  };
+}
+
+async function sampleWhaleTxs(now: number): Promise<boolean> {
+  // mempool.space keyless recent-mempool sample. Output value includes
+  // change and direction (to/from an exchange) is unlabeled — the factor
+  // detail says both, and this leg never sets the score's sign.
+  const raw = await getJson("https://mempool.space/api/mempool/recent", 9000);
+  if (!Array.isArray(raw)) return false;
+  if (!whaleSamplingSince) whaleSamplingSince = now;
+  for (const tx of raw) {
+    const btc = Number(tx.value) / 1e8;
+    if (tx.txid && isFinite(btc) && btc > 0 && !whaleTxSeen.has(String(tx.txid))) {
+      whaleTxSeen.set(String(tx.txid), { btc, seenAt: now });
+    }
+  }
+  for (const [txid, v] of whaleTxSeen) {
+    if (now - v.seenAt > 90 * 60_000) whaleTxSeen.delete(txid);
+  }
+  return true;
+}
+
+const NEWS_BULL = ["rally", "surge", "soar", "record high", "inflow", "approval", "approved", "gains", "jump", "climb", "bullish", "adoption", "breakout", "all-time high", "buying", "accumulat"];
+const NEWS_BEAR = ["crash", "plunge", "outflow", "hack", "ban", "lawsuit", "selloff", "sell-off", "fear", "slump", "decline", "drop", "falls", "bearish", "liquidation", "bankrupt", "fraud", "warning"];
+// BTC/macro only: generic "crypto" and bare "etf" substrings are not enough (an
+// altcoin or equity-ETF headline must not count as BTC/macro news). ETF stories
+// still count when the headline mentions Bitcoin/BTC.
+const NEWS_RELEVANT = /bitcoin|\bbtc\b|federal reserve|\bfed\b|inflation|\bcpi\b|jobs report|treasury|interest rate/i;
+
+function parseRssItems(xml: string): { title: string; at: number }[] {
+  const items: { title: string; at: number }[] = [];
+  for (const chunk of xml.split("<item>").slice(1)) {
+    const titleM = chunk.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
+    const dateM = chunk.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+    if (!titleM?.[1] || !dateM?.[1]) continue;
+    const title = titleM[1]
+      .replace(/&amp;/g, "&").replace(/&#8217;|&rsquo;/g, "'").replace(/&quot;/g, '"')
+      .replace(/<[^>]+>/g, "").trim();
+    const at = new Date(dateM[1].trim()).getTime();
+    if (title && isFinite(at)) items.push({ title, at });
+  }
+  return items;
+}
+
+async function fetchRssNews(now: number): Promise<{ tone: number; count3h: number; countPrior9h: number; feeds: string } | null> {
+  const [cd, ct] = await Promise.all([
+    getText("https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    getText("https://cointelegraph.com/rss"),
+  ]);
+  const feeds: string[] = [];
+  const items: { title: string; at: number }[] = [];
+  if (cd) { feeds.push("CoinDesk"); items.push(...parseRssItems(cd)); }
+  if (ct) { feeds.push("Cointelegraph"); items.push(...parseRssItems(ct)); }
+  if (!feeds.length) return null;
+  const relevant = items.filter((i) => NEWS_RELEVANT.test(i.title) && i.at <= now + 5 * 60_000);
+  const last3h = relevant.filter((i) => now - i.at <= 3 * 3600_000);
+  const prior9h = relevant.filter((i) => now - i.at > 3 * 3600_000 && now - i.at <= 12 * 3600_000);
+  let toneSum = 0;
+  for (const i of last3h) {
+    const t = i.title.toLowerCase();
+    const bull = NEWS_BULL.some((w) => t.includes(w)) ? 1 : 0;
+    const bear = NEWS_BEAR.some((w) => t.includes(w)) ? 1 : 0;
+    toneSum += bull - bear;
+  }
+  return {
+    tone: last3h.length ? toneSum / last3h.length : 0,
+    count3h: last3h.length,
+    countPrior9h: prior9h.length,
+    feeds: feeds.join("+"),
+  };
+}
+
+async function fetchGdeltTone(now: number): Promise<void> {
+  // GDELT DOC 2.0 keyless average-tone timeline (15-min resolution, so the
+  // newest point already lags ~15m). Shared egress is 429-prone: attempt at
+  // most every 15m, keep the last good tone with its age labeled, drop it
+  // after 6h. Failure never invents a tone.
+  if (now - lastGdeltAttempt < 15 * 60_000) return;
+  lastGdeltAttempt = now;
+  const raw = await getJson(
+    "https://api.gdeltproject.org/api/v2/doc/doc?query=%28bitcoin%20OR%20%22bitcoin%20ETF%22%29&mode=timelinetone&timespan=1d&format=json",
+    12000,
+  );
+  const data: any[] = raw?.timeline?.[0]?.data ?? [];
+  const last = data.length ? data[data.length - 1] : null;
+  const tone = last ? Number(last.value) : NaN;
+  if (isFinite(tone)) lastGoodGdelt = { tone, at: now };
+}
+
+async function refreshSlow(): Promise<SlowData> {
+  const now = Date.now();
+  const jobs: Promise<unknown>[] = [];
+  if (!liqLeg || now - liqLeg.at > 3 * 60_000) {
+    jobs.push(fetchLiquidations(now).then((data) => { liqLeg = { at: Date.now(), data }; }).catch(() => { liqLeg = { at: Date.now(), data: null }; }));
+  }
+  if (!stableLeg || now - stableLeg.at > 10 * 60_000) {
+    jobs.push(fetchStablecoins().then((data) => { stableLeg = { at: Date.now(), data }; }).catch(() => { stableLeg = { at: Date.now(), data: null }; }));
+  }
+  if (!rssLeg || now - rssLeg.at > 5 * 60_000) {
+    jobs.push(fetchRssNews(now).then((data) => { rssLeg = { at: Date.now(), data }; }).catch(() => { rssLeg = { at: Date.now(), data: null }; }));
+  }
+  jobs.push(sampleWhaleTxs(now).catch(() => false));
+  // GDELT is slow/429-prone: never block a tick on it. It fills
+  // lastGoodGdelt in the background and joins the next slow refresh;
+  // until then factor 24 runs on its RSS leg, labeled partial.
+  void fetchGdeltTone(now).catch(() => undefined);
+  await Promise.all(jobs);
+
+  const after = Date.now();
+  const whaleSampleMin = whaleSamplingSince ? Math.min(90, (after - whaleSamplingSince) / 60_000) : 0;
+  const bigTxs = [...whaleTxSeen.values()].filter((v) => v.btc >= 10);
+  const whale: WhaleData | null = stableLeg?.data || whaleSamplingSince
+    ? {
+        fetchedAt: after,
+        stableTotalUsd: stableLeg?.data?.totalUsd ?? null,
+        stableChg1dPct: stableLeg?.data?.chg1dPct ?? null,
+        stableChg7dPct: stableLeg?.data?.chg7dPct ?? null,
+        whaleCount: whaleSamplingSince ? bigTxs.length : null,
+        whaleLargestBtc: whaleSamplingSince ? (bigTxs.length ? Math.max(...bigTxs.map((v) => v.btc)) : 0) : null,
+        whaleSampleMin,
+      }
+    : null;
+  const gdeltFresh = lastGoodGdelt && after - lastGoodGdelt.at <= 6 * 3600_000 ? lastGoodGdelt : null;
+  const news: NewsData | null = gdeltFresh || rssLeg?.data
+    ? {
+        fetchedAt: after,
+        gdeltTone: gdeltFresh?.tone ?? null,
+        gdeltAgeMin: gdeltFresh ? (after - gdeltFresh.at) / 60_000 : null,
+        rssTone: rssLeg?.data?.tone ?? null,
+        rssCount3h: rssLeg?.data?.count3h ?? 0,
+        rssCountPrior9h: rssLeg?.data?.countPrior9h ?? 0,
+        rssFeeds: rssLeg?.data?.feeds ?? "",
+      }
+    : null;
+  slowCache = { liq: liqLeg?.data ?? null, whale, news, fetchedAt: after };
+  return slowCache;
+}
+
+async function fetchSlow(): Promise<SlowData> {
+  // Fresh enough: serve cache. Stale: serve cache and refresh in the
+  // background (stale-while-revalidate) so a slow/429 source never blocks
+  // the tick; factor details carry each leg's age. Cold: await one refresh.
+  if (slowCache && Date.now() - slowCache.fetchedAt < 75_000) return slowCache;
+  if (!slowInFlight) {
+    slowInFlight = refreshSlow().finally(() => { slowInFlight = null; });
+  }
+  if (slowCache) {
+    void slowInFlight.catch(() => undefined);
+    return slowCache;
+  }
+  return slowInFlight;
+}
+
+// Book-snapshot history for factor 8's snapshot-diff proxy (and factor 4's
+// imbalance decay). Points are Coinbase near-touch depth readings.
+type BookPoint = { t: number; spot: number; askNear: number; bidNear: number };
+type BookHistory = { prevImbalance: number | null; points: BookPoint[] };
+
+// ---------- the brain: 29 factors, nothing else ----------
+export type QuietZone = {
+  active: boolean;
+  state: "QUIET" | "ACTIVE";
+  cap: number;
+  reasons: string[];
+  nearTarget: boolean;
+  chop: boolean | null;
+  lowVol: boolean | null;
+  lowEdge: boolean | null;
+  distUsd: number;
+  distBps: number;
+  distSigma: number;
+  chopPct: number | null;
+  sigma1mPct: number;
+  askDir: number | null;
+  edgeUncapped: number | null;
+  edgeCapped: number | null;
+};
+export const BRAIN_VERSION = "kronos29";
+export const BRAIN_VERSION_LABEL = "29-factor brain";
+type Brain = {
+  factors: FactorOut[];
+  version: string; versionLabel: string;
+  // probUp/probDir/flipRisk are the DISPLAYED (capped in Quiet Zone) values;
+  // uncapped* preserve the raw 29-factor brain output for shadow grading.
+  probUp: number; direction: "UP" | "DOWN"; probDir: number; flipRisk: number;
+  uncappedProbUp: number; uncappedProbDir: number; uncappedFlipRisk: number;
+  quiet: QuietZone;
+  sigma1m: number;
+  buyersPct: number | null; sellersPct: number | null;
+  weightedScore: number; availableCount: number; staleWarning: string | null;
+};
+export const QUIET_CAP = 58.0;
+
+// Quiet Zone state for the uncapped 29-factor call probability/direction
+// (low-edge depends on the called side's ask + uncapped edge).
+function buildQuiet(args: {
+  spot: number; target: number; dist: number; distBps: number; distSigma: number;
+  nearTarget: boolean; chop: boolean | null; lowVol: boolean | null;
+  hmmChopPct: number | null; sigma1m: number;
+  direction: "UP" | "DOWN"; uncappedProbDir: number; askDir: number | null;
+}): QuietZone {
+  const { spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol, hmmChopPct, sigma1m } = args;
+  const qAsk = args.askDir;
+  const edgeUncapped = qAsk != null ? args.uncappedProbDir / 100 - qAsk : null;
+  const lowEdge = edgeUncapped == null ? null : edgeUncapped < 0.04;
+  const active =
+    (nearTarget && (chop === true || lowVol === true)) ||
+    (chop === true && lowVol === true && lowEdge === true);
+  const reasons: string[] = [];
+  if (active) {
+    if (nearTarget) reasons.push(`Near target: spot ${fmt$(spot)} is ${fmt$(Math.abs(dist))} (${distBps.toFixed(1)}bp, ${distSigma.toFixed(2)}σ of remaining move) from target ${fmt$(target)}`);
+    if (chop) reasons.push(`Chop: regime HMM chop posterior ${(hmmChopPct ?? 0).toFixed(0)}% (≥45%)`);
+    if (lowVol) reasons.push(`Low volatility: σ1m ${(sigma1m * 100).toFixed(3)}%/min (<0.035%) and 5m vol not expanding`);
+    if (lowEdge) reasons.push(`Low edge: uncapped edge ${((edgeUncapped ?? 0) * 100).toFixed(1)}pts vs ${((qAsk ?? 0) * 100).toFixed(1)}¢ ask (<4.0pts required)`);
+  }
+  const probDir = active ? Math.min(args.uncappedProbDir, QUIET_CAP) : args.uncappedProbDir;
+  return {
+    active, state: active ? "QUIET" : "ACTIVE", cap: QUIET_CAP, reasons,
+    nearTarget, chop, lowVol, lowEdge,
+    distUsd: Math.round(dist * 100) / 100,
+    distBps: Math.round(distBps * 10) / 10,
+    distSigma: Math.round(distSigma * 100) / 100,
+    chopPct: hmmChopPct == null ? null : r1(hmmChopPct),
+    sigma1mPct: Math.round(sigma1m * 100 * 1000) / 1000,
+    askDir: qAsk, edgeUncapped,
+    edgeCapped: qAsk != null ? probDir / 100 - qAsk : null,
+  };
+}
+
+function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Brain | null {
+  const prevImbalance = hist.prevImbalance;
+  const m = s.market;
+  if (!m || !s.spot) return null;
+  const now = s.at;
+  const target = Number(m.floor_strike);
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  const minsLeft = Math.max(0, (closeMs - now) / 60_000);
+  const spot = s.spot;
+  const dist = spot - target;
+
+  const rets = returns(s.candles);
+  const rets60 = rets.slice(-60);
+  const sigma1m = Math.max(stdev(rets60), 0.0002); // log-return vol per minute
+  const trend15 = s.candles.length > 15
+    ? Math.log((s.candles[s.candles.length - 1]?.close ?? spot) / (s.candles[s.candles.length - 16]?.close ?? spot))
+    : 0;
+
+  const raw = new Map<number, { score: number | null; status: string; detail: string }>();
+  const set = (rank: number, score: number | null, status: string, detail: string) =>
+    raw.set(rank, { score: score == null ? null : clamp(score), status, detail });
+  const unavail = (rank: number, detail: string) => set(rank, null, "UNAVAILABLE", detail);
+
+  // 1 Settlement-average path: final-60s average vs strike, vol-scaled.
+  // Variance time factor (minutes) of the final-60s average: T - 2/3 for
+  // T ≥ 1 min to close, h³/3 inside the final minute (h = T). Continuous at
+  // T = 1. The tiny floor only guards division by zero at the exact close.
+  const effT = Math.max(minsLeft >= 1 ? minsLeft - 2 / 3 : (minsLeft ** 3) / 3, 1e-9);
+  const zSettle = Math.log(spot / target) / (sigma1m * Math.sqrt(effT));
+  const pSettle = phi(zSettle);
+  set(1, 2 * pSettle - 1, "LIVE",
+    `Spot ${fmt$(spot)} vs target ${fmt$(target)} (${dist >= 0 ? "+" : ""}${fmt$(dist)}), ${minsLeft.toFixed(1)}m left, σ1m ${(sigma1m * 100).toFixed(3)}% → final-60 avg path ${(pSettle * 100).toFixed(1)}% UP`);
+
+  // 2 BRTI constituent divergence
+  if (s.spots.length >= 3) {
+    const devs = s.spots.map((x) => x.price - spot);
+    const spread = Math.max(...s.spots.map((x) => x.price)) - Math.min(...s.spots.map((x) => x.price));
+    const above = s.spots.filter((x) => x.price >= target).length;
+    const score = clamp((above / s.spots.length - 0.5) * 2 * Math.min(1, Math.abs(dist) / Math.max(spread, 1)) + tanh(mean(devs) / 25) * 0.2);
+    set(2, score, "LIVE",
+      `${s.spots.map((x) => `${x.name} ${fmt$(x.price)}`).join(" · ")} — spread ${fmt$(spread)}, ${above}/${s.spots.length} constituents ≥ target`);
+  } else unavail(2, "Fewer than 3 constituent feeds live");
+
+  // 3 Cross-exchange lead-lag: Coinbase vs Kraken 1m return timing
+  const krRets = returns(s.krakenCandles);
+  if (rets.length > 20 && krRets.length > 20) {
+    const cb5 = mean(rets.slice(-5)), kr5 = mean(krRets.slice(-5));
+    const cb1 = rets[rets.length - 1] ?? 0, kr1 = krRets[krRets.length - 1] ?? 0;
+    const lead = (cb1 - kr1) + (cb5 - kr5) * 2;
+    set(3, tanh(lead / (sigma1m * 2.5)), "LIVE",
+      `Coinbase vs Kraken 1m/5m return gap ${(lead * 10000).toFixed(1)}bp — ${lead >= 0 ? "Coinbase leading up" : "Coinbase leading down / Kraken ahead"}`);
+  } else unavail(3, "Cross-exchange candles unavailable");
+
+  // 4 Order-book imbalance decay
+  let imbalance: number | null = null, bidDepth = 0, askDepth = 0;
+  if (s.book) {
+    bidDepth = s.book.bids.filter(([p]) => p > spot - 150).reduce((a, [, q]) => a + q, 0);
+    askDepth = s.book.asks.filter(([p]) => p < spot + 150).reduce((a, [, q]) => a + q, 0);
+    imbalance = bidDepth + askDepth > 0 ? (bidDepth - askDepth) / (bidDepth + askDepth) : 0;
+    const decay = prevImbalance != null ? imbalance - prevImbalance : 0;
+    set(4, clamp(imbalance * 1.4 + decay * 1.2), "LIVE",
+      `Coinbase ±$150 depth bid ${bidDepth.toFixed(2)} / ask ${askDepth.toFixed(2)} BTC, imbalance ${(imbalance * 100).toFixed(1)}%${prevImbalance != null ? `, decay Δ ${(decay * 100).toFixed(1)}pts vs prior snapshot` : " (decay arms after next snapshot)"}`);
+  } else unavail(4, "Coinbase book unavailable");
+
+  // 5 VPIN / toxicity: signed volume buckets (Coinbase trade side = taker side,
+  // cross-checked live against Kraken/OKX taker tape)
+  let takerBuyVol = 0, takerSellVol = 0;
+  for (const t of s.trades) {
+    if (t.side === "buy") takerBuyVol += t.size; else takerSellVol += t.size;
+  }
+  const totVol = takerBuyVol + takerSellVol;
+  const flowImb = totVol > 0 ? (takerBuyVol - takerSellVol) / totVol : 0;
+  if (s.trades.length >= 50) {
+    const vpin = Math.abs(flowImb);
+    set(5, clamp(flowImb * (0.6 + vpin)), "LIVE",
+      `VPIN proxy ${vpin.toFixed(2)} over last ${s.trades.length} Coinbase trades; toxic flow ${flowImb >= 0 ? "buy-side" : "sell-side"} ${(Math.abs(flowImb) * 100).toFixed(1)}%`);
+  } else unavail(5, "Trade tape too thin");
+
+  // 6 Target-touch + time-to-flip (barrier approximation)
+  const barrier = Math.abs(Math.log(spot / target));
+  const touchP = minsLeft > 0.2
+    ? clamp(2 * phi(-barrier / (sigma1m * Math.sqrt(minsLeft))), 0, 1)
+    : (dist === 0 ? 1 : 0);
+  const flipP = dist >= 0 ? 1 - pSettle : pSettle;
+  set(6, clamp((dist >= 0 ? 1 : -1) * (1 - touchP) * 0.9 + (2 * pSettle - 1) * 0.4), "LIVE",
+    `P(touch target before close) ${(touchP * 100).toFixed(1)}%, P(final avg flips side) ${(flipP * 100).toFixed(1)}%, ${minsLeft.toFixed(1)}m to flip`);
+
+  // 7 Liquidity vacuum / stop-hunt: depth thinness above vs below
+  if (s.book) {
+    const depthBand = (lo: number, hi: number, side: [number, number][]) =>
+      side.filter(([p]) => p >= lo && p <= hi).reduce((a, [, q]) => a + q, 0);
+    const aboveThin = depthBand(spot, spot + 100, s.book.asks);
+    const belowThin = depthBand(spot - 100, spot, s.book.bids);
+    const vacuum = aboveThin + belowThin > 0 ? (belowThin - aboveThin) / (belowThin + aboveThin) : 0;
+    const hunt = clamp(-dist / 120) * 0.3; // stops cluster beyond target
+    set(7, clamp(vacuum * 1.2 + hunt), "LIVE",
+      `Depth next $100: above ${aboveThin.toFixed(2)} / below ${belowThin.toFixed(2)} BTC — ${vacuum > 0.1 ? "vacuum above, path up is thin" : vacuum < -0.1 ? "vacuum below, path down is thin" : "balanced shelves"}`);
+  } else unavail(7, "Book unavailable for vacuum map");
+
+  // 8 Ask replenishment + cancel ratio — snapshot-diff proxy: repeated
+  // Coinbase public book snapshots (near-touch depth within $50 of spot).
+  // Ask depth vanishing without price rising through it = cancel/pull proxy
+  // (less resistance, +); depth refilling after depletion = sellers
+  // replenishing (resistance, −); bid side mirrored at half weight. This is
+  // NOT a true L3 cancel feed and the detail says so. Needs ≥3 snapshots
+  // spanning ≥50s (1-minute capture keeps it armed); until then weight 0.
+  const pts = hist.points.filter((p) => now - p.t <= 12 * 60_000);
+  const spanSec = pts.length >= 2 ? ((pts[pts.length - 1]?.t ?? 0) - (pts[0]?.t ?? 0)) / 1000 : 0;
+  const firstPt = pts[0];
+  const lastPt = pts[pts.length - 1];
+  if (pts.length >= 3 && spanSec >= 50 && firstPt && lastPt) {
+    const first = firstPt, last = lastPt;
+    const askMin = Math.min(...pts.map((p) => p.askNear));
+    const bidMin = Math.min(...pts.map((p) => p.bidNear));
+    // Depth vanishing while price moves through it is likely fills, not
+    // cancels — discount the cancel proxy by the spot move over the span.
+    const spotMove = last.spot - first.spot;
+    const askCancel = clamp((first.askNear - last.askNear) / Math.max(first.askNear, 0.05), 0, 1)
+      * clamp(1 - Math.max(0, spotMove) / 80, 0.25, 1);
+    const bidCancel = clamp((first.bidNear - last.bidNear) / Math.max(first.bidNear, 0.05), 0, 1)
+      * clamp(1 - Math.max(0, -spotMove) / 80, 0.25, 1);
+    const askRepl = Math.max(0, last.askNear - askMin) / Math.max(askMin, 0.05);
+    const bidRepl = Math.max(0, last.bidNear - bidMin) / Math.max(bidMin, 0.05);
+    set(8, clamp(
+      0.65 * tanh(askCancel * 2.2) - 0.65 * tanh(askRepl)
+      + 0.35 * tanh(bidRepl) - 0.35 * tanh(bidCancel * 2.2),
+    ), "LIVE",
+      `Snapshot-diff proxy (Coinbase book, not a true L3 cancel feed): ${pts.length} snapshots over ${(spanSec / 60).toFixed(1)}m; ask depth ≤$50 from spot ${first.askNear.toFixed(2)}→${last.askNear.toFixed(2)} BTC (min ${askMin.toFixed(2)}), cancel proxy ${(askCancel * 100).toFixed(0)}%, replenishment ${(Math.min(askRepl, 9.99) * 100).toFixed(0)}%; bid depth ${first.bidNear.toFixed(2)}→${last.bidNear.toFixed(2)} BTC. Asks pulled = less resistance (+); sellers refilling = resistance (−)`);
+  } else {
+    set(8, null, "UNAVAILABLE",
+      `Snapshot-diff proxy arming: ${pts.length} book snapshot${pts.length === 1 ? "" : "s"} spanning ${spanSec.toFixed(0)}s; needs ≥3 over ≥50s (1-minute capture running). Not a true L3 cancel feed. Weight 0 until armed, never invented.`);
+  }
+
+  // 9 Feed latency / stale detector (quality gate, score 0 = pure dilution)
+  const ages = s.spots.map((x) => x.ageSec).filter((a): a is number => a != null);
+  const maxAge = ages.length ? Math.max(...ages) : null;
+  const stale = maxAge != null && maxAge > 30;
+  set(9, 0, stale ? "STALE" : "LIVE",
+    maxAge != null ? `Freshest constituent ages checked; oldest ${maxAge.toFixed(0)}s${stale ? " — STALE, confidence diluted" : " — feeds fresh"}` : "Constituent timestamps partial; gate neutral");
+
+  let hmmChopPct: number | null = null;
+  // 10 Regime-switch HMM (3-state Gaussian forward filter on 1m returns)
+  if (rets.length >= 60) {
+    const mu = Math.max(stdev(rets60) * 0.55, 0.0002);
+    const states = [
+      { mean: -mu, sd: sigma1m * 1.25 },
+      { mean: 0, sd: sigma1m * 0.7 },
+      { mean: mu, sd: sigma1m * 1.25 },
+    ];
+    let post = [1 / 3, 1 / 3, 1 / 3];
+    const trans = [[0.92, 0.06, 0.02], [0.05, 0.9, 0.05], [0.02, 0.06, 0.92]];
+    for (const r of rets.slice(-90)) {
+      const prior = [0, 1, 2].map((j) => post.reduce((a, p, i) => a + p * (trans[i]?.[j] ?? 0), 0));
+      const like = states.map((st) => Math.exp(-((r - st.mean) ** 2) / (2 * st.sd ** 2)) / st.sd);
+      const un = prior.map((p, j) => p * (like[j] ?? 0));
+      const sum = un.reduce((a, b) => a + b, 0) || 1;
+      post = un.map((v) => v / sum);
+    }
+    const [pDown = 0, pChop = 0, pUp = 0] = post;
+    hmmChopPct = pChop * 100;
+    set(10, clamp(pUp - pDown), "LIVE",
+      `HMM posterior — trend-up ${(pUp * 100).toFixed(0)}%, chop ${(pChop * 100).toFixed(0)}%, trend-down ${(pDown * 100).toFixed(0)}%`);
+  } else unavail(10, "Not enough 1m returns for regime filter");
+
+  // 11 Liquidation cascade — OKX public liquidation orders (keyless,
+  // BTC-USDT swap only = partial coverage, labeled). Long liquidations are
+  // forced selling (−), short liquidations forced buying (+); magnitude
+  // scales with total notional so a quiet tape reads near-neutral, and a
+  // stale newest print decays the score. Fetch failure → weight 0.
+  const liq = slow?.liq ?? null;
+  const liqAgeTxt = liq ? (isFinite(liq.newestAgeMin) ? `${liq.newestAgeMin.toFixed(0)}m ago` : "none in the latest batch") : "";
+  if (liq && liq.newestAgeMin > 75) {
+    // Batch feed too stale to speak for the last-60m window — weight 0
+    // rather than presenting old liquidations as a current cascade.
+    unavail(11, `OKX liquidation feed stale: newest print: ${liqAgeTxt}, outside the last-60m score window. Weight 0 until it refreshes, never invented.`);
+  } else if (liq) {
+    const total = liq.longUsd + liq.shortUsd;
+    const imb = total > 0 ? (liq.shortUsd - liq.longUsd) / total : 0;
+    const ageDecay = liq.newestAgeMin > 30 ? 0.7 : 1;
+    set(11, clamp(imb * 1.3) * tanh(total / 800_000) * ageDecay, "LIVE",
+      `OKX-only liquidation orders, last 60m (partial coverage, other venues not included): long $${(liq.longUsd / 1000).toFixed(0)}k vs short $${(liq.shortUsd / 1000).toFixed(0)}k liquidated, ${liq.count} orders in window, newest: ${liqAgeTxt} (batch feed, refreshed ~3m). Long liqs = forced selling (−), short liqs = forced buying (+); quiet tape scales toward 0`);
+  } else {
+    unavail(11, "OKX public liquidation-orders fetch failed this refresh. Weight 0, never invented.");
+  }
+
+  // 12 Perp basis divergence
+  if (s.perp) {
+    const basisBps = ((s.perp - spot) / spot) * 10000;
+    set(12, clamp(tanh(basisBps / 6) * 0.85), "LIVE",
+      `OKX perp ${fmt$(s.perp)} vs spot median ${fmt$(spot)} — basis ${basisBps >= 0 ? "+" : ""}${basisBps.toFixed(1)}bp`);
+  } else unavail(12, "OKX perp unavailable");
+
+  // 13 CVD / footprint / absorption
+  if (s.trades.length >= 50 && s.candles.length > 6) {
+    const pxMove = Math.log(spot / (s.candles[s.candles.length - 6]?.close ?? spot));
+    const absorption = Math.abs(flowImb) > 0.25 && Math.abs(pxMove) < sigma1m * 0.7
+      ? -Math.sign(flowImb) * 0.45 : 0;
+    set(13, clamp(flowImb * 1.1 + absorption + tanh(pxMove / (sigma1m * 2)) * 0.3), "LIVE",
+      `CVD imbalance ${(flowImb * 100).toFixed(1)}% vs 5m price move ${(pxMove * 100).toFixed(3)}%${absorption ? " — absorption: heavy flow, no progress, fade it" : ""}`);
+  } else unavail(13, "Trade tape unavailable");
+
+  let vol5m: number | null = null;
+  // 14 Vol term structure + jump risk
+  if (rets.length >= 60) {
+    const v5 = stdev(rets.slice(-5)), v15 = stdev(rets.slice(-15)), v60 = sigma1m;
+    vol5m = v5;
+    const jump = Math.max(...rets.slice(-15).map(Math.abs)) / Math.max(v60, 1e-6);
+    const expansion = v5 / Math.max(v60, 1e-6) - 1;
+    set(14, clamp(Math.sign(trend15) * tanh(expansion) * 0.7 + (jump > 3.5 ? -Math.sign(rets[rets.length - 1] ?? 0) * 0.3 : 0)), "LIVE",
+      `Realized vol 5m ${(v5 * 100).toFixed(3)}% / 15m ${(v15 * 100).toFixed(3)}% / 60m ${(v60 * 100).toFixed(3)}% per min; jump ratio ${jump.toFixed(1)}×${jump > 3.5 ? " — jump risk live" : ""}`);
+  } else unavail(14, "Not enough returns for vol term");
+
+  // 15 Final-minute pressure — arms at T-60s only
+  if (minsLeft <= 1.0 && s.book && s.trades.length >= 30) {
+    const recent = s.trades.slice(0, 100);
+    let b = 0, sl = 0;
+    for (const t of recent) { if (t.side === "buy") b += t.size; else sl += t.size; }
+    const pImb = b + sl > 0 ? (b - sl) / (b + sl) : 0;
+    set(15, clamp(pImb * 1.3 + (imbalance ?? 0) * 0.6), "LIVE",
+      `Final-minute tape imbalance ${(pImb * 100).toFixed(1)}% into settlement average`);
+  } else {
+    set(15, null, "NOT YET", `Arms at T-60s (${minsLeft.toFixed(1)}m left). Weight 0 until the settlement minute — at minute 5 this factor is honestly silent.`);
+  }
+
+  // 16 Prediction-market gap: Kalshi implied vs settlement-path fair
+  const yesAsk = Number(m.yes_ask_dollars), yesBid = Number(m.yes_bid_dollars);
+  if (isFinite(yesAsk) && yesAsk > 0) {
+    const implied = isFinite(yesBid) && yesBid > 0 ? (yesAsk + yesBid) / 2 : yesAsk;
+    const gap = implied - pSettle;
+    set(16, clamp(gap * 3.2), "LIVE",
+      `Kalshi implied UP ${(implied * 100).toFixed(1)}% (bid ${(yesBid * 100).toFixed(1)} / ask ${(yesAsk * 100).toFixed(1)}) vs settlement-path fair ${(pSettle * 100).toFixed(1)}% — gap ${gap >= 0 ? "+" : ""}${(gap * 100).toFixed(1)}pts`);
+  } else unavail(16, "Kalshi quote unavailable");
+
+  // 17 Taker ratio by exchange
+  const ratios: { name: string; buyPct: number }[] = [];
+  if (totVol > 0) ratios.push({ name: "Coinbase", buyPct: takerBuyVol / totVol });
+  const krB = s.krakenTrades.filter((t) => t.side === "b").reduce((a, t) => a + t.size, 0);
+  const krS = s.krakenTrades.filter((t) => t.side === "s").reduce((a, t) => a + t.size, 0);
+  if (krB + krS > 0) ratios.push({ name: "Kraken", buyPct: krB / (krB + krS) });
+  const okB = s.okxTrades.filter((t) => t.side === "buy").reduce((a, t) => a + t.size, 0);
+  const okS = s.okxTrades.filter((t) => t.side === "sell").reduce((a, t) => a + t.size, 0);
+  if (okB + okS > 0) ratios.push({ name: "OKX perp", buyPct: okB / (okB + okS) });
+  if (ratios.length) {
+    const avgBuy = mean(ratios.map((r) => r.buyPct));
+    set(17, clamp((avgBuy - 0.5) * 2.4), "LIVE",
+      ratios.map((r) => `${r.name} taker-buy ${(r.buyPct * 100).toFixed(1)}%`).join(" · "));
+  } else unavail(17, "No taker tape available");
+
+  // 18 Volume profile migration
+  if (s.candles.length >= 180) {
+    const poc = (cs: Candle[]) => {
+      const buckets = new Map<number, number>();
+      for (const c of cs) {
+        const b = Math.round(c.close / 25) * 25;
+        buckets.set(b, (buckets.get(b) ?? 0) + c.vol);
+      }
+      let best = 0, bestV = -1;
+      for (const [b, v] of buckets) if (v > bestV) { bestV = v; best = b; }
+      return best;
+    };
+    const pocRecent = poc(s.candles.slice(-60));
+    const pocPrior = poc(s.candles.slice(-240, -60));
+    const mig = pocRecent - pocPrior;
+    set(18, clamp(tanh(mig / 150) * 0.8 + tanh((spot - pocRecent) / 200) * 0.3), "LIVE",
+      `POC migrated ${fmt$(pocPrior)} → ${fmt$(pocRecent)} (${mig >= 0 ? "+" : ""}${fmt$(mig)}); spot ${spot >= pocRecent ? "above" : "below"} value`);
+  } else unavail(18, "Not enough candles for volume profile");
+
+  // 19 Anchored VWAP deviation (anchored at window open; session fallback)
+  const windowCandles = s.candles.filter((c) => c.t >= openMs - 60_000);
+  const anchorSet = windowCandles.length >= 2 ? windowCandles : s.candles.slice(-60);
+  if (anchorSet.length >= 2) {
+    const vwap = anchorSet.reduce((a, c) => a + c.close * c.vol, 0) / Math.max(anchorSet.reduce((a, c) => a + c.vol, 0), 1e-9);
+    const devBps = ((spot - vwap) / vwap) * 10000;
+    set(19, clamp(tanh(devBps / 18) * 0.75), "LIVE",
+      `Anchored VWAP ${fmt$(vwap)} (${windowCandles.length >= 2 ? "window anchor" : "60m anchor"}), spot deviation ${devBps >= 0 ? "+" : ""}${devBps.toFixed(1)}bp`);
+  } else unavail(19, "VWAP anchor unavailable");
+
+  // 20 Correlation break (BTC vs ETH 1m)
+  const ethByT = new Map(s.ethCandles.map((c) => [c.t, c.close]));
+  const alignedA: number[] = [], alignedB: number[] = [];
+  for (let i = 1; i < s.candles.length; i++) {
+    const c0 = s.candles[i - 1], c1 = s.candles[i];
+    if (!c0 || !c1) continue;
+    const e0 = ethByT.get(c0.t), e1 = ethByT.get(c1.t);
+    if (e0 && e1) { alignedA.push(Math.log(c1.close / c0.close)); alignedB.push(Math.log(e1 / e0)); }
+  }
+  if (alignedA.length >= 60) {
+    const a = alignedA.slice(-60), b = alignedB.slice(-60);
+    const ma = mean(a), mb = mean(b);
+    const cov = mean(a.map((v, i) => (v - ma) * ((b[i] ?? 0) - mb)));
+    const corr = cov / Math.max(stdev(a) * stdev(b), 1e-12);
+    set(20, clamp(Math.sign(trend15) * (1 - Math.abs(corr)) * 0.8 + tanh(trend15 / (sigma1m * 4)) * Math.abs(corr) * 0.3), "LIVE",
+      `BTC–ETH 60m correlation ${corr.toFixed(2)}${Math.abs(corr) < 0.45 ? " — correlation break, BTC moving on its own flow" : " — moving with the complex"}`);
+  } else unavail(20, "ETH candles unavailable");
+
+  // 21 Funding / OI / long-short (borrow unavailable subpart)
+  if (s.funding != null || s.longShort != null) {
+    const fundScore = s.funding != null ? -tanh(s.funding / 0.0003) * 0.5 : 0;
+    const lsScore = s.longShort != null ? -tanh((s.longShort - 1.15) / 0.45) * 0.6 : 0;
+    set(21, clamp(fundScore + lsScore), "LIVE",
+      `OKX funding ${s.funding != null ? (s.funding * 100).toFixed(4) + "%" : "n/a"}, long/short ${s.longShort?.toFixed(2) ?? "n/a"}, OI ${s.oiUsd ? "$" + (s.oiUsd / 1e9).toFixed(2) + "B" : "n/a"}; borrow rate unavailable (subpart weight 0)`);
+  } else unavail(21, "OKX positioning unavailable");
+
+  // 22 Whale / stablecoin flows — two honestly-labeled keyless legs.
+  // Directional leg: DeFiLlama total USD-stablecoin supply change (mint/
+  // burn dry-powder proxy; supply up +, down −). Whale leg: mempool.space
+  // sampled large txs (≥10 BTC; outputs include change, to/from-exchange
+  // direction unlabeled) scales magnitude only, never sign. Either leg
+  // alone runs labeled partial; both down → weight 0.
+  const whale = slow?.whale ?? null;
+  if (whale && (whale.stableChg1dPct != null || whale.whaleCount != null)) {
+    const whaleBoost = whale.whaleCount != null
+      ? clamp(0.8 + Math.min(whale.whaleCount, 8) * 0.05, 0.8, 1.2)
+      : 1;
+    const stableScore = whale.stableChg1dPct != null
+      ? tanh(whale.stableChg1dPct / 0.2) * 0.7 + tanh((whale.stableChg7dPct ?? 0) / 0.5) * 0.3
+      : 0;
+    const stablePart = whale.stableTotalUsd != null
+      ? `Stablecoin supply (DeFiLlama, all USD-pegged) $${(whale.stableTotalUsd / 1e9).toFixed(1)}B, ${(whale.stableChg1dPct ?? 0) >= 0 ? "+" : ""}${(whale.stableChg1dPct ?? 0).toFixed(2)}% 1d / ${(whale.stableChg7dPct ?? 0) >= 0 ? "+" : ""}${(whale.stableChg7dPct ?? 0).toFixed(2)}% 7d — mint/burn dry-powder proxy (up = +)`
+      : "Stablecoin leg unavailable this refresh (partial)";
+    const whalePart = whale.whaleCount != null
+      ? `whale proxy (mempool.space sampled ~${whale.whaleSampleMin.toFixed(0)}m): ${whale.whaleCount} tx ≥10 BTC${whale.whaleLargestBtc ? `, largest ${whale.whaleLargestBtc.toFixed(1)} BTC` : ""}; outputs include change and direction is unlabeled, so this leg scales magnitude only, never sign`
+      : "whale leg unavailable this refresh (partial)";
+    set(22, clamp(stableScore * whaleBoost), "LIVE", `${stablePart}; ${whalePart}`);
+  } else {
+    unavail(22, "mempool.space and DeFiLlama fetches both failed this refresh. Weight 0, never invented.");
+  }
+
+  // 23 Options gamma / IV gap
+  if (s.options.length > 20) {
+    const byStrike = new Map<number, number>();
+    for (const o of s.options) byStrike.set(o.strike, (byStrike.get(o.strike) ?? 0) + o.oi);
+    let maxPain = 0, maxOi = -1;
+    for (const [k, v] of byStrike) if (v > maxOi) { maxOi = v; maxPain = k; }
+    const magnet = tanh((maxPain - spot) / 2500);
+    const realizedAnn = sigma1m * Math.sqrt(60 * 24 * 365) * 100;
+    const ivGap = s.dvol != null ? s.dvol - realizedAnn : 0;
+    set(23, clamp(magnet * 0.7 - Math.sign(trend15) * tanh(ivGap / 25) * 0.25), "LIVE",
+      `Max OI strike ${fmt$(maxPain)} (${maxOi.toFixed(0)} contracts) magnet; DVOL ${s.dvol?.toFixed(1) ?? "n/a"} vs realized ${realizedAnn.toFixed(1)} IV gap ${ivGap >= 0 ? "+" : ""}${ivGap.toFixed(1)}`);
+  } else unavail(23, "Deribit options unavailable");
+
+  // 24 Macro / ETF / news velocity — news-velocity/tone proxy only. ETF
+  // flows themselves have no keyless source and are NOT included, ever.
+  // Legs: GDELT DOC average tone (15m resolution, cached, 429-prone) and
+  // CoinDesk+Cointelegraph RSS BTC/macro headline velocity + transparent
+  // keyword tone. Velocity amplifies tone; it never sets direction alone.
+  // Both legs down → weight 0.
+  const news = slow?.news ?? null;
+  if (news && (news.gdeltTone != null || news.rssTone != null)) {
+    const legs: number[] = [];
+    if (news.gdeltTone != null) legs.push(tanh(news.gdeltTone / 2.5));
+    if (news.rssTone != null) legs.push(tanh(news.rssTone * 2));
+    const rateRatio = news.rssCountPrior9h > 0
+      ? (news.rssCount3h / 3) / (news.rssCountPrior9h / 9)
+      : 1;
+    const velBoost = clamp(0.7 + 0.3 * tanh(Math.log(Math.max(rateRatio, 0.05))), 0.5, 1.3);
+    const gdeltPart = news.gdeltTone != null
+      ? `GDELT avg tone ${news.gdeltTone >= 0 ? "+" : ""}${news.gdeltTone.toFixed(1)} (15m-resolution, fetched ${news.gdeltAgeMin?.toFixed(0) ?? "?"}m ago, cached — shared egress is rate-limited)`
+      : "GDELT leg unavailable/rate-limited this refresh (partial)";
+    const rssPart = news.rssTone != null
+      ? `RSS ${news.rssFeeds}: ${news.rssCount3h} BTC/macro headlines last 3h vs ${news.rssCountPrior9h} prior 9h (velocity ${rateRatio.toFixed(1)}×), keyword tone ${news.rssTone >= 0 ? "+" : ""}${news.rssTone.toFixed(2)} (transparent word list)`
+      : "RSS leg unavailable this refresh (partial)";
+    set(24, clamp(mean(legs) * velBoost), "LIVE",
+      `News-velocity/tone proxy only — ETF flows have no keyless source and are NOT included. ${gdeltPart}; ${rssPart}. Velocity amplifies tone, never sets direction alone`);
+  } else {
+    unavail(24, "GDELT and RSS news fetches both failed/rate-limited this refresh. ETF flows have no keyless source and are never invented. Weight 0.");
+  }
+
+  // 25 Session / seasonality / weekend
+  const et = new Date(now).toLocaleString("en-US", { timeZone: "America/New_York", hour12: false, weekday: "short", hour: "numeric" });
+  const weekend = /Sat|Sun/.test(et);
+  const hourEt = Number(new Date(now).toLocaleString("en-US", { timeZone: "America/New_York", hour12: false, hour: "numeric" })) % 24;
+  const session = hourEt >= 8 && hourEt < 16 ? "NY" : hourEt >= 3 && hourEt < 8 ? "London" : "Asia";
+  const sessionRet = s.candles.length > 60
+    ? Math.log(spot / (s.candles[s.candles.length - 61]?.close ?? spot)) : 0;
+  set(25, clamp(tanh(sessionRet / (sigma1m * 8)) * (weekend ? 0.35 : 0.7)), "LIVE",
+    `${session} session${weekend ? ", weekend liquidity discount applied" : ""}; trailing 60m drift ${(sessionRet * 100).toFixed(3)}%`);
+
+  // 26 Mean-reversion half-life / trend exhaustion
+  if (s.candles.length >= 90) {
+    const closes = s.candles.slice(-90).map((c) => Math.log(c.close));
+    const m90 = mean(closes);
+    const dev = closes.map((c) => c - m90);
+    let num = 0, den = 0;
+    for (let i = 1; i < dev.length; i++) { num += (dev[i] ?? 0) * (dev[i - 1] ?? 0); den += (dev[i - 1] ?? 0) ** 2; }
+    const phiAr = den > 0 ? clamp(num / den, -0.99, 0.999) : 0;
+    // Half-life uses |φ|: negative AR coefficients oscillate but still mean-revert.
+    const absPhi = Math.abs(phiAr);
+    const halfLife = absPhi > 0.01 && absPhi < 1 ? Math.log(0.5) / Math.log(absPhi) : (absPhi <= 0.01 ? 0 : Infinity);
+    const lastDev = dev[dev.length - 1] ?? 0;
+    const reversion = isFinite(halfLife) && halfLife < 45 ? -tanh(lastDev / (sigma1m * 6)) * 0.7 : 0;
+    const exhaustion = Math.abs(trend15) > sigma1m * 6 ? -Math.sign(trend15) * 0.35 : 0;
+    set(26, clamp(reversion + exhaustion), "LIVE",
+      `AR(1) φ ${phiAr.toFixed(2)}, half-life ${isFinite(halfLife) ? halfLife.toFixed(0) + "m" : "∞ (trending)"}; deviation from 90m mean ${(lastDev * 100).toFixed(3)}%`);
+  } else unavail(26, "Not enough candles for half-life");
+
+  // 27 Market structure / sweep / Wyckoff
+  if (s.candles.length >= 60) {
+    const prior = s.candles.slice(-60, -10);
+    const swingHi = Math.max(...prior.map((c) => c.high));
+    const swingLo = Math.min(...prior.map((c) => c.low));
+    const recent = s.candles.slice(-10);
+    const sweptHi = recent.some((c) => c.high > swingHi) && spot < swingHi;
+    const sweptLo = recent.some((c) => c.low < swingLo) && spot > swingLo;
+    const bos = spot > swingHi ? 0.6 : spot < swingLo ? -0.6 : tanh((spot - (swingHi + swingLo) / 2) / Math.max(swingHi - swingLo, 1)) * 0.4;
+    set(27, clamp(bos + (sweptLo ? 0.45 : 0) - (sweptHi ? 0.45 : 0)), "LIVE",
+      `60m structure ${fmt$(swingLo)}–${fmt$(swingHi)}${sweptLo ? "; downside sweep + reclaim (Wyckoff spring)" : sweptHi ? "; upside sweep + rejection (upthrust)" : spot > swingHi ? "; break of structure up" : spot < swingLo ? "; break of structure down" : "; inside range"}`);
+  } else unavail(27, "Not enough candles for structure");
+
+  // 28 Round-number / prior-window
+  const round500 = Math.round(spot / 500) * 500;
+  const magnetScore = tanh((round500 - spot) / 160) * 0.55;
+  const priorResults = s.settled
+    .filter((x) => x.result === "yes" || x.result === "no")
+    .sort((a, b) => new Date(b.close_time).getTime() - new Date(a.close_time).getTime())
+    .slice(0, 4);
+  const streak = priorResults.reduce((acc, x) => acc + (x.result === "yes" ? 1 : -1), 0);
+  set(28, clamp(magnetScore - streak * 0.12), "LIVE",
+    `Nearest round ${fmt$(round500)} (${fmt$(Math.abs(round500 - spot))} away) magnet; prior windows ${priorResults.map((x) => (x.result === "yes" ? "UP" : "DOWN")).join(", ") || "n/a"} carryover fade`);
+
+  // 29 Fib (tiny) — harmonics/Elliott/miner unavailable subparts
+  if (s.candles.length >= 120) {
+    const seg = s.candles.slice(-120);
+    const hi = Math.max(...seg.map((c) => c.high));
+    const lo = Math.min(...seg.map((c) => c.low));
+    const range = Math.max(hi - lo, 1);
+    const pos = (spot - lo) / range;
+    const fibLevels = [0.382, 0.5, 0.618];
+    const nearest = fibLevels.reduce((best, f) => (Math.abs(pos - f) < Math.abs(pos - best) ? f : best), 0.5);
+    set(29, clamp(tanh((nearest - pos) * 4) * 0.6), "LIVE",
+      `120m range ${fmt$(lo)}–${fmt$(hi)}, spot at ${(pos * 100).toFixed(0)}% (nearest fib ${(nearest * 100).toFixed(1)}%); harmonics/Elliott/miner subparts unavailable, weight ~0`);
+  } else unavail(29, "Not enough candles for fib range");
+
+  // ---- renormalize over available, weighted score → probability ----
+  const availBase = FACTORS.reduce((a, [rank, , , w]) => a + (raw.get(rank)?.score != null ? w : 0), 0);
+  let weighted = 0;
+  let rawW1 = 0; // exact (unrounded) factor-1 weight as a fraction, for adjScore
+  const factors: FactorOut[] = FACTORS.map(([rank, tier, name, baseWeight]) => {
+    const f = raw.get(rank) ?? { score: null, status: "UNAVAILABLE", detail: "Not computed" };
+    const weight = f.score != null && availBase > 0 ? (baseWeight / availBase) * 100 : 0;
+    if (f.score != null) weighted += (weight / 100) * f.score;
+    if (rank === 1 && f.score != null) rawW1 = weight / 100;
+    return { rank, tier, name, baseWeight, weight: r1(weight), score: f.score, status: f.status, detail: f.detail };
+  });
+  // Settlement path (factor 1) is the base probability in logit space; the
+  // other 28 factors adjust it. All 29 determine the call, but neutral
+  // factors cannot dilute a near-locked settlement path toward a coin flip.
+  const f1 = factors[0];
+  const w1 = f1 && f1.score != null ? rawW1 : 0;
+  const adjScore = w1 < 1 ? (weighted - w1 * (f1?.score ?? 0)) / (1 - w1) : 0;
+  const baseLogit = Math.log(clamp(pSettle, 0.01, 0.99) / (1 - clamp(pSettle, 0.01, 0.99)));
+  let probUp = 1 / (1 + Math.exp(-(baseLogit * 0.85 + adjScore * 1.6)));
+  if (stale) probUp = 0.5 + (probUp - 0.5) * 0.7;
+  probUp = clamp(probUp * 100, 1.0, 99.0);
+  const uncappedProbUp = r1(probUp);
+  const direction = uncappedProbUp >= 50 ? "UP" : "DOWN";
+  const uncappedProbDir = r1(direction === "UP" ? uncappedProbUp : 100 - uncappedProbUp);
+
+  // ---- Quiet Zone (state layer over the 29 factors; no factor changes) ----
+  // Near target: |spot-target| <= 5bp of target OR <= 0.35 sigma of the
+  // remaining settlement-path move. Chop: factor-10 HMM chop posterior
+  // >= 45% (null/unavailable if the HMM could not run — never invented).
+  // Low vol: sigma1m < 0.035%/min and 5m vol not expanding vs 60m (null if
+  // factor 14 could not run). Low edge: uncapped edge vs the live ask
+  // < 4.0pts, the existing $5 discipline threshold (null if no live ask).
+  // Enter QUIET when near-target with (chop or low vol), or when chop +
+  // low vol + low edge coincide away from target.
+  const distBps = target > 0 ? (Math.abs(dist) / target) * 10000 : Infinity;
+  const distSigma = Math.abs(zSettle);
+  const nearTarget = distBps <= 5 || distSigma <= 0.35;
+  const chop = hmmChopPct == null ? null : hmmChopPct >= 45;
+  const lowVol = vol5m == null ? null : sigma1m < 0.00035 && vol5m <= sigma1m * 1.05;
+  const qAskRaw = direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
+  const qAsk = isFinite(qAskRaw) && qAskRaw > 0 && qAskRaw < 1 ? qAskRaw : null;
+  const quiet = buildQuiet({
+    spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol,
+    hmmChopPct, sigma1m, direction, uncappedProbDir, askDir: qAsk,
+  });
+  const probDir = quiet.active ? Math.min(uncappedProbDir, QUIET_CAP) : uncappedProbDir;
+  const cappedProbUp = direction === "UP" ? probDir : r1(100 - probDir);
+
+  const buyersPct = ratios.length ? r1(mean(ratios.map((r) => r.buyPct)) * 100) : null;
+  return {
+    factors,
+    version: BRAIN_VERSION, versionLabel: BRAIN_VERSION_LABEL,
+    probUp: cappedProbUp, direction, probDir,
+    flipRisk: r1(100 - probDir),
+    uncappedProbUp, uncappedProbDir, uncappedFlipRisk: r1(100 - uncappedProbDir),
+    quiet,
+    sigma1m,
+    buyersPct,
+    sellersPct: buyersPct != null ? r1(100 - buyersPct) : null,
+    weightedScore: weighted,
+    availableCount: factors.filter((f) => f.score != null).length,
+    staleWarning: stale ? "A constituent feed is stale — probability pulled toward 50." : null,
+  };
+}
+
+// ---------- paper book discipline ----------
+function paperDecision(probDir: number, askDir: number | null, quiet?: QuietZone) {
+  if (quiet?.active) {
+    const edge = askDir != null && askDir > 0 && askDir < 1 ? probDir / 100 - askDir : null;
+    return {
+      trade: false, edge, stake: 0, contracts: null as number | null, fee: null as number | null, cost: null as number | null,
+      reason: `QUIET ZONE — WAIT. ${quiet.reasons.join("; ")}. Confidence capped at ${quiet.cap.toFixed(1)} (uncapped shown in shadow log) — NO TRADE forced`,
+    };
+  }
+  if (askDir == null || askDir <= 0 || askDir >= 1) {
+    return { trade: false, edge: null as number | null, stake: 0, contracts: null as number | null, fee: null as number | null, cost: null as number | null, reason: "No live ask — NO TRADE" };
+  }
+  const edge = probDir / 100 - askDir;
+  const trade = edge >= 0.04 && askDir >= 0.05 && askDir <= 0.92 && probDir >= 55;
+  if (!trade) {
+    return {
+      trade: false, edge, stake: 0, contracts: null, fee: null, cost: null,
+      reason: probDir < 55 ? "Lean too weak (<55.0) — NO TRADE"
+        : edge < 0.04 ? `Edge ${(edge * 100).toFixed(1)}pts < 4.0 required — NO TRADE, price not worth it`
+        : "Ask outside 5¢–92¢ discipline band — NO TRADE",
+    };
+  }
+  const stake = 5;
+  // $5 total spend incl. the cent-rounded Kalshi fee, using shared sizing math.
+  const { contracts, fee, cost } = paperSize(askDir, stake);
+  return { trade: true, edge, stake, contracts, fee, cost, reason: `Edge ${(edge * 100).toFixed(1)}pts at ${(askDir * 100).toFixed(1)}¢ — $5 paper trade` };
+}
+
+// ---------- record + grade ----------
+async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Promise<number> {
+  const dispatchAlerts = opts?.dispatchAlerts !== false;
+  const db = ctx.db<typeof schema>();
+  const pending = await db.select().from(schema.windows).where(eq(schema.windows.status, "pending"));
+  let graded = 0;
+  for (const w of pending) {
+    if (w.closeTime.getTime() > Date.now()) continue;
+    const data = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${w.ticker}`);
+    const mkt = data?.market;
+    if (!mkt) continue;
+    const expVal = mkt.expiration_value !== "" && mkt.expiration_value != null ? Number(mkt.expiration_value) : null;
+    const rawResult = typeof mkt.result === "string" ? mkt.result.toLowerCase() : null;
+    let result: "UP" | "DOWN" | null = null;
+    if (rawResult === "yes") result = "UP";
+    else if (rawResult === "no") result = "DOWN";
+    else if (expVal != null && isFinite(expVal)) result = expVal >= w.floorStrike ? "UP" : "DOWN"; // tie = UP
+    if (!result) continue;
+    const correct = w.direction === result ? 1 : 0;
+    let pnl: number | null = null;
+    if (w.trade && w.contracts != null) pnl = correct ? w.contracts - w.stake : -w.stake;
+    // Capture the official Kalshi proof at the same instant as the grade.
+    // Raw market fields are stored as returned; no values are invented.
+    const settlementResultRaw = rawResult === "yes" || rawResult === "no" ? rawResult : null;
+    const settlementValueNum = mkt.settlement_value_dollars != null && mkt.settlement_value_dollars !== ""
+      ? Number(mkt.settlement_value_dollars) : null;
+    const settlementValue = settlementValueNum != null && isFinite(settlementValueNum) ? settlementValueNum : null;
+    const settlementStatus = typeof mkt.status === "string" ? mkt.status : null;
+    const settlementTs = typeof mkt.settlement_ts === "string" ? mkt.settlement_ts : null;
+    const updated = await db.update(schema.windows)
+      .set({
+        status: "graded", result, expirationValue: expVal, correct, pnl, gradedAt: new Date(),
+        settlementResultRaw, settlementValue, settlementStatus, settlementTs,
+      })
+      .where(and(eq(schema.windows.id, w.id), eq(schema.windows.status, "pending")))
+      .returning({ id: schema.windows.id });
+    if (!updated.length) continue;
+    graded++;
+    if (dispatchAlerts && w.trade === 1 && pnl != null) {
+      await dispatchPaperSettlementAlert(ctx, {
+        ticker: w.ticker, direction: w.direction, pnl, result, correct,
+      }).catch(() => undefined);
+    }
+  }
+  return graded;
+}
+
+async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<string> {
+  const m = snap.market;
+  if (!m) return "no-market";
+  const db = ctx.db<typeof schema>();
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  const elapsedMin = (Date.now() - openMs) / 60_000;
+  const existing = await db.select().from(schema.windows).where(eq(schema.windows.ticker, m.ticker));
+  if (existing.length) return "already-recorded";
+  if (elapsedMin < 5) return "before-minute-5";
+  if (Date.now() > closeMs - 20_000) return "too-late-to-call";
+  const askDir = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
+  const dec = paperDecision(brain.probDir, isFinite(askDir) && askDir > 0 ? askDir : null, brain.quiet);
+  const lockedAt = new Date();
+  const inserted = await db.insert(schema.windows).values({
+    ticker: m.ticker,
+    openTime: new Date(openMs),
+    closeTime: new Date(closeMs),
+    floorStrike: Number(m.floor_strike),
+    status: "pending",
+    direction: brain.direction,
+    probUp: brain.probUp,
+    probDir: brain.probDir,
+    flipRisk: brain.flipRisk,
+    askDir: isFinite(askDir) ? askDir : null,
+    edge: dec.edge,
+    trade: dec.trade ? 1 : 0,
+    stake: dec.stake,
+    contracts: dec.contracts,
+    fee: dec.fee,
+    spot: snap.spot,
+    buyersPct: brain.buyersPct,
+    sellersPct: brain.sellersPct,
+    recordedAt: lockedAt,
+    lockedAt,
+    entryCost: dec.trade ? dec.cost : null,
+    recordMinute: Math.round(elapsedMin * 10) / 10,
+    late: elapsedMin > 6.5 ? 1 : 0,
+    factorsJson: JSON.stringify(brain.factors),
+    quiet: brain.quiet.active ? 1 : 0,
+    uncappedProbDir: brain.uncappedProbDir,
+    brainVersion: brain.version,
+    // extremeJson stays null on 29-factor rows; only the preserved
+    // extreme-v2-era rows carry a stored component breakdown.
+    extremeJson: null,
+  }).onConflictDoNothing().returning({ id: schema.windows.id });
+  // The standalone timer and a client poll can race at minute 5; only the
+  // caller that inserted the row reports the recording.
+  if (!inserted.length) return "already-recorded";
+  return elapsedMin > 6.5 ? "recorded-late" : "recorded-minute-5";
+}
+
+// ---------- server lock scheduler + missed windows (migration 0011) ----------
+const DEFAULT_SCHEDULER_INTERVAL_MS = 60_000;
+const MIN_SCHEDULER_INTERVAL_MS = 5_000;
+const LOCK_WARN_WINDOW_MS = 24 * 3600_000;
+
+async function ensureSchedulerState(ctx: Ctx): Promise<typeof schema.schedulerState.$inferSelect> {
+  const db = ctx.db<typeof schema>();
+  const existing = (await db.select().from(schema.schedulerState).where(eq(schema.schedulerState.id, 1)))[0];
+  if (existing) return existing;
+  const now = new Date();
+  await db.insert(schema.schedulerState).values({
+    id: 1, firstStartedAt: now, intervalMs: DEFAULT_SCHEDULER_INTERVAL_MS,
+    tickCount: 0, updatedAt: now,
+  }).onConflictDoNothing();
+  const row = (await db.select().from(schema.schedulerState).where(eq(schema.schedulerState.id, 1)))[0];
+  if (!row) throw new Error("scheduler_state row unavailable");
+  return row;
+}
+
+// Any settled window (and any closed live market) that has no row and closed
+// after this server first started is marked missed. Windows before first start
+// are never backfilled, so a fresh database keeps an empty history.
+async function markMissedWindows(ctx: Ctx, snap: Snapshot): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const state = await ensureSchedulerState(ctx);
+  const startedMs = state.firstStartedAt.getTime();
+  const now = Date.now();
+  const candidates: any[] = [...(snap.settled ?? []), ...(snap.market ? [snap.market] : [])];
+  const seen = new Set<string>();
+  let missed = 0;
+  for (const m of candidates) {
+    const ticker = String(m?.ticker ?? "");
+    if (!ticker || seen.has(ticker)) continue;
+    seen.add(ticker);
+    const closeMs = new Date(m.close_time).getTime();
+    if (!isFinite(closeMs) || closeMs > now || closeMs <= startedMs) continue;
+    const floor = Number(m.floor_strike);
+    if (!isFinite(floor)) continue;
+    const existing = await db.select({ id: schema.windows.id }).from(schema.windows)
+      .where(eq(schema.windows.ticker, ticker)).limit(1);
+    if (existing.length) continue;
+    const openRaw = new Date(m.open_time).getTime();
+    const openMs = isFinite(openRaw) ? openRaw : closeMs - 15 * 60_000;
+    const inserted = await db.insert(schema.windows).values({
+      ticker, openTime: new Date(openMs), closeTime: new Date(closeMs), floorStrike: floor,
+      status: "missed", trade: 0, stake: 0, late: 0,
+    }).onConflictDoNothing().returning({ id: schema.windows.id });
+    if (inserted.length) missed++;
+  }
+  return missed;
+}
+
+async function noteSchedulerTick(ctx: Ctx, tick: {
+  ok: boolean; note?: string | null; ticker?: string | null; intervalMs?: number | null; error?: string | null;
+}): Promise<void> {
+  const state = await ensureSchedulerState(ctx);
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  const interval = tick.intervalMs != null && Number.isFinite(tick.intervalMs)
+    ? Math.max(MIN_SCHEDULER_INTERVAL_MS, Math.floor(tick.intervalMs)) : state.intervalMs;
+  await db.update(schema.schedulerState).set({
+    lastTickAt: now,
+    lastOkAt: tick.ok ? now : state.lastOkAt,
+    lastError: tick.ok ? null : (tick.error ?? "scheduler tick failed").slice(0, 300),
+    lastNote: tick.ok ? (tick.note ?? state.lastNote) : state.lastNote,
+    lastWindowTicker: tick.ok ? (tick.ticker ?? null) : state.lastWindowTicker,
+    intervalMs: interval,
+    tickCount: state.tickCount + 1,
+    updatedAt: now,
+  }).where(eq(schema.schedulerState.id, 1));
+}
+
+// ---------- Quiet Zone shadow log ----------
+// One row per window, written on first QUIET entry at/after minute 5 (the
+// decision point; price starts near target every window, so pre-minute-5
+// entries would be trivial). Never written after close — no hindsight rows.
+// Market-mid UP probability at the logging instant (paired Brier
+// comparator). Null when no two-sided quote — never invented.
+function marketMidUp(m: any): number | null {
+  const bid = Number(m?.yes_bid_dollars), ask = Number(m?.yes_ask_dollars);
+  return isFinite(bid) && isFinite(ask) && bid > 0 && ask > 0 && ask < 1
+    ? Math.round(((bid + ask) / 2) * 1000) / 10 : null;
+}
+
+async function ensureQuietLog(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<void> {
+  const m = snap.market;
+  if (!m || !brain.quiet.active) return;
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  const elapsedMin = (Date.now() - openMs) / 60_000;
+  if (elapsedMin < 5 || Date.now() > closeMs - 20_000) return;
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.quietZoneLog).where(eq(schema.quietZoneLog.ticker, m.ticker));
+  if (existing.length) return;
+  const askDir = brain.quiet.askDir;
+  const would = paperDecision(brain.uncappedProbDir, askDir);
+  await db.insert(schema.quietZoneLog).values({
+    ticker: m.ticker,
+    openTime: new Date(openMs),
+    closeTime: new Date(closeMs),
+    floorStrike: Number(m.floor_strike),
+    enteredAt: new Date(),
+    enteredMinute: Math.round(elapsedMin * 10) / 10,
+    direction: brain.direction,
+    reasonsJson: JSON.stringify(brain.quiet.reasons),
+    distUsd: brain.quiet.distUsd,
+    distBps: brain.quiet.distBps,
+    distSigma: brain.quiet.distSigma,
+    chopPct: brain.quiet.chopPct,
+    sigma1mPct: brain.quiet.sigma1mPct,
+    askDir,
+    edgeUncapped: brain.quiet.edgeUncapped,
+    edgeCapped: brain.quiet.edgeCapped,
+    uncappedProbUp: brain.uncappedProbUp,
+    uncappedProbDir: brain.uncappedProbDir,
+    cappedProbUp: brain.probUp,
+    cappedProbDir: brain.probDir,
+    cap: brain.quiet.cap,
+    wouldTrade: would.trade ? 1 : 0,
+    wouldStake: would.stake,
+    wouldContracts: would.contracts,
+    marketMidUp: marketMidUp(m),
+    spot: snap.spot,
+  });
+}
+
+async function gradeQuietLog(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.quietZoneLog);
+  let graded = 0;
+  for (const w of rows) {
+    if (w.result || w.closeTime.getTime() > Date.now()) continue;
+    const data = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${w.ticker}`);
+    const mkt = data?.market;
+    if (!mkt) continue;
+    const expVal = mkt.expiration_value !== "" && mkt.expiration_value != null ? Number(mkt.expiration_value) : null;
+    let result: "UP" | "DOWN" | null = null;
+    if (mkt.result === "yes") result = "UP";
+    else if (mkt.result === "no") result = "DOWN";
+    else if (expVal != null && isFinite(expVal)) result = expVal >= w.floorStrike ? "UP" : "DOWN";
+    if (!result) continue;
+    const correct = w.direction === result ? 1 : 0;
+    const wouldPnl = w.wouldTrade && w.wouldContracts != null
+      ? Math.round((correct ? w.wouldContracts - w.wouldStake : -w.wouldStake) * 100) / 100
+      : null;
+    await db.update(schema.quietZoneLog)
+      .set({ result, expirationValue: expVal, correct, wouldPnl, gradedAt: new Date() })
+      .where(eq(schema.quietZoneLog.id, w.id));
+    graded++;
+  }
+  return graded;
+}
+
+// Radar shadow log: first reading at/after minute 5 per window, weight 0.
+async function ensureRadarLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null): Promise<void> {
+  const m = snap.market;
+  if (!m || !radar) return;
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  const elapsedMin = (Date.now() - openMs) / 60_000;
+  if (elapsedMin < 5 || Date.now() > closeMs - 20_000) return;
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.radarShadowLog).where(eq(schema.radarShadowLog.ticker, m.ticker));
+  if (existing.length) return;
+  await db.insert(schema.radarShadowLog).values({
+    ticker: m.ticker,
+    openTime: new Date(openMs), closeTime: new Date(closeMs),
+    floorStrike: Number(m.floor_strike),
+    loggedAt: new Date(),
+    loggedMinute: Math.round(elapsedMin * 10) / 10,
+    direction: brain.direction,
+    quiet: brain.quiet.active ? 1 : 0,
+    flipSettlePct: radar.flip.flipSettlePct,
+    flipLevel: radar.flip.level,
+    lensUpPct: radar.lens.upPct,
+    weatherUpPct: radar.weather.upPct,
+    brainUncappedProbUp: brain.uncappedProbUp,
+    brainCappedProbUp: brain.probUp,
+    marketMidUp: marketMidUp(m),
+    scalpState: radar.scalp.state,
+    scalpSide: radar.scalp.pick?.side ?? null,
+    shadow12Agreeing: radar.shadow12.agreeing,
+    shadow12Available: radar.shadow12.available,
+  });
+}
+
+async function gradeRadarLog(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.radarShadowLog);
+  let graded = 0;
+  for (const w of rows) {
+    if (w.result || w.closeTime.getTime() > Date.now()) continue;
+    const data = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${w.ticker}`);
+    const mkt = data?.market;
+    if (!mkt) continue;
+    const expVal = mkt.expiration_value !== "" && mkt.expiration_value != null ? Number(mkt.expiration_value) : null;
+    let result: "UP" | "DOWN" | null = null;
+    if (mkt.result === "yes") result = "UP";
+    else if (mkt.result === "no") result = "DOWN";
+    else if (expVal != null && isFinite(expVal)) result = expVal >= w.floorStrike ? "UP" : "DOWN";
+    if (!result) continue;
+    await db.update(schema.radarShadowLog)
+      .set({ result, expirationValue: expVal, gradedAt: new Date() })
+      .where(eq(schema.radarShadowLog.id, w.id));
+    graded++;
+  }
+  return graded;
+}
+
+// Tau_eff lens shadow log: one prospective reading per window+stratum
+// (minute-5 baseline, 120-60s pre-final, final-minute 60-45/45-30/
+// 30-15/15-5s; <5s and mid-window display-only). The 1-minute server
+// pass captures baseline + 15-5s every window even with the app closed;
+// other strata capture while polls run. Weight 0 — the 29-factor call, the $5
+// book, and the graded record are untouched. No backfill, ever.
+async function ensureTauLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null): Promise<void> {
+  const m = snap.market;
+  if (!m || !radar) return;
+  const tau = radar.lens.tauEff;
+  if (["<5s excluded", "mid-window"].includes(tau.stratum)) return;
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  if (Date.now() > closeMs - 4_000) return;
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.tauLensLog)
+    .where(eq(schema.tauLensLog.ticker, m.ticker));
+  if (existing.some((r) => r.stratum === tau.stratum)) return;
+  await db.insert(schema.tauLensLog).values({
+    ticker: m.ticker, stratum: tau.stratum,
+    openTime: new Date(openMs), closeTime: new Date(closeMs),
+    floorStrike: Number(m.floor_strike),
+    loggedAt: new Date(),
+    secsLeft: tau.secsLeft, tauEffSec: tau.tauEffSec,
+    tauUpPct: tau.upPct, lensUpPct: radar.lens.upPct,
+    brainProbUp: brain.uncappedProbUp,
+    kronos29ProbUp: brain.uncappedProbUp,
+    marketMidUp: marketMidUp(m),
+    lockedPrintsEst: tau.lockedPrintsEst,
+  });
+}
+
+async function gradeTauLog(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.tauLensLog);
+  let graded = 0;
+  for (const w of rows) {
+    if (w.result || w.closeTime.getTime() > Date.now()) continue;
+    const data = await getJson(`https://api.elections.kalshi.com/trade-api/v2/markets/${w.ticker}`);
+    const mkt = data?.market;
+    if (!mkt) continue;
+    const expVal = mkt.expiration_value !== "" && mkt.expiration_value != null ? Number(mkt.expiration_value) : null;
+    let result: "UP" | "DOWN" | null = null;
+    if (mkt.result === "yes") result = "UP";
+    else if (mkt.result === "no") result = "DOWN";
+    else if (expVal != null && isFinite(expVal)) result = expVal >= w.floorStrike ? "UP" : "DOWN";
+    if (!result) continue;
+    await db.update(schema.tauLensLog)
+      .set({ result, expirationValue: expVal, gradedAt: new Date() })
+      .where(eq(schema.tauLensLog.id, w.id));
+    graded++;
+  }
+  return graded;
+}
+
+function radarFor(snap: Snapshot, brain: Brain, graded: { direction: string | null; probDir: number | null; result: string | null; brainVersion: string | null }[]): Radar | null {
+  const m = snap.market;
+  if (!m) return null;
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  const numOrNull = (v: any) => { const n = Number(v); return isFinite(n) && n > 0 ? n : null; };
+  return computeRadar({
+    seed: String(m.ticker),
+    direction: brain.direction,
+    uncappedProbUp: brain.uncappedProbUp,
+    uncappedProbDir: brain.uncappedProbDir,
+    quietActive: brain.quiet.active,
+    spot: snap.spot,
+    target: Number(m.floor_strike),
+    minsLeft: Math.max(0, (closeMs - Date.now()) / 60_000),
+    elapsedMin: Math.max(0, (Date.now() - openMs) / 60_000),
+    closes: snap.candles.map((c) => c.close),
+    sigma1m: brain.sigma1m,
+    buyersPct: brain.buyersPct,
+    chopPct: brain.quiet.chopPct,
+    factors: brain.factors,
+    spots: snap.spots,
+    yesAsk: numOrNull(m.yes_ask_dollars), yesBid: numOrNull(m.yes_bid_dollars),
+    noAsk: numOrNull(m.no_ask_dollars), noBid: numOrNull(m.no_bid_dollars),
+    kalshiNear: snap.kalshiNear,
+    graded,
+  });
+}
+
+async function storeSnapshot(ctx: Ctx, snap: Snapshot): Promise<BookHistory> {
+  const db = ctx.db<typeof schema>();
+  const recent = await db.select().from(schema.snapshots)
+    .orderBy(desc(schema.snapshots.id)).limit(30);
+  const prevImb = recent[0]?.imbalance ?? null;
+  const points: BookPoint[] = recent
+    .filter((r) => r.askNear != null && r.bidNear != null)
+    .map((r) => ({ t: r.takenAt.getTime(), spot: r.spot, askNear: r.askNear ?? 0, bidNear: r.bidNear ?? 0 }))
+    .reverse();
+  if (snap.book && snap.spot) {
+    const bidDepth = snap.book.bids.filter(([p]) => p > snap.spot - 150).reduce((a, [, q]) => a + q, 0);
+    const askDepth = snap.book.asks.filter(([p]) => p < snap.spot + 150).reduce((a, [, q]) => a + q, 0);
+    const imb = bidDepth + askDepth > 0 ? (bidDepth - askDepth) / (bidDepth + askDepth) : 0;
+    // Near-touch depth within $50 of spot — factor 8's snapshot-diff input.
+    const askNear = snap.book.asks.filter(([p]) => p < snap.spot + 50).reduce((a, [, q]) => a + q, 0);
+    const bidNear = snap.book.bids.filter(([p]) => p > snap.spot - 50).reduce((a, [, q]) => a + q, 0);
+    const bestAsk = snap.book.asks[0]?.[0] ?? null;
+    const bestBid = snap.book.bids[0]?.[0] ?? null;
+    const lastAt = recent[0]?.takenAt.getTime() ?? 0;
+    if (Date.now() - lastAt > 40_000) {
+      await db.insert(schema.snapshots).values({
+        spot: snap.spot, imbalance: imb, bidDepth, askDepth,
+        askNear, bidNear, bestAsk, bestBid,
+      });
+      points.push({ t: Date.now(), spot: snap.spot, askNear, bidNear });
+      // Keep ~2 days of 1-minute captures; older points serve no factor.
+      await db.delete(schema.snapshots)
+        .where(lt(schema.snapshots.takenAt, new Date(Date.now() - 48 * 3600_000)))
+        .catch(() => undefined);
+    } else if (!points.length || Date.now() - (points[points.length - 1]?.t ?? 0) > 15_000) {
+      // Throttled insert: still hand the brain the current reading in-memory
+      // so the diff span stays fresh between stored snapshots.
+      points.push({ t: Date.now(), spot: snap.spot, askNear, bidNear });
+    }
+  }
+  return { prevImbalance: prevImb, points };
+}
+
+// ---------- schemas ----------
+const factorSchema = z.object({
+  rank: z.number(), tier: z.string(), name: z.string(), baseWeight: z.number(),
+  weight: z.number(), score: z.number().nullable(), status: z.string(), detail: z.string(),
+});
+const lockReceiptSchema = z.object({
+  lockedAt: z.string(), entryAsk: z.number(), contracts: z.number(),
+  fee: z.number(), cost: z.number(), brainVersion: z.string().nullable(),
+});
+function lockReceiptOf(r: typeof schema.windows.$inferSelect): z.infer<typeof lockReceiptSchema> | null {
+  if (r.trade !== 1 || r.contracts == null || r.fee == null || r.askDir == null
+    || r.entryCost == null || r.lockedAt == null || !(r.askDir > 0)) return null;
+  return {
+    lockedAt: r.lockedAt.toISOString(), entryAsk: r.askDir, contracts: r.contracts,
+    fee: r.fee, cost: r.entryCost, brainVersion: r.brainVersion ?? null,
+  };
+}
+const windowSchema = z.object({
+  id: z.number(), ticker: z.string(), openTime: z.string(), closeTime: z.string(),
+  floorStrike: z.number(), status: z.string(), direction: z.string().nullable(),
+  probUp: z.number().nullable(), probDir: z.number().nullable(), flipRisk: z.number().nullable(), askDir: z.number().nullable(),
+  edge: z.number().nullable(), trade: z.boolean(), stake: z.number(),
+  contracts: z.number().nullable(), fee: z.number().nullable(), cost: z.number().nullable(),
+  lockedAt: z.string().nullable(), entryCost: z.number().nullable(), lockReceipt: lockReceiptSchema.nullable(),
+  spot: z.number().nullable(), buyersPct: z.number().nullable(), sellersPct: z.number().nullable(),
+  recordMinute: z.number().nullable(), late: z.boolean(),
+  result: z.string().nullable(), expirationValue: z.number().nullable(),
+  gradedAt: z.string().nullable(),
+  settlementResultRaw: z.string().nullable(), settlementValue: z.number().nullable(),
+  settlementStatus: z.string().nullable(), settlementTs: z.string().nullable(),
+  correct: z.boolean().nullable(), pnl: z.number().nullable(),
+  quiet: z.boolean(), uncappedProbDir: z.number().nullable(),
+  brainVersion: z.string().nullable(),
+});
+
+// The live poll carries only recent rows (the current window is included).
+// Full history is fetched on demand through getHistory in pages.
+const RECENT_LEDGER_LIMIT = 25;
+const HISTORY_MAX_LIMIT = 100;
+const HISTORY_RANGE_MS = {
+  "24h": 24 * 3600_000,
+  "7d": 7 * 24 * 3600_000,
+  "30d": 30 * 24 * 3600_000,
+} as const;
+
+function ledgerRowOf(
+  r: typeof schema.windows.$inferSelect,
+  quietByTicker: ReadonlyMap<string, { uncappedProbDir: number | null }>,
+) {
+  return {
+    id: r.id, ticker: r.ticker,
+    openTime: r.openTime.toISOString(), closeTime: r.closeTime.toISOString(),
+    floorStrike: r.floorStrike, status: r.status, direction: r.direction,
+    probUp: r.probUp, probDir: r.probDir, flipRisk: r.flipRisk, askDir: r.askDir, edge: r.edge,
+    trade: r.trade === 1, stake: r.stake, contracts: r.contracts, fee: r.fee,
+    cost: r.entryCost ?? (r.trade === 1 && r.contracts != null && r.fee != null && r.askDir != null && r.askDir > 0 ? paperCost(r.contracts, r.askDir, r.fee) : null),
+    lockedAt: r.lockedAt ? r.lockedAt.toISOString() : null,
+    entryCost: r.entryCost,
+    lockReceipt: lockReceiptOf(r),
+    spot: r.spot,
+    buyersPct: r.buyersPct, sellersPct: r.sellersPct,
+    recordMinute: r.recordMinute, late: r.late === 1,
+    result: r.result, expirationValue: r.expirationValue,
+    gradedAt: r.gradedAt ? r.gradedAt.toISOString() : null,
+    settlementResultRaw: r.settlementResultRaw ?? null,
+    settlementValue: r.settlementValue ?? null,
+    settlementStatus: r.settlementStatus ?? null,
+    settlementTs: r.settlementTs ?? null,
+    correct: r.correct == null ? null : r.correct === 1, pnl: r.pnl,
+    // Recorded-call quiet state from the windows row (new rows); legacy rows
+    // (column null) keep the quiet-log fallback for display only.
+    quiet: r.quiet == null ? quietByTicker.has(r.ticker) : r.quiet === 1,
+    uncappedProbDir: r.uncappedProbDir ?? quietByTicker.get(r.ticker)?.uncappedProbDir ?? null,
+    brainVersion: r.brainVersion ?? null,
+  };
+}
+const quietSchema = z.object({
+  active: z.boolean(), state: z.string(), cap: z.number(),
+  reasons: z.array(z.string()),
+  nearTarget: z.boolean(), chop: z.boolean().nullable(),
+  lowVol: z.boolean().nullable(), lowEdge: z.boolean().nullable(),
+  distUsd: z.number(), distBps: z.number(), distSigma: z.number(),
+  chopPct: z.number().nullable(), sigma1mPct: z.number(),
+  askDir: z.number().nullable(),
+  edgeUncapped: z.number().nullable(), edgeCapped: z.number().nullable(),
+});
+const quietLogRowSchema = z.object({
+  id: z.number(), ticker: z.string(), openTime: z.string(), closeTime: z.string(),
+  enteredMinute: z.number(), direction: z.string(), reasons: z.array(z.string()),
+  uncappedProbDir: z.number(), cappedProbDir: z.number(), cap: z.number(),
+  askDir: z.number().nullable(), edgeUncapped: z.number().nullable(),
+  wouldTrade: z.boolean(), result: z.string().nullable(),
+  correct: z.boolean().nullable(), wouldPnl: z.number().nullable(),
+  expirationValue: z.number().nullable(), floorStrike: z.number(),
+});
+const radarFactorSchema = z.object({
+  name: z.string(), available: z.boolean(), detail: z.string(),
+  score: z.number(), contribution: z.number(),
+});
+const scalpSideSchema = z.object({
+  side: z.string(), fairPct: z.number(), askC: z.number().nullable(), bidC: z.number().nullable(),
+  spreadC: z.number().nullable(), edgeC: z.number().nullable(), targetC: z.number().nullable(),
+  stopC: z.number().nullable(), breakevenMoveC: z.number().nullable(), score: z.number(),
+  reasons: z.array(z.string()), blockers: z.array(z.string()),
+});
+const radarSchema = z.object({
+  flip: z.object({
+    leaderSide: z.string(), flipSide: z.string(), flipBy11Pct: z.number().nullable(),
+    flipSettlePct: z.number(), level: z.string(),
+    causes: z.array(radarFactorSchema), factors: z.array(radarFactorSchema),
+    unavailable: z.array(z.string()), coveragePct: z.number(),
+    oppositeAskC: z.number().nullable(), maxPayC: z.number(), evC: z.number().nullable(),
+    valueWindow: z.string(), valueNote: z.string(),
+  }),
+  lens: z.object({
+    approx: z.number(), approxVsCoinbaseUsd: z.number().nullable(),
+    divergenceUsd: z.number().nullable(), coverage: z.string(), unavailable: z.array(z.string()),
+    forecastAvg: z.number(), forecastAvgVsTargetUsd: z.number(),
+    upPct: z.number(), side: z.string(), confPct: z.number(), divergencePts: z.number(),
+    secsToSettlementMinute: z.number(),
+    tauEff: z.object({
+      upPct: z.number(), side: z.string(), confPct: z.number(),
+      secsLeft: z.number(), tauEffSec: z.number(), sdPct: z.number(), legacySdPct: z.number(),
+      stratum: z.string(), lockedPrintsEst: z.number().nullable(),
+      lockedWeightPct: z.number().nullable(), divergencePts: z.number(), note: z.string(),
+    }),
+    finalMinute: z.object({
+      secsLeft: z.number(), printsLockedEst: z.number(), printsRemaining: z.number(),
+      lockedAvgEst: z.number(), requiredRemainingAvg: z.number(), requiredMoveUsd: z.number(),
+      flipPct: z.number(), flipSide: z.string(), leaderSide: z.string(), note: z.string(),
+    }).nullable(),
+  }),
+  weather: z.object({
+    paths: z.number(), upPct: z.number(), side: z.string(), confPct: z.number(), divergencePts: z.number(),
+    scenarios: z.array(z.object({ name: z.string(), weightPct: z.number(), paths: z.number(), upPct: z.number(), medianAvg: z.number(), note: z.string() })),
+    cone: z.object({ p10: z.number(), p25: z.number(), p50: z.number(), p75: z.number(), p90: z.number(), width80Usd: z.number(), spreadLabel: z.string(), confCapPct: z.number() }),
+    nowcast: z.object({ vel1PctMin: z.number().nullable(), vel3PctMin: z.number().nullable(), vel5PctMin: z.number().nullable(), accelPctMin: z.number().nullable(), crossEtaMin: z.number().nullable(), note: z.string() }),
+    assimilation: z.object({ price: z.number(), vsTargetUsd: z.number(), spreadUsd: z.number().nullable(), qualityPct: z.number(), note: z.string() }),
+    analog: z.object({ upPct: z.number().nullable(), n: z.number(), note: z.string() }),
+    bias: z.object({ bucket: z.string(), n: z.number(), appliedBiasPts: z.number(), correctedUpPct: z.number(), note: z.string() }),
+    regime: z.object({ label: z.string(), drivers: z.array(z.string()) }),
+    warning: z.object({ level: z.string(), flipPct: z.number(), note: z.string() }),
+    value: z.object({ askC: z.number().nullable(), maxPayC: z.number(), evC: z.number().nullable(), note: z.string() }),
+  }),
+  scalp: z.object({
+    state: z.string(), pick: scalpSideSchema.nullable(), sides: z.array(scalpSideSchema),
+    windowBlockers: z.array(z.string()), timeStopNote: z.string(), note: z.string(),
+    plan: z.object({ side: z.string(), entryAskC: z.number(), targetC: z.number(), stopC: z.number(), stakeUsd: z.number(), contracts: z.number(), profitAtTargetUsd: z.number(), lossAtStopUsd: z.number(), rewardRisk: z.number().nullable() }).nullable(),
+  }),
+  shadow12: z.object({
+    rows: z.array(z.object({ name: z.string(), source: z.string(), score: z.number().nullable(), status: z.string(), agrees: z.boolean().nullable() })),
+    available: z.number(), agreeing: z.number(), disagreeing: z.number(), verdict: z.string(),
+  }),
+});
+const pushPrefsSchema = z.object({
+  minute5: z.boolean(), flip: z.boolean(), quiet: z.boolean(),
+  tradeSettled: z.boolean().default(true),
+});
+const stateResponse = z.object({
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  fetchedAt: z.string(),
+  window: z.object({
+    ticker: z.string(), openTime: z.string(), closeTime: z.string(),
+    floorStrike: z.number(), yesAsk: z.number().nullable(), noAsk: z.number().nullable(),
+    yesBid: z.number().nullable(), noBid: z.number().nullable(),
+  }).nullable(),
+  spot: z.number().nullable(),
+  spots: z.array(z.object({ name: z.string(), price: z.number(), ageSec: z.number().nullable() })),
+  // Display-only 1m closes (already fetched for the brain) for chart overlays.
+  // Never fed back into factors, probabilities, calls, or the record.
+  chart: z.array(z.object({ t: z.string(), close: z.number() })),
+  brain: z.object({
+    direction: z.string(), probUp: z.number(), probDir: z.number(), flipRisk: z.number(),
+    buyersPct: z.number().nullable(), sellersPct: z.number().nullable(),
+    availableCount: z.number(), staleWarning: z.string().nullable(),
+    uncappedProbUp: z.number(), uncappedProbDir: z.number(), uncappedFlipRisk: z.number(),
+    version: z.string(), versionLabel: z.string(),
+    quiet: quietSchema,
+    factors: z.array(factorSchema),
+  }).nullable(),
+  decision: z.object({
+    trade: z.boolean(), edge: z.number().nullable(), stake: z.number(), reason: z.string(),
+    askDir: z.number().nullable(), contracts: z.number().nullable(), fee: z.number().nullable(), cost: z.number().nullable(),
+  }).nullable(),
+  recorded: z.object({
+    direction: z.string().nullable(), probDir: z.number().nullable(),
+    recordMinute: z.number().nullable(), late: z.boolean(), trade: z.boolean(),
+    brainVersion: z.string().nullable(),
+  }).nullable(),
+  scheduler: z.object({
+    firstStartedAt: z.string().nullable(), lastTickAt: z.string().nullable(), lastOkAt: z.string().nullable(),
+    lastError: z.string().nullable(), lastNote: z.string().nullable(), intervalMs: z.number(),
+    heartbeatAgeSec: z.number().nullable(), stale: z.boolean(),
+    missedCount: z.number(), lastMissed: z.object({ ticker: z.string(), closeTime: z.string() }).nullable(),
+    lateCount: z.number(), lastLate: z.object({ ticker: z.string(), closeTime: z.string(), recordMinute: z.number().nullable() }).nullable(),
+    warning: z.string().nullable(),
+  }),
+  record: z.object({
+    right: z.number(), wrong: z.number(), pending: z.number(),
+    trades: z.number(), tradeWins: z.number(), tradeLosses: z.number(),
+    pnl: z.number(), brier: z.number().nullable(),
+  }),
+  // Recent rows only (newest first, current window included). Full history:
+  // getHistory, paged with totals and the audit summary over all rows.
+  ledger: z.array(windowSchema),
+  ledgerTotal: z.number(),
+  quietLog: z.object({
+    entered: z.number(), graded: z.number(), pending: z.number(),
+    right: z.number(), wrong: z.number(),
+    brierUncapped: z.number().nullable(), brierCapped: z.number().nullable(),
+    brierMarket: z.number().nullable(), brierN: z.number(),
+    wouldTrades: z.number(), wouldPnl: z.number(),
+    rows: z.array(quietLogRowSchema),
+  }),
+  radar: radarSchema.nullable(),
+  radarLog: z.object({
+    logged: z.number(), graded: z.number(), pending: z.number(),
+    brierFlip: z.number().nullable(), brierFlipN: z.number(),
+    brierLens: z.number().nullable(), brierWeather: z.number().nullable(),
+    brierBrain: z.number().nullable(), brierMarket: z.number().nullable(), brierN: z.number(),
+    lateLogged: z.number(), scalpOpen: z.number(), scalpOpenRight: z.number(),
+    tau: z.object({
+      logged: z.number(), graded: z.number(),
+      strata: z.array(z.object({
+        stratum: z.string(), n: z.number(), graded: z.number(),
+        brierTau: z.number().nullable(), brierLens: z.number().nullable(),
+        brierBrain: z.number().nullable(), brierMarket: z.number().nullable(),
+        deltaTauMinusLens: z.number().nullable(),
+      })),
+      note: z.string(),
+    }),
+  }),
+});
+
+const auditFailureSchema = z.object({
+  ticker: z.string(), group: z.enum(["card", "lock", "settlement"]), message: z.string(),
+});
+const historyRequest = z.object({
+  limit: z.number().int().min(1).max(HISTORY_MAX_LIMIT).default(25),
+  offset: z.number().int().min(0).default(0),
+  status: z.enum(["all", "graded", "pending", "missed"]).default("all"),
+  result: z.enum(["all", "UP", "DOWN"]).default("all"),
+  trade: z.enum(["all", "trade", "none"]).default("all"),
+  flag: z.enum(["all", "quiet", "late"]).default("all"),
+  range: z.enum(["all", "24h", "7d", "30d"]).default("all"),
+  search: z.string().max(100).default(""),
+});
+const historyResponse = z.object({
+  rows: z.array(windowSchema),
+  total: z.number(), filteredTotal: z.number(), hasMore: z.boolean(),
+  summary: z.object({
+    total: z.number(), checked: z.number(), matched: z.number(), mismatches: z.number(), allMatch: z.boolean(),
+    cardMismatches: z.number(), lockMismatches: z.number(), settlementMismatches: z.number(),
+    proofCaptured: z.number(), proofLegacy: z.number(), pending: z.number(), graded: z.number(), missed: z.number(),
+    failed: z.array(auditFailureSchema),
+  }),
+  filtered: z.object({ right: z.number(), wrong: z.number(), trades: z.number(), pnl: z.number() }),
+});
+
+type HistoryArgs = z.infer<typeof historyRequest>;
+
+async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof historyResponse>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.windows).orderBy(desc(schema.windows.closeTime));
+  const quietRows = await db.select({
+    ticker: schema.quietZoneLog.ticker, uncappedProbDir: schema.quietZoneLog.uncappedProbDir,
+  }).from(schema.quietZoneLog).catch(() => []);
+  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
+  const allRows = rows.map((r) => ledgerRowOf(r, quietByTicker));
+  const cutoff = args.range === "all" ? null : Date.now() - HISTORY_RANGE_MS[args.range];
+  const search = args.search.trim().toLowerCase();
+  const filteredRows = allRows.filter((r) => {
+    if (args.status !== "all" && r.status !== args.status) return false;
+    if (args.result !== "all" && r.result !== args.result) return false;
+    if (args.trade === "trade" && !r.trade) return false;
+    if (args.trade === "none" && r.trade) return false;
+    if (args.flag === "quiet" && !r.quiet) return false;
+    if (args.flag === "late" && !r.late) return false;
+    if (cutoff != null && new Date(r.closeTime).getTime() < cutoff) return false;
+    if (search && !r.ticker.toLowerCase().includes(search)) return false;
+    return true;
+  });
+  let right = 0, wrong = 0, trades = 0, pnlTotal = 0;
+  for (const r of filteredRows) {
+    if (r.status !== "graded") continue;
+    if (r.correct === true) right++;
+    else if (r.correct === false) wrong++;
+    if (r.trade) trades++;
+    pnlTotal += r.pnl ?? 0;
+  }
+  const page = filteredRows.slice(args.offset, args.offset + args.limit);
+  return {
+    rows: page,
+    total: allRows.length,
+    filteredTotal: filteredRows.length,
+    hasMore: args.offset + page.length < filteredRows.length,
+    summary: summarizeAudit(allRows),
+    filtered: { right, wrong, trades, pnl: Math.round(pnlTotal * 100) / 100 },
+  };
+}
+
+async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
+  const db = ctx.db<typeof schema>();
+  const [snap, slow] = await Promise.all([
+    fetchSnapshot(),
+    fetchSlow().catch(() => null),
+  ]);
+  const hist = await storeSnapshot(ctx, snap).catch(() => ({ prevImbalance: null, points: [] as BookPoint[] }));
+  const brain29 = computeBrain(snap, hist, slow);
+  await gradePending(ctx).catch(() => 0);
+  await gradeQuietLog(ctx).catch(() => 0);
+
+  // Cumulative prospective stats (100 interim / 200 primary checkpoints
+  // must not roll off): fetch well past 200, slice only for display.
+  const rows = await db.select().from(schema.windows).orderBy(desc(schema.windows.closeTime));
+  const quietRows = await db.select().from(schema.quietZoneLog)
+    .orderBy(desc(schema.quietZoneLog.closeTime)).limit(2000)
+    .catch(() => [] as (typeof schema.quietZoneLog.$inferSelect)[]);
+  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
+  const qGraded = quietRows.filter((q) => q.result);
+  // Paired Brier: uncapped vs capped vs market on IDENTICAL graded windows
+  // (same entry instant). Pre-comparator rows (no market mid stored) stay
+  // in entered/graded counts but are excluded from paired Brier only.
+  const qPaired = qGraded.filter((q) => q.marketMidUp != null);
+  const qBrier = (pick: (q: (typeof quietRows)[number]) => number) => qPaired.length
+    ? Math.round((qPaired.reduce((a, q) => a + (pick(q) / 100 - (q.result === "UP" ? 1 : 0)) ** 2, 0) / qPaired.length) * 1000) / 1000
+    : null;
+  // The 29-factor brain IS the call. Radar is computed from that read
+  // (flip leader = brain direction) as shadow/display weight 0 only;
+  // recording/quiet/radar logs all use the brain directly.
+  const brain = brain29;
+  const radar = brain ? radarFor(snap, brain, rows.filter((r) => r.status === "graded")
+    .map((r) => ({ direction: r.direction, probDir: r.probDir, result: r.result, brainVersion: r.brainVersion }))) : null;
+  await markMissedWindows(ctx, snap).catch(() => 0);
+  const recordNote = brain ? await maybeRecord(ctx, snap, brain).catch(() => "record-error") : "no-brain";
+  if (brain) await ensureQuietLog(ctx, snap, brain).catch(() => undefined);
+  if (brain && radar) await ensureRadarLog(ctx, snap, brain, radar).catch(() => undefined);
+  if (brain && radar) await ensureTauLog(ctx, snap, brain, radar).catch(() => undefined);
+  if (brain) await dispatchWindowAlerts(ctx, snap, brain, radar, recordNote === "recorded-minute-5" || recordNote === "recorded-late").catch(() => undefined);
+  await gradeRadarLog(ctx).catch(() => 0);
+  await gradeTauLog(ctx).catch(() => 0);
+  // Re-read after record/grade so the ledger + record include this window.
+  const freshRows = await db.select().from(schema.windows).orderBy(desc(schema.windows.closeTime)).catch(() => rows);
+  rows.length = 0; rows.push(...freshRows);
+  const freshQuiet = await db.select().from(schema.quietZoneLog)
+    .orderBy(desc(schema.quietZoneLog.closeTime)).limit(2000)
+    .catch(() => quietRows);
+  quietRows.length = 0; quietRows.push(...freshQuiet);
+  quietByTicker.clear();
+  for (const q of quietRows) quietByTicker.set(q.ticker, q);
+  qGraded.length = 0; qGraded.push(...quietRows.filter((q) => q.result));
+  qPaired.length = 0; qPaired.push(...qGraded.filter((q) => q.marketMidUp != null));
+  const radarRows = await db.select().from(schema.radarShadowLog)
+    .orderBy(desc(schema.radarShadowLog.closeTime)).limit(2000)
+    .catch(() => [] as (typeof schema.radarShadowLog.$inferSelect)[]);
+  const rGraded = radarRows.filter((r) => r.result);
+  // Paired primary Brier: minute-5 readings only (loggedMinute <= 6.5, the
+  // same late threshold as the call record) with same-instant brain +
+  // market comparators, identical windows for every series. Late or
+  // pre-comparator rows stay logged/graded, excluded from paired Brier.
+  const rPaired = rGraded.filter((r) => r.loggedMinute <= 6.5 && r.brainUncappedProbUp != null && r.marketMidUp != null);
+  // Radar rows have no epoch tag; match by ticker to windows. Extreme-era rows
+  // used a blended call direction, so flip Brier cannot convert them safely.
+  const extremeTickers = new Set(rows.filter((r) => r.brainVersion === "extreme-v2").map((r) => r.ticker));
+  const rBrier = (pick: (r: (typeof radarRows)[number]) => number | null) => {
+    const usable = rPaired.filter((r) => pick(r) != null);
+    return usable.length
+      ? Math.round((usable.reduce((a, r) => a + ((pick(r) ?? 50) / 100 - (r.result === "UP" ? 1 : 0)) ** 2, 0) / usable.length) * 1000) / 1000
+      : null;
+  };
+  // Tau_eff paired Brier by stratum: identical graded windows with
+  // tau + live lens + brain + market all stored same-instant.
+  // Strata from one window are correlated — n is windows per stratum.
+  const tauRows = await db.select().from(schema.tauLensLog)
+    .orderBy(desc(schema.tauLensLog.closeTime)).limit(4000)
+    .catch(() => [] as (typeof schema.tauLensLog.$inferSelect)[]);
+  const tauStrataOrder = ["minute-5 baseline", "120-60s pre-final", "60-45s", "45-30s", "30-15s", "15-5s"];
+  const tauStrata = tauStrataOrder.map((stratum) => {
+    const paired = tauRows.filter((r) => r.stratum === stratum && r.result
+      && r.lensUpPct != null && r.brainProbUp != null && r.marketMidUp != null);
+    const b = (pick: (r: (typeof tauRows)[number]) => number | null) => paired.length
+      ? Math.round((paired.reduce((a, r) => a + ((pick(r) ?? 50) / 100 - (r.result === "UP" ? 1 : 0)) ** 2, 0) / paired.length) * 1000) / 1000
+      : null;
+    const bTau = b((r) => r.tauUpPct), bLens = b((r) => r.lensUpPct);
+    return {
+      stratum, n: paired.length,
+      graded: tauRows.filter((r) => r.stratum === stratum && r.result).length,
+      brierTau: bTau, brierLens: bLens,
+      brierBrain: b((r) => r.brainProbUp), brierMarket: b((r) => r.marketMidUp),
+      deltaTauMinusLens: bTau != null && bLens != null
+        ? Math.round((bTau - bLens) * 1000) / 1000 : null,
+    };
+  });
+  const graded = rows.filter((r) => r.status === "graded");
+  const right = graded.filter((r) => r.correct === 1).length;
+  const wrong = graded.filter((r) => r.correct === 0).length;
+  const traded = graded.filter((r) => r.trade === 1);
+  const brierRows = graded.filter((r) => r.probUp != null && r.result);
+  const brier = brierRows.length
+    ? brierRows.reduce((a, r) => a + ((r.probUp ?? 50) / 100 - (r.result === "UP" ? 1 : 0)) ** 2, 0) / brierRows.length
+    : null;
+
+  const m = snap.market;
+  const currentRow = m ? rows.find((r) => r.ticker === m.ticker) : undefined;
+  const askDir = brain && m
+    ? (brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars))
+    : null;
+  const dec = brain ? paperDecision(brain.probDir, askDir && isFinite(askDir) && askDir > 0 ? askDir : null, brain.quiet) : null;
+  const schedRow = (await db.select().from(schema.schedulerState)
+    .where(eq(schema.schedulerState.id, 1)).limit(1))[0] ?? null;
+  const schedNow = Date.now();
+  const schedInterval = schedRow?.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
+  const staleAfterMs = Math.max(150_000, Math.ceil(schedInterval * 2.5));
+  const lastOkMs = schedRow?.lastOkAt?.getTime() ?? null;
+  const heartbeatAgeSec = lastOkMs != null
+    ? Math.max(0, Math.round((schedNow - lastOkMs) / 1000))
+    : schedRow ? Math.max(0, Math.round((schedNow - schedRow.firstStartedAt.getTime()) / 1000)) : null;
+  const schedStale = !!schedRow && (lastOkMs != null
+    ? schedNow - lastOkMs > staleAfterMs
+    : schedNow - schedRow.firstStartedAt.getTime() > staleAfterMs);
+  const missedRows = rows.filter((r) => r.status === "missed");
+  const lateRows = rows.filter((r) => r.status !== "missed" && r.late === 1);
+  const recentMissed = missedRows.filter((r) => schedNow - r.closeTime.getTime() <= LOCK_WARN_WINDOW_MS);
+  const recentLate = lateRows.filter((r) => schedNow - r.closeTime.getTime() <= LOCK_WARN_WINDOW_MS);
+  const lockWarnings: string[] = [];
+  if (schedRow?.lastError) lockWarnings.push(`Last lock timer tick failed: ${schedRow.lastError}`);
+  if (schedStale) lockWarnings.push(heartbeatAgeSec != null
+    ? `Lock timer has not succeeded for ${heartbeatAgeSec}s — minute-5 locks may be late or missed.`
+    : "Lock timer has not succeeded yet — minute-5 locks may be late or missed.");
+  if (recentMissed.length) lockWarnings.push(`${recentMissed.length} missed window${recentMissed.length === 1 ? "" : "s"} in the last 24h: no minute-5 lock (last ${recentMissed[0]!.ticker}).`);
+  if (currentRow?.late === 1) lockWarnings.push(`This window locked late at minute ${currentRow.recordMinute?.toFixed(1) ?? "?"}, not minute 5.`);
+  else if (recentLate.length) lockWarnings.push(`Late lock in the last 24h: minute ${recentLate[0]!.recordMinute?.toFixed(1) ?? "?"} (${recentLate[0]!.ticker}).`);
+
+  // Live poll ledger: recent rows only (newest first), plus the current
+  // window if it is not already in that slice. getHistory serves older pages.
+  const recentRows = rows.slice(0, RECENT_LEDGER_LIMIT);
+  if (currentRow && !recentRows.includes(currentRow)) recentRows.push(currentRow);
+  const ledger = recentRows.map((r) => ledgerRowOf(r, quietByTicker));
+
+  return {
+    ok: !!brain,
+    error: brain ? (snap.errors.length ? snap.errors.join("; ") : null) : "Live feeds unavailable right now — retry refresh.",
+    fetchedAt: new Date(snap.at).toISOString(),
+    window: m ? {
+      ticker: m.ticker,
+      openTime: new Date(m.open_time).toISOString(),
+      closeTime: new Date(m.close_time).toISOString(),
+      floorStrike: Number(m.floor_strike),
+      yesAsk: Number(m.yes_ask_dollars) || null,
+      noAsk: Number(m.no_ask_dollars) || null,
+      yesBid: Number(m.yes_bid_dollars) || null,
+      noBid: Number(m.no_bid_dollars) || null,
+    } : null,
+    spot: snap.spot || null,
+    spots: snap.spots,
+    chart: snap.candles.slice(-45).map((c) => ({ t: new Date(c.t).toISOString(), close: c.close })),
+    brain: brain ? {
+      direction: brain.direction, probUp: brain.probUp, probDir: brain.probDir,
+      flipRisk: brain.flipRisk, buyersPct: brain.buyersPct, sellersPct: brain.sellersPct,
+      availableCount: brain.availableCount, staleWarning: brain.staleWarning,
+      uncappedProbUp: brain.uncappedProbUp, uncappedProbDir: brain.uncappedProbDir,
+      uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet,
+      version: brain.version, versionLabel: brain.versionLabel,
+      factors: brain.factors,
+    } : null,
+    decision: dec ? { trade: dec.trade, edge: dec.edge, stake: dec.stake, reason: dec.reason, askDir: askDir && isFinite(askDir) ? askDir : null, contracts: dec.contracts, fee: dec.fee, cost: dec.cost } : null,
+    recorded: currentRow ? {
+      direction: currentRow.direction, probDir: currentRow.probDir,
+      recordMinute: currentRow.recordMinute, late: currentRow.late === 1, trade: currentRow.trade === 1,
+      brainVersion: currentRow.brainVersion ?? null,
+    } : null,
+    scheduler: {
+      firstStartedAt: schedRow ? schedRow.firstStartedAt.toISOString() : null,
+      lastTickAt: schedRow?.lastTickAt ? schedRow.lastTickAt.toISOString() : null,
+      lastOkAt: schedRow?.lastOkAt ? schedRow.lastOkAt.toISOString() : null,
+      lastError: schedRow?.lastError ?? null,
+      lastNote: schedRow?.lastNote ?? null,
+      intervalMs: schedInterval,
+      heartbeatAgeSec,
+      stale: schedStale,
+      missedCount: missedRows.length,
+      lastMissed: missedRows[0] ? { ticker: missedRows[0].ticker, closeTime: missedRows[0].closeTime.toISOString() } : null,
+      lateCount: lateRows.length,
+      lastLate: lateRows[0] ? {
+        ticker: lateRows[0].ticker, closeTime: lateRows[0].closeTime.toISOString(),
+        recordMinute: lateRows[0].recordMinute,
+      } : null,
+      warning: lockWarnings.length ? lockWarnings.join(" ") : null,
+    },
+    record: {
+      right, wrong,
+      pending: rows.filter((r) => r.status === "pending").length,
+      trades: traded.length,
+      tradeWins: traded.filter((r) => r.correct === 1).length,
+      tradeLosses: traded.filter((r) => r.correct === 0).length,
+      pnl: Math.round(graded.reduce((a, r) => a + (r.pnl ?? 0), 0) * 100) / 100,
+      brier: brier != null ? Math.round(brier * 1000) / 1000 : null,
+    },
+    ledger,
+    ledgerTotal: rows.length,
+    quietLog: {
+      entered: quietRows.length,
+      graded: qGraded.length,
+      pending: quietRows.length - qGraded.length,
+      right: qGraded.filter((q) => q.correct === 1).length,
+      wrong: qGraded.filter((q) => q.correct === 0).length,
+      brierUncapped: qBrier((q) => q.uncappedProbUp),
+      brierCapped: qBrier((q) => q.cappedProbUp),
+      brierMarket: qBrier((q) => q.marketMidUp ?? 50),
+      brierN: qPaired.length,
+      wouldTrades: qGraded.filter((q) => q.wouldTrade === 1).length,
+      wouldPnl: Math.round(qGraded.reduce((a, q) => a + (q.wouldPnl ?? 0), 0) * 100) / 100,
+      rows: quietRows.slice(0, 30).map((q) => ({
+        id: q.id, ticker: q.ticker,
+        openTime: q.openTime.toISOString(), closeTime: q.closeTime.toISOString(),
+        enteredMinute: q.enteredMinute, direction: q.direction,
+        reasons: (() => { try { const v = JSON.parse(q.reasonsJson); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } })(),
+        uncappedProbDir: q.uncappedProbDir, cappedProbDir: q.cappedProbDir, cap: q.cap,
+        askDir: q.askDir, edgeUncapped: q.edgeUncapped,
+        wouldTrade: q.wouldTrade === 1, result: q.result,
+        correct: q.correct == null ? null : q.correct === 1,
+        wouldPnl: q.wouldPnl, expirationValue: q.expirationValue, floorStrike: q.floorStrike,
+      })),
+    },
+    radar,
+    radarLog: {
+      logged: radarRows.length,
+      graded: rGraded.length,
+      pending: radarRows.length - rGraded.length,
+      // Flip Radar is measured against the 29-factor brain leader, which is the
+      // recorded direction in this 29-factor-only build. Rows matched to an
+      // extreme-v2 window are excluded from flip Brier only (logged/graded
+      // counts and other series unchanged).
+      brierFlip: rBrier((r) => r.flipSettlePct == null || extremeTickers.has(r.ticker) ? null
+        : r.direction === "UP" ? 100 - r.flipSettlePct : r.flipSettlePct),
+      brierFlipN: rPaired.filter((r) => r.flipSettlePct != null && !extremeTickers.has(r.ticker)).length,
+      brierLens: rBrier((r) => r.lensUpPct),
+      brierWeather: rBrier((r) => r.weatherUpPct),
+      brierBrain: rBrier((r) => r.brainUncappedProbUp),
+      brierMarket: rBrier((r) => r.marketMidUp),
+      brierN: rPaired.length,
+      lateLogged: radarRows.filter((r) => r.loggedMinute > 6.5).length,
+      scalpOpen: rGraded.filter((r) => r.loggedMinute <= 6.5 && r.scalpState === "OPEN").length,
+      scalpOpenRight: rGraded.filter((r) => r.loggedMinute <= 6.5 && r.scalpState === "OPEN" && r.scalpSide === r.result).length,
+      tau: {
+        logged: tauRows.length,
+        graded: tauRows.filter((r) => r.result).length,
+        strata: tauStrata,
+        note: "Tau_eff lens shadow (weight 0): Var = v(T-40) before the final minute, v*h^3/(3*60^2) inside it. Paired Brier on identical windows per stratum vs live lens, brain, and market (brain comparator is the brain read stored at logging instant). Checkpoints 100 interim / 200 primary per stratum — no verdict before. 1-minute server pass captures baseline + 15-5s closed-app; other strata while polls run. 29-factor call and record untouched.",
+      },
+    },
+  };
+}
+
+// ---------- Web Push alerts ----------
+// Alert types: live window alerts (minute 5 through close) are call lock (once
+// per window), Flip Radar High then Severe (once each per window), and Quiet
+// Zone on/off transitions (each transition once). Settlement alerts fire once
+// per locked traded window when gradePending marks it graded (Result + P&L).
+// Prefs are per device subscription; events are deduped in push_alert_log so a
+// 10s poll, the minute-5 job, or a repeated grade cannot send the same alert
+// twice. Push payloads are short; delivery failures never affect the state
+// response or the record.
+type PushPrefs = { minute5: boolean; flip: boolean; quiet: boolean; tradeSettled: boolean };
+const prefsFromRow = (r: { minute5: number; flip: number; quiet: number; tradeSettled: number }): PushPrefs => ({
+  minute5: r.minute5 === 1, flip: r.flip === 1, quiet: r.quiet === 1,
+  tradeSettled: r.tradeSettled !== 0,
+});
+// Cap open/icon URLs so the notification JSON stays well below the Web Push
+// 4096-byte payload limit (MAX_PUSH_BYTES in push.ts).
+function safeHttpUrl(value: string | undefined, max = 1000): string | null {
+  if (!value || value.length > max) return null;
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    return u.href.length <= max ? u.href : null;
+  } catch { return null; }
+}
+function validPushKeys(p256dh: string, auth: string): boolean {
+  if (p256dh.length > 200 || auth.length > 100) return false;
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(p256dh) || !/^[A-Za-z0-9_-]+={0,2}$/.test(auth)) return false;
+  const pub = Buffer.from(p256dh.replace(/=+$/, ""), "base64url");
+  const secret = Buffer.from(auth.replace(/=+$/, ""), "base64url");
+  return pub.length === 65 && pub[0] === 4 && secret.length === 16;
+}
+async function ensureVapid(ctx: Ctx): Promise<VapidKeys> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.pushConfig).limit(1);
+  if (existing[0]) return { publicKey: existing[0].publicKey, privateKey: existing[0].privateKey };
+  const keys = generateVapidKeys();
+  await db.insert(schema.pushConfig).values({ id: 1, ...keys }).onConflictDoNothing();
+  const row = (await db.select().from(schema.pushConfig).limit(1))[0];
+  return row ? { publicKey: row.publicKey, privateKey: row.privateKey } : keys;
+}
+
+const MAX_PUSH_SUBSCRIPTIONS = 500;
+type PendingAlert = { kind: string; logKey: string; pref: keyof PushPrefs; payload: PushPayload };
+
+export async function dispatchWindowAlerts(
+  ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar | null, justRecorded: boolean,
+): Promise<void> {
+  const m = snap.market;
+  if (!m) return;
+  const ticker = String(m.ticker);
+  const openMs = new Date(m.open_time).getTime();
+  const closeMs = new Date(m.close_time).getTime();
+  const now = Date.now();
+  // Alerts describe the live decision window: minute 5 through the close.
+  if (now - openMs < 5 * 60_000 || now >= closeMs) return;
+  const db = ctx.db<typeof schema>();
+  const subs = await db.select().from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
+  if (!subs.length) return;
+  const wants = (pref: keyof PushPrefs) => subs.some((s) => prefsFromRow(s)[pref]);
+  const logRows = await db.select().from(schema.pushAlertLog)
+    .where(eq(schema.pushAlertLog.ticker, ticker)).orderBy(schema.pushAlertLog.id);
+  const loggedKinds = new Set(logRows.map((r) => r.kind));
+  const pending: PendingAlert[] = [];
+
+  if (justRecorded && wants("minute5") && !loggedKinds.has("call_lock")) {
+    const askRaw = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
+    const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
+    const dec = paperDecision(brain.probDir, askDir, brain.quiet);
+    const side = brain.direction === "UP" ? "▲ UP" : "▼ DOWN";
+    const outcome = brain.quiet.active ? "QUIET/WAIT — NO TRADE"
+      : dec.trade && askDir != null ? `$5 paper trade at ${(askDir * 100).toFixed(1)}¢` : "NO TRADE";
+    pending.push({
+      kind: "call_lock", logKey: `${ticker}:call_lock`, pref: "minute5",
+      payload: {
+        title: "Kronos · Minute-5 call locked",
+        body: `${side} ${brain.probDir.toFixed(1)}% · ${outcome}`,
+      },
+    });
+  }
+
+  const level = radar?.flip.level;
+  if (radar && (level === "High" || level === "Severe") && wants("flip")) {
+    const kind = `flip_${level.toLowerCase()}`;
+    if (!loggedKinds.has(kind)) {
+      const f = radar.flip;
+      const by11 = f.flipBy11Pct != null ? ` · ${f.flipBy11Pct.toFixed(1)}% by min 11` : "";
+      pending.push({
+        kind, logKey: `${ticker}:${kind}`, pref: "flip",
+        payload: {
+          title: `Kronos · Flip risk ${level.toUpperCase()}`,
+          body: `${f.leaderSide} leader · ${f.flipSettlePct.toFixed(1)}% flip by settlement${by11}`,
+        },
+      });
+    }
+  }
+
+  if (wants("quiet")) {
+    const quietRows = logRows.filter((r) => r.kind === "quiet_on" || r.kind === "quiet_off");
+    const lastQuiet = quietRows[quietRows.length - 1]?.kind ?? null;
+    const nextKind = brain.quiet.active ? "quiet_on" : "quiet_off";
+    if (lastQuiet !== nextKind && !(lastQuiet == null && !brain.quiet.active)) {
+      const logKey = `${ticker}:quiet:${quietRows.length + 1}`;
+      if (brain.quiet.active) {
+        const labels = brain.quiet.reasons.map((r) => r.split(":")[0] ?? r.trim()).filter(Boolean).slice(0, 3).join(" + ");
+        pending.push({
+          kind: "quiet_on", logKey, pref: "quiet",
+          payload: {
+            title: "Kronos · Quiet Zone ON",
+            body: `QUIET/WAIT — confidence capped at ${brain.quiet.cap.toFixed(1)}, NO TRADE forced${labels ? ` · ${labels}` : ""}`,
+          },
+        });
+      } else {
+        pending.push({
+          kind: "quiet_off", logKey, pref: "quiet",
+          payload: {
+            title: "Kronos · Quiet Zone off",
+            body: `Quiet Zone cleared — live read ${brain.direction} ${brain.probDir.toFixed(1)}% is active again.`,
+          },
+        });
+      }
+    }
+  }
+
+  if (!pending.length) return;
+  const keys = await ensureVapid(ctx);
+  for (const alert of pending) {
+    if (logRows.some((r) => r.eventKey === alert.logKey)) continue;
+    // Claim the event atomically: a concurrent poll or the scheduled job that
+    // inserted the same event_key first gets the row, this caller sends nothing.
+    const claimed = await db.insert(schema.pushAlertLog)
+      .values({ eventKey: alert.logKey, ticker, kind: alert.kind })
+      .onConflictDoNothing()
+      .returning({ id: schema.pushAlertLog.id });
+    if (!claimed.length) continue;
+    const targets = subs.filter((s) => prefsFromRow(s)[alert.pref]);
+    await Promise.all(targets.map(async (s) => {
+      const payload: PushPayload = {
+        ...alert.payload,
+        // One tag per event: a later alert must never silently replace an
+        // earlier one (High -> Severe, Quiet on -> off).
+        tag: alert.logKey,
+        ...(s.openUrl ? { url: s.openUrl } : {}),
+        ...(s.iconUrl ? { icon: s.iconUrl } : {}),
+      };
+      const res = await sendWebPush({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }, payload, keys);
+      if (res.gone) {
+        await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, s.id)).catch(() => undefined);
+      }
+    }));
+  }
+}
+
+// Settlement alerts for locked $5 paper trades. Uses the same subscriptions,
+// VAPID setup, Web Push sender, and push_alert_log dedupe as window alerts.
+// Event key is <ticker>:trade_settled, so a ticker can alert only once even
+// when getState and the lock timer race to grade the same row.
+async function dispatchPaperSettlementAlert(ctx: Ctx, trade: {
+  ticker: string; direction: string | null; pnl: number; result: "UP" | "DOWN"; correct: number;
+}): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const subs = await db.select().from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
+  const targets = subs.filter((s) => prefsFromRow(s).tradeSettled);
+  if (!targets.length) return;
+  const keys = await ensureVapid(ctx);
+  const eventKey = `${trade.ticker}:trade_settled`;
+  const claimed = await db.insert(schema.pushAlertLog)
+    .values({ eventKey, ticker: trade.ticker, kind: "trade_settled" })
+    .onConflictDoNothing()
+    .returning({ id: schema.pushAlertLog.id });
+  if (!claimed.length) return;
+  const pnlAbs = Math.abs(trade.pnl).toFixed(2);
+  const pnlText = trade.pnl >= 0 ? `+$${pnlAbs}` : `−$${pnlAbs}`;
+  const outcome = trade.correct === 1 ? "RIGHT" : "WRONG";
+  const call = trade.direction ?? "—";
+  const payloadBase: PushPayload = {
+    title: "Kronos · Paper trade settled",
+    body: `Result ${trade.result} · call ${call} ${outcome} · P&L ${pnlText}`,
+    tag: eventKey,
+  };
+  await Promise.all(targets.map(async (s) => {
+    const payload: PushPayload = {
+      ...payloadBase,
+      ...(s.openUrl ? { url: s.openUrl } : {}),
+      ...(s.iconUrl ? { icon: s.iconUrl } : {}),
+    };
+    const res = await sendWebPush({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }, payload, keys);
+    if (res.gone) {
+      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, s.id)).catch(() => undefined);
+    }
+  }));
+}
+
+export const Actions = {
+  getState: defineAction({
+    description: "Returns Kronos's live window, original 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; radar shadow weight 0), minute-5 call state, $5 paper decision, record totals, and recent ledger rows (latest 25, current window included) with settlement proof fields; full history is paged through getHistory. Records the minute-5 call and grades settled windows opportunistically.",
+    request: z.object({}),
+    response: stateResponse,
+    async handler(ctx) {
+      return buildState(ctx);
+    },
+  }),
+
+  getHistory: defineAction({
+    description: "Returns one page of the full Kronos window history (newest first) with server-side filters (status, result, paper trade, flag, date range, ticker search), totals across all history and matching filters, audit summary over all rows, and filtered record totals. Pages are limited to 100 rows; no live feed fetch.",
+    request: historyRequest,
+    response: historyResponse,
+    async handler(ctx, args) {
+      return buildHistory(ctx, args);
+    },
+  }),
+
+  recordMinute5: defineAction({
+    description: "Scheduled lock/grade job: records Kronos's original 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; QUIET/WAIT caps confidence at 58.0 and forces NO TRADE) for the current BTC 15-minute window, marks missed settled windows, grades any settled windows, and records a scheduler heartbeat. The standalone server runs this itself on a minute-aligned timer. Paper only, no orders.",
+    request: z.object({
+      dispatchAlerts: z.boolean().optional(),
+      intervalMs: z.number().int().min(0).max(3_600_000).optional(),
+    }),
+    response: z.object({ note: z.string(), graded: z.number(), missed: z.number(), direction: z.string().nullable(), probDir: z.number().nullable() }),
+    async handler(ctx, args) {
+      const intervalMs = args.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
+      try {
+        const [snap, slow] = await Promise.all([
+          fetchSnapshot(true),
+          fetchSlow().catch(() => null),
+        ]);
+        const hist = await storeSnapshot(ctx, snap).catch(() => ({ prevImbalance: null, points: [] as BookPoint[] }));
+        const brain = computeBrain(snap, hist, slow);
+        const radar = brain ? radarFor(snap, brain, []) : null;
+        const missed = await markMissedWindows(ctx, snap).catch(() => 0);
+        const note = brain ? await maybeRecord(ctx, snap, brain) : "no-brain";
+        if (brain) await ensureQuietLog(ctx, snap, brain).catch(() => undefined);
+        if (brain && radar) await ensureRadarLog(ctx, snap, brain, radar).catch(() => undefined);
+        if (brain && radar) await ensureTauLog(ctx, snap, brain, radar).catch(() => undefined);
+        if (brain && args.dispatchAlerts !== false) {
+          await dispatchWindowAlerts(ctx, snap, brain, radar, note === "recorded-minute-5" || note === "recorded-late").catch(() => undefined);
+        }
+        const graded = await gradePending(ctx, { dispatchAlerts: args.dispatchAlerts !== false }).catch(() => 0);
+        await gradeQuietLog(ctx).catch(() => 0);
+        await gradeRadarLog(ctx).catch(() => 0);
+        await gradeTauLog(ctx).catch(() => 0);
+        await noteSchedulerTick(ctx, {
+          ok: true, note, ticker: snap.market?.ticker ?? null, intervalMs,
+        }).catch(() => undefined);
+        ctx.invalidateQueries();
+        return { note, graded, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null };
+      } catch (error) {
+        await noteSchedulerTick(ctx, {
+          ok: false, intervalMs, error: error instanceof Error ? error.message : String(error),
+        }).catch(() => undefined);
+        throw error;
+      }
+    },
+  }),
+
+  getPushKey: defineAction({
+    description: "Returns the Space's Web Push (VAPID) public key for enabling device alerts. Creates the key pair once and stores it in the Space database.",
+    request: z.object({}),
+    response: z.object({ publicKey: z.string() }),
+    async handler(ctx) {
+      const keys = await ensureVapid(ctx);
+      return { publicKey: keys.publicKey };
+    },
+  }),
+
+  subscribePush: defineAction({
+    description: "Registers or refreshes this device's Web Push alert subscription (endpoint, encryption keys, app URL, icon) and returns its alert preferences: minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades.",
+    request: z.object({
+      endpoint: z.string(), p256dh: z.string(), auth: z.string(),
+      openUrl: z.string().optional(), iconUrl: z.string().optional(),
+      prefs: pushPrefsSchema.optional(),
+    }),
+    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema }),
+    async handler(ctx, args) {
+      const endpoint = validPushEndpoint(args.endpoint);
+      const openUrl = safeHttpUrl(args.openUrl) ?? "";
+      const iconUrl = safeHttpUrl(args.iconUrl);
+      const fallbackPrefs: PushPrefs = args.prefs ?? { minute5: true, flip: true, quiet: true, tradeSettled: true };
+      if (!endpoint || !validPushKeys(args.p256dh, args.auth)) {
+        return { ok: false, prefs: fallbackPrefs };
+      }
+      const db = ctx.db<typeof schema>();
+      await ensureVapid(ctx);
+      const selectExisting = async () => (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      let existing = await selectExisting();
+      if (!existing) {
+        const current = await db.select({ id: schema.pushSubscriptions.id })
+          .from(schema.pushSubscriptions).limit(MAX_PUSH_SUBSCRIPTIONS);
+        if (current.length >= MAX_PUSH_SUBSCRIPTIONS) return { ok: false, prefs: fallbackPrefs };
+        const inserted = await db.insert(schema.pushSubscriptions).values({
+          endpoint, p256dh: args.p256dh, auth: args.auth, openUrl, iconUrl,
+          minute5: fallbackPrefs.minute5 ? 1 : 0, flip: fallbackPrefs.flip ? 1 : 0, quiet: fallbackPrefs.quiet ? 1 : 0,
+          tradeSettled: fallbackPrefs.tradeSettled ? 1 : 0,
+        }).onConflictDoNothing().returning({ id: schema.pushSubscriptions.id });
+        if (inserted.length) return { ok: true, prefs: fallbackPrefs };
+        // A concurrent subscribe from another tab inserted this endpoint first.
+        existing = await selectExisting();
+        if (!existing) return { ok: false, prefs: fallbackPrefs };
+      }
+      const prefs = args.prefs ?? prefsFromRow(existing);
+      await db.update(schema.pushSubscriptions)
+        .set({
+          p256dh: args.p256dh, auth: args.auth,
+          openUrl: openUrl || existing.openUrl, iconUrl: iconUrl ?? existing.iconUrl,
+          minute5: prefs.minute5 ? 1 : 0, flip: prefs.flip ? 1 : 0, quiet: prefs.quiet ? 1 : 0,
+          tradeSettled: prefs.tradeSettled ? 1 : 0,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.pushSubscriptions.id, existing.id));
+      return { ok: true, prefs };
+    },
+  }),
+
+  updatePushPrefs: defineAction({
+    description: "Updates this device's alert preferences (minute-5 call lock, Flip risk High/Severe, Quiet Zone on/off, settled paper trades) for an existing push subscription. Returns ok=false when the subscription is not registered.",
+    request: z.object({ endpoint: z.string(), prefs: pushPrefsSchema }),
+    response: z.object({ ok: z.boolean(), prefs: pushPrefsSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      const existing = (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      if (!existing) return { ok: false, prefs: args.prefs };
+      await db.update(schema.pushSubscriptions)
+        .set({
+          minute5: args.prefs.minute5 ? 1 : 0, flip: args.prefs.flip ? 1 : 0, quiet: args.prefs.quiet ? 1 : 0,
+          tradeSettled: args.prefs.tradeSettled ? 1 : 0,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.pushSubscriptions.id, existing.id));
+      return { ok: true, prefs: args.prefs };
+    },
+  }),
+
+  unsubscribePush: defineAction({
+    description: "Removes this device's Web Push alert subscription. No more notifications are sent to it.",
+    request: z.object({ endpoint: z.string() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, endpoint));
+      return { ok: true };
+    },
+  }),
+
+  sendTestPush: defineAction({
+    description: "Sends one test Web Push notification to this device's subscription only (ignores alert preferences and does not log a window alert). Use it to confirm push delivery.",
+    request: z.object({ endpoint: z.string() }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const endpoint = validPushEndpoint(args.endpoint) ?? args.endpoint;
+      const sub = (await db.select().from(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.endpoint, endpoint)).limit(1))[0];
+      if (!sub) return { ok: false, message: "This device's subscription was not found. Turn alerts off, then on again." };
+      const keys = await ensureVapid(ctx);
+      const payload: PushPayload = {
+        title: "Kronos · Test alert",
+        body: "Push alerts work on this device.",
+        tag: `kronos-test-${Date.now()}`,
+        ...(sub.openUrl ? { url: sub.openUrl } : {}),
+        ...(sub.iconUrl ? { icon: sub.iconUrl } : {}),
+      };
+      const res = await sendWebPush({ endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth }, payload, keys);
+      if (res.gone) {
+        await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, sub.id)).catch(() => undefined);
+        return { ok: false, message: "This device's subscription has expired. Turn alerts off, then on again." };
+      }
+      if (!res.ok) {
+        return { ok: false, message: res.status === 0
+          ? "The push service did not answer. Check the connection and try again."
+          : `The push service refused the test alert (HTTP ${res.status}).` };
+      }
+      return { ok: true, message: "Test alert sent. Check this device's notifications." };
+    },
+  }),
+} satisfies ActionsModule;

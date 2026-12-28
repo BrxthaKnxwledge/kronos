@@ -1,0 +1,291 @@
+// Shared history audit and settlement-proof helpers. Pure functions used by
+// the server (recorded card values) and the client (audit view) so the card
+// and the checks read the same fields. Checks run on the client from the
+// returned row, so they add no payload to getState.
+
+export type AuditGroup = "card" | "lock" | "settlement";
+
+export type AuditRowSummary = {
+  cardApplicable: boolean;
+  cardMatchesRow: boolean | null;
+  lockOk: boolean | null;
+  settlementOk: boolean | null;
+  proofCaptured: boolean;
+  ok: boolean;
+  cardFailures: string[];
+  lockFailures: string[];
+  settlementFailures: string[];
+  failures: string[];
+  mismatches: number;
+};
+
+export type AuditFailure = { ticker: string; group: AuditGroup; message: string };
+
+export type AuditSummary = {
+  total: number;
+  checked: number;
+  matched: number;
+  mismatches: number;
+  allMatch: boolean;
+  cardMismatches: number;
+  lockMismatches: number;
+  settlementMismatches: number;
+  proofCaptured: number;
+  proofLegacy: number;
+  pending: number;
+  graded: number;
+  missed: number;
+  failed: AuditFailure[];
+};
+
+export type AuditRowInput = {
+  ticker: string;
+  status: string;
+  direction: string | null;
+  probUp?: number | null;
+  probDir: number | null;
+  flipRisk: number | null;
+  askDir: number | null;
+  edge: number | null;
+  trade: boolean;
+  stake: number;
+  contracts: number | null;
+  fee: number | null;
+  cost: number | null;
+  entryCost?: number | null;
+  lockedAt: string | null;
+  spot: number | null;
+  floorStrike: number;
+  brainVersion: string | null;
+  result: string | null;
+  expirationValue: number | null;
+  correct: boolean | null;
+  pnl: number | null;
+  gradedAt: string | null;
+  settlementResultRaw: string | null;
+  settlementValue: number | null;
+  settlementStatus: string | null;
+  settlementTs: string | null;
+};
+
+export type RecordedCard = {
+  locked: true;
+  direction: string | null;
+  probDir: number | null;
+  probUp: number | null;
+  flipRisk: number | null;
+  askDir: number | null;
+  edge: number | null;
+  spot: number | null;
+  floorStrike: number;
+  trade: boolean;
+  contracts: number | null;
+  fee: number | null;
+  cost: number | null;
+  buyersPct: number | null;
+  sellersPct: number | null;
+  quiet: boolean;
+  uncappedProbDir: number | null;
+  brainVersion: string | null;
+  result: string | null;
+  correct: boolean | null;
+  pnl: number | null;
+};
+
+const roundCents = (n: number) => Math.round(n * 100);
+const sameCents = (a: number | null | undefined, b: number | null | undefined) =>
+  a != null && b != null && Number.isFinite(a) && Number.isFinite(b) && roundCents(a) === roundCents(b);
+
+// The values the live call card reads once a window has a recorded row.
+export function recordedCardOf(r: AuditRowInput & { quiet?: boolean; uncappedProbDir?: number | null; buyersPct?: number | null; sellersPct?: number | null }): RecordedCard {
+  const probUp = r.probUp ?? (r.direction === "UP"
+    ? r.probDir
+    : r.probDir != null ? Math.round((100 - r.probDir) * 10) / 10 : null);
+  return {
+    locked: true,
+    direction: r.direction,
+    probDir: r.probDir,
+    probUp,
+    flipRisk: r.flipRisk,
+    askDir: r.askDir,
+    edge: r.edge,
+    spot: r.spot,
+    floorStrike: r.floorStrike,
+    trade: r.trade,
+    contracts: r.contracts,
+    fee: r.fee,
+    cost: r.entryCost ?? r.cost,
+    buyersPct: r.buyersPct ?? null,
+    sellersPct: r.sellersPct ?? null,
+    quiet: r.quiet ?? false,
+    uncappedProbDir: r.uncappedProbDir ?? null,
+    brainVersion: r.brainVersion,
+    result: r.result,
+    correct: r.correct,
+    pnl: r.pnl,
+  };
+}
+
+export function isProofCaptured(r: Pick<AuditRowInput, "status" | "settlementResultRaw" | "settlementValue" | "settlementStatus" | "settlementTs">): boolean {
+  return r.status === "graded"
+    && (r.settlementResultRaw != null || r.settlementValue != null || r.settlementStatus != null || r.settlementTs != null);
+}
+
+export function proofSourceLabel(r: Pick<AuditRowInput, "status" | "settlementResultRaw">): string {
+  if (r.status !== "graded") return "";
+  if (r.settlementResultRaw != null) return "Kalshi market API — raw result and settlement details captured when graded";
+  return "Kalshi market API — settlement details captured when graded (raw result absent)";
+}
+
+function cardFailuresOf(r: AuditRowInput): string[] {
+  if (r.status === "missed") return [];
+  const f: string[] = [];
+  const dirOk = r.direction === "UP" || r.direction === "DOWN";
+  if (!dirOk) f.push("Call direction is missing");
+  if (r.probDir == null || r.probDir < 0 || r.probDir > 100) f.push("Call confidence is missing or out of range");
+  if (dirOk && r.probDir != null) {
+    const card = recordedCardOf(r);
+    const expectedUp = r.direction === "UP" ? r.probDir : Math.round((100 - r.probDir) * 10) / 10;
+    if (card.probUp == null || Math.abs(card.probUp - expectedUp) > 0.11) f.push("UP/DOWN split does not match the call");
+  }
+  if (r.flipRisk == null || r.flipRisk < 0 || r.flipRisk > 100) f.push("Flip risk is missing or out of range");
+  if (r.askDir != null && !(r.askDir > 0 && r.askDir < 1)) f.push("Ask is outside 0–100¢");
+  if (r.trade && r.askDir == null) f.push("Traded window has no entry ask");
+  if (r.probDir != null && r.askDir != null && r.askDir > 0 && r.askDir < 1) {
+    const expectedEdge = r.probDir / 100 - r.askDir;
+    if (r.edge == null || Math.abs(r.edge - expectedEdge) > 0.0002) f.push("Edge does not equal confidence − ask");
+  }
+  if (r.spot == null || !Number.isFinite(r.spot)) f.push("Spot is missing");
+  if (r.brainVersion != null && r.brainVersion !== "kronos29" && r.brainVersion !== "extreme-v2") f.push("Brain version is not recognized");
+  // Graded P&L is verified once in the settlement group; here only pending rows are checked.
+  if (r.status === "pending" && r.pnl != null) f.push("Pending window already has P&L");
+  return f;
+}
+
+function lockFailuresOf(r: AuditRowInput): string[] {
+  const cost = r.entryCost ?? r.cost;
+  if (!r.trade) {
+    return r.stake === 0 && r.contracts == null && r.fee == null && cost == null
+      ? [] : ["No-trade row has paper trade terms"];
+  }
+  const f: string[] = [];
+  if (r.lockedAt == null || r.entryCost == null || r.contracts == null || r.fee == null || r.askDir == null) {
+    f.push("Lock receipt is incomplete");
+  }
+  const computed = r.contracts != null && r.askDir != null && r.fee != null ? r.contracts * r.askDir + r.fee : null;
+  if (!sameCents(computed, cost)) f.push("Entry cost does not equal contracts × ask + fee");
+  if (!sameCents(r.entryCost ?? r.cost, r.cost)) f.push("Ledger cost does not equal stored entry cost");
+  if (cost == null || roundCents(cost) > 500 || r.stake !== 5) f.push("Entry cost or stake is outside the $5 rule");
+  return f;
+}
+
+function settlementFailuresOf(r: AuditRowInput): string[] {
+  if (r.status !== "graded") return [];
+  const f: string[] = [];
+  const resultOk = r.result === "UP" || r.result === "DOWN";
+  if (!resultOk) f.push("Official result is missing");
+  if (r.expirationValue == null) {
+    f.push("Expiration value is missing");
+  } else if (resultOk) {
+    const derived = r.expirationValue >= r.floorStrike ? "UP" : "DOWN";
+    if (derived !== r.result) f.push("Expiration value and target do not give the recorded result");
+  }
+  if (r.direction === "UP" || r.direction === "DOWN") {
+    const derivedCorrect = r.result === r.direction;
+    if (r.correct == null || r.correct !== derivedCorrect) f.push("Correct flag does not match call vs result");
+  } else {
+    f.push("Recorded call is missing");
+  }
+  if (r.trade) {
+    const expectedPnl = r.correct == null || r.contracts == null ? null : r.correct ? r.contracts - r.stake : -r.stake;
+    if (expectedPnl == null || r.pnl == null || !sameCents(expectedPnl, r.pnl)) f.push("P&L does not match the $5 win/loss formula");
+  } else if (r.pnl != null) {
+    f.push("No-trade row has P&L");
+  }
+  if (r.settlementResultRaw != null) {
+    const mapped = r.settlementResultRaw === "yes" ? "UP" : r.settlementResultRaw === "no" ? "DOWN" : null;
+    if (mapped == null || mapped !== r.result) f.push("Raw Kalshi result does not match the recorded result");
+  }
+  if (r.settlementValue != null && resultOk) {
+    const expectedPayout = r.result === "UP" ? 1 : 0;
+    if (Math.abs(r.settlementValue - expectedPayout) >= 0.005) f.push("Kalshi payout value does not match the result");
+  }
+  return f;
+}
+
+export function auditRow(r: AuditRowInput): AuditRowSummary {
+  const cardApplicable = r.status !== "missed";
+  const cardFailures = cardFailuresOf(r);
+  const lockFailures = lockFailuresOf(r);
+  const settlementFailures = settlementFailuresOf(r);
+  const cardMatchesRow = cardApplicable ? cardFailures.length === 0 : null;
+  const lockOk = r.trade ? lockFailures.length === 0 : lockFailures.length ? false : null;
+  const settlementOk = r.status === "graded" ? settlementFailures.length === 0 : null;
+  const failures = [
+    ...cardFailures.map((m) => `Card: ${m}`),
+    ...lockFailures.map((m) => `Lock: ${m}`),
+    ...settlementFailures.map((m) => `Settlement: ${m}`),
+  ];
+  return {
+    cardApplicable,
+    cardMatchesRow,
+    lockOk,
+    settlementOk,
+    proofCaptured: isProofCaptured(r),
+    ok: failures.length === 0,
+    cardFailures,
+    lockFailures,
+    settlementFailures,
+    failures,
+    mismatches: failures.length,
+  };
+}
+
+export function summarizeAudit(rows: AuditRowInput[]): AuditSummary {
+  let cardMismatches = 0;
+  let lockMismatches = 0;
+  let settlementMismatches = 0;
+  let matched = 0;
+  let checked = 0;
+  let proofCaptured = 0;
+  let proofLegacy = 0;
+  let pending = 0;
+  let graded = 0;
+  let missed = 0;
+  const failed: AuditFailure[] = [];
+
+  for (const r of rows) {
+    const a = auditRow(r);
+    if (r.status === "pending") pending++;
+    if (r.status === "graded") graded++;
+    if (r.status === "missed") missed++;
+    if (a.proofCaptured) proofCaptured++;
+    if (r.status === "graded" && !a.proofCaptured) proofLegacy++;
+    if (r.status === "missed") continue;
+    checked++;
+    if (a.ok) matched++;
+    cardMismatches += a.cardFailures.length;
+    lockMismatches += a.lockFailures.length;
+    settlementMismatches += a.settlementFailures.length;
+    for (const [group, list] of [["card", a.cardFailures], ["lock", a.lockFailures], ["settlement", a.settlementFailures]] as const) {
+      for (const message of list) failed.push({ ticker: r.ticker, group, message });
+    }
+  }
+
+  return {
+    total: rows.length,
+    checked,
+    matched,
+    mismatches: failed.length,
+    allMatch: failed.length === 0,
+    cardMismatches,
+    lockMismatches,
+    settlementMismatches,
+    proofCaptured,
+    proofLegacy,
+    pending,
+    graded,
+    missed,
+    failed: failed.slice(0, 25),
+  };
+}

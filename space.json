@@ -1,0 +1,8 @@
+{
+  "description": "Kronos, a paper-only BTC 15-minute analyzer whose call is determined by 29 ranked market factors.",
+  "entry": "client/dist/index.html",
+  "name": "Kronos",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "kronos"
+}
