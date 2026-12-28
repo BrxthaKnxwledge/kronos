@@ -1,1 +1,1 @@
-Kronos static GitHub Pages preview. Paper only. Local record only; locks/grading only while page open. Discord minute-5 alerts optional while page open; no push. Separate from Space Kronos.
+Kronos static GitHub Pages preview. Paper only. Build 3ad6497 from main. Space Kronos is canonical and live; this static preview has no server record and live actions require the Space/server deployment. Discord minute-5 alerts are device-local in the bundle and only while a live page is open; no webhook is embedded. Separate from Space Kronos; never merge records.
