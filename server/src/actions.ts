@@ -29,7 +29,7 @@
 // flows have no keyless source and are never included). Any proxy fetch
 // failure → that factor is UNAVAILABLE at weight 0, never invented.
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lt, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
 import {
@@ -50,6 +50,7 @@ import {
 } from "./point-in-time";
 import { parseSettlement } from "./settlement";
 import { headlineRecord, isOnTimeCall } from "./record";
+import { mapPool, singleFlight } from "./concurrency";
 
 // ---------- factor registry (rank, tier, base weight) ----------
 const FACTORS = [
@@ -541,6 +542,7 @@ async function fetchSnapshotInner(): Promise<Snapshot> {
   return snap;
 }
 
+let snapshotInFlight: { promise: Promise<Snapshot>; startedAt: number } | null = null;
 async function fetchSnapshot(force = false): Promise<Snapshot> {
   if (!force && cache && Date.now() - cache.at < 8000) {
     const openMs = cache.snap.market ? new Date(cache.snap.market.open_time).getTime() : null;
@@ -549,7 +551,25 @@ async function fetchSnapshot(force = false): Promise<Snapshot> {
     }
     // H2: cached pre-minute-5 data must not become the lock — fetch fresh.
   }
-  return fetchSnapshotInner();
+  // H3 single-flight: concurrent polls/tabs/scheduler join one fetch.
+  // A forced lock fetch joins only if the in-flight fetch started at or
+  // after this window's minute-5 point; otherwise it waits, then fetches
+  // fresh so pre-minute-5 data cannot become the lock (H2).
+  if (snapshotInFlight) {
+    const nowMs = Date.now();
+    const windowStart = Math.floor(nowMs / 900_000) * 900_000;
+    const crossedLock = snapshotInFlight.startedAt < windowStart + 300_000
+      && nowMs >= windowStart + 300_000;
+    if (!force || !crossedLock) return snapshotInFlight.promise;
+    await snapshotInFlight.promise.catch(() => undefined);
+    return fetchSnapshot(force);
+  }
+  const startedAt = Date.now();
+  const promise = fetchSnapshotInner().finally(() => {
+    if (snapshotInFlight?.promise === promise) snapshotInFlight = null;
+  });
+  snapshotInFlight = { promise, startedAt };
+  return promise;
 }
 
 
@@ -1711,42 +1731,46 @@ function slowFeedProbes(slow: SlowData | null): FeedProbe[] {
   ];
 }
 
+// M6: one atomic upsert per probe (counters incremented in SQL, no
+// read-modify-write lost updates), issued in parallel, and throttled to
+// once a minute per database so poll frequency cannot inflate checks or
+// write-amplify. First call always writes.
+const feedHealthLastWrite = new WeakMap<object, number>();
 async function recordFeedHealth(ctx: Ctx, probes: FeedProbe[]): Promise<void> {
   if (!probes.length) return;
   const db = ctx.db<typeof schema>();
-  const now = new Date();
-  for (const p of probes) {
-    const existing = (await db.select().from(schema.feedHealth)
-      .where(eq(schema.feedHealth.key, p.key)).limit(1))[0];
-    if (!existing) {
-      await db.insert(schema.feedHealth).values({
-        key: p.key, name: p.name, critical: p.critical ? 1 : 0,
-        lastOkAt: p.ok ? now : null,
-        failingSince: p.ok ? null : now,
-        lastErrorAt: p.ok ? null : now,
-        lastError: p.ok ? null : (p.error ?? "No response"),
-        lastZeroReason: p.ok ? null : p.zeroReason,
-        consecutiveFailures: p.ok ? 0 : 1,
-        checks: 1,
-        failures: p.ok ? 0 : 1,
-        updatedAt: now,
-      }).onConflictDoNothing();
-    } else {
-      await db.update(schema.feedHealth).set({
-        name: p.name,
-        critical: p.critical ? 1 : 0,
-        lastOkAt: p.ok ? now : existing.lastOkAt,
-        failingSince: p.ok ? null : (existing.failingSince ?? now),
-        lastErrorAt: p.ok ? existing.lastErrorAt : now,
-        lastError: p.ok ? existing.lastError : (p.error ?? "No response"),
-        lastZeroReason: p.ok ? existing.lastZeroReason : p.zeroReason,
-        consecutiveFailures: p.ok ? 0 : existing.consecutiveFailures + 1,
-        checks: existing.checks + 1,
-        failures: existing.failures + (p.ok ? 0 : 1),
-        updatedAt: now,
-      }).where(eq(schema.feedHealth.key, p.key));
-    }
-  }
+  const nowMs = Date.now();
+  if (nowMs - (feedHealthLastWrite.get(db) ?? 0) < 55_000) return;
+  feedHealthLastWrite.set(db, nowMs);
+  const now = new Date(nowMs);
+  const fh = schema.feedHealth;
+  await Promise.all(probes.map((p) => db.insert(fh).values({
+    key: p.key, name: p.name, critical: p.critical ? 1 : 0,
+    lastOkAt: p.ok ? now : null,
+    failingSince: p.ok ? null : now,
+    lastErrorAt: p.ok ? null : now,
+    lastError: p.ok ? null : (p.error ?? "No response"),
+    lastZeroReason: p.ok ? null : p.zeroReason,
+    consecutiveFailures: p.ok ? 0 : 1,
+    checks: 1,
+    failures: p.ok ? 0 : 1,
+    updatedAt: now,
+  }).onConflictDoUpdate({
+    target: fh.key,
+    set: {
+      name: p.name,
+      critical: p.critical ? 1 : 0,
+      lastOkAt: p.ok ? now : sql`${fh.lastOkAt}`,
+      failingSince: p.ok ? null : sql`coalesce(${fh.failingSince}, ${nowMs})`,
+      lastErrorAt: p.ok ? sql`${fh.lastErrorAt}` : now,
+      lastError: p.ok ? sql`${fh.lastError}` : (p.error ?? "No response"),
+      lastZeroReason: p.ok ? sql`${fh.lastZeroReason}` : p.zeroReason,
+      consecutiveFailures: p.ok ? 0 : sql`${fh.consecutiveFailures} + 1`,
+      checks: sql`${fh.checks} + 1`,
+      failures: sql`${fh.failures} + ${p.ok ? 0 : 1}`,
+      updatedAt: now,
+    },
+  })));
 }
 
 async function syncFeedHealth(ctx: Ctx, snap: Snapshot, slow: SlowData | null, dispatchAlerts = true): Promise<void> {
@@ -1764,19 +1788,22 @@ async function syncFeedHealth(ctx: Ctx, snap: Snapshot, slow: SlowData | null, d
 async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Promise<{ graded: number; voided: number }> {
   const dispatchAlerts = opts?.dispatchAlerts !== false;
   const db = ctx.db<typeof schema>();
-  const pending = await db.select().from(schema.windows).where(eq(schema.windows.status, "pending"));
+  // H5: bounded oldest-first batch, bounded concurrency — a backlog can
+  // never serially blow past the next minute-5 lock.
+  const pending = await db.select().from(schema.windows)
+    .where(and(eq(schema.windows.status, "pending"), lt(schema.windows.closeTime, new Date())))
+    .orderBy(asc(schema.windows.closeTime)).limit(50);
   let graded = 0;
   let voided = 0;
-  for (const w of pending) {
-    if (w.closeTime.getTime() > Date.now()) continue;
+  await mapPool(pending, 5, async (w) => {
     const data = await getJson(
       `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
     const mkt = data?.market;
-    if (!mkt) continue;
+    if (!mkt) return;
     // H6: grade only settled/determined/finalized WITH an explicit result,
     // ticker/strike validated. Determined-no-result stays pending.
     const parsed = parseSettlement(mkt, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") continue;
+    if (parsed.kind === "pending") return;
     if (parsed.kind === "void") {
       const updated = await db.update(schema.windows)
         .set({
@@ -1789,7 +1816,7 @@ async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Prom
         .where(and(eq(schema.windows.id, w.id), eq(schema.windows.status, "pending")))
         .returning({ id: schema.windows.id });
       if (updated.length) voided++;
-      continue;
+      return;
     }
     const result = parsed.result;
     const correct = w.direction === result ? 1 : 0;
@@ -1813,14 +1840,14 @@ async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Prom
       })
       .where(and(eq(schema.windows.id, w.id), eq(schema.windows.status, "pending")))
       .returning({ id: schema.windows.id });
-    if (!updated.length) continue;
+    if (!updated.length) return;
     graded++;
     if (dispatchAlerts && w.trade === 1 && pnl != null) {
       await dispatchPaperSettlementAlert(ctx, {
         ticker: w.ticker, direction: w.direction, pnl, result, correct,
       }).catch(() => undefined);
     }
-  }
+  });
   return { graded, voided };
 }
 
@@ -2098,20 +2125,24 @@ async function ensureQuietLog(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<v
 
 async function gradeQuietLog(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.quietZoneLog);
+  // H5: only ungraded, non-void, closed rows; bounded batch + concurrency.
+  // Terminal-void rows (voidedAt) are never re-fetched.
+  const rows = await db.select().from(schema.quietZoneLog)
+    .where(and(isNull(schema.quietZoneLog.result), isNull(schema.quietZoneLog.voidedAt),
+      lt(schema.quietZoneLog.closeTime, new Date())))
+    .orderBy(asc(schema.quietZoneLog.closeTime)).limit(50);
   let graded = 0;
-  for (const w of rows) {
-    if (w.result || w.voidedAt || w.closeTime.getTime() > Date.now()) continue;
+  await mapPool(rows, 5, async (w) => {
     const data = await getJson(
       `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
     const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") continue;
+    if (parsed.kind === "pending") return;
     if (parsed.kind === "void") {
       await db.update(schema.quietZoneLog)
         .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
         .where(and(eq(schema.quietZoneLog.id, w.id), isNull(schema.quietZoneLog.result),
           isNull(schema.quietZoneLog.voidedAt)));
-      continue;
+      return;
     }
     const correct = w.direction === parsed.result ? 1 : 0;
     const wouldPnl = w.wouldTrade && w.wouldContracts != null
@@ -2122,7 +2153,7 @@ async function gradeQuietLog(ctx: Ctx): Promise<number> {
       .where(and(eq(schema.quietZoneLog.id, w.id), isNull(schema.quietZoneLog.result)))
       .returning({ id: schema.quietZoneLog.id });
     if (updated.length) graded++;
-  }
+  });
   return graded;
 }
 
@@ -2160,27 +2191,31 @@ async function ensureRadarLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Rad
 
 async function gradeRadarLog(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.radarShadowLog);
+  // H5: only ungraded, non-void, closed rows; bounded batch + concurrency.
+  // Terminal-void rows (voidedAt) are never re-fetched.
+  const rows = await db.select().from(schema.radarShadowLog)
+    .where(and(isNull(schema.radarShadowLog.result), isNull(schema.radarShadowLog.voidedAt),
+      lt(schema.radarShadowLog.closeTime, new Date())))
+    .orderBy(asc(schema.radarShadowLog.closeTime)).limit(50);
   let graded = 0;
-  for (const w of rows) {
-    if (w.result || w.voidedAt || w.closeTime.getTime() > Date.now()) continue;
+  await mapPool(rows, 5, async (w) => {
     const data = await getJson(
       `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
     const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") continue;
+    if (parsed.kind === "pending") return;
     if (parsed.kind === "void") {
       await db.update(schema.radarShadowLog)
         .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
         .where(and(eq(schema.radarShadowLog.id, w.id), isNull(schema.radarShadowLog.result),
           isNull(schema.radarShadowLog.voidedAt)));
-      continue;
+      return;
     }
     const updated = await db.update(schema.radarShadowLog)
       .set({ result: parsed.result, expirationValue: parsed.expirationValue, gradedAt: new Date() })
       .where(and(eq(schema.radarShadowLog.id, w.id), isNull(schema.radarShadowLog.result)))
       .returning({ id: schema.radarShadowLog.id });
     if (updated.length) graded++;
-  }
+  });
   return graded;
 }
 
@@ -2212,27 +2247,31 @@ async function ensureTauLog(ctx: Ctx, snap: Snapshot, brain: Brain, radar: Radar
 
 async function gradeTauLog(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.tauLensLog);
+  // H5: only ungraded, non-void, closed rows; bounded batch + concurrency.
+  // Terminal-void rows (voidedAt) are never re-fetched.
+  const rows = await db.select().from(schema.tauLensLog)
+    .where(and(isNull(schema.tauLensLog.result), isNull(schema.tauLensLog.voidedAt),
+      lt(schema.tauLensLog.closeTime, new Date())))
+    .orderBy(asc(schema.tauLensLog.closeTime)).limit(50);
   let graded = 0;
-  for (const w of rows) {
-    if (w.result || w.voidedAt || w.closeTime.getTime() > Date.now()) continue;
+  await mapPool(rows, 5, async (w) => {
     const data = await getJson(
       `https://api.elections.kalshi.com/trade-api/v2/markets/${encodeURIComponent(w.ticker)}`);
     const parsed = parseSettlement(data?.market, { ticker: w.ticker, floorStrike: w.floorStrike });
-    if (parsed.kind === "pending") continue;
+    if (parsed.kind === "pending") return;
     if (parsed.kind === "void") {
       await db.update(schema.tauLensLog)
         .set({ voidedAt: new Date(), expirationValue: parsed.expirationValue })
         .where(and(eq(schema.tauLensLog.id, w.id), isNull(schema.tauLensLog.result),
           isNull(schema.tauLensLog.voidedAt)));
-      continue;
+      return;
     }
     const updated = await db.update(schema.tauLensLog)
       .set({ result: parsed.result, expirationValue: parsed.expirationValue, gradedAt: new Date() })
       .where(and(eq(schema.tauLensLog.id, w.id), isNull(schema.tauLensLog.result)))
       .returning({ id: schema.tauLensLog.id });
     if (updated.length) graded++;
-  }
+  });
   return graded;
 }
 
@@ -2265,11 +2304,14 @@ function radarFor(snap: Snapshot, brain: Brain, graded: { direction: string | nu
   });
 }
 
+let lastSnapshotPruneAt = 0;
 async function storeSnapshot(ctx: Ctx, snap: Snapshot): Promise<BookHistory> {
   const db = ctx.db<typeof schema>();
   const recent = await db.select().from(schema.snapshots)
     .orderBy(desc(schema.snapshots.id)).limit(30);
-  const prevImb = recent[0]?.imbalance ?? null;
+  // M6: a days-old prior snapshot is not a decay baseline.
+  const prevImb = recent[0] && Date.now() - recent[0].takenAt.getTime() <= 15 * 60_000
+    ? recent[0].imbalance : null;
   const points: BookPoint[] = recent
     .filter((r) => r.askNear != null && r.bidNear != null)
     .map((r) => ({ t: r.takenAt.getTime(), spot: r.spot, askNear: r.askNear ?? 0, bidNear: r.bidNear ?? 0 }))
@@ -2291,9 +2333,13 @@ async function storeSnapshot(ctx: Ctx, snap: Snapshot): Promise<BookHistory> {
       });
       points.push({ t: Date.now(), spot: snap.spot, askNear, bidNear });
       // Keep ~2 days of 1-minute captures; older points serve no factor.
-      await db.delete(schema.snapshots)
-        .where(lt(schema.snapshots.takenAt, new Date(Date.now() - 48 * 3600_000)))
-        .catch(() => undefined);
+      // Indexed by snapshots_taken_at (0018); pruned at most hourly (M6).
+      if (Date.now() - lastSnapshotPruneAt > 3600_000) {
+        lastSnapshotPruneAt = Date.now();
+        await db.delete(schema.snapshots)
+          .where(lt(schema.snapshots.takenAt, new Date(Date.now() - 48 * 3600_000)))
+          .catch(() => undefined);
+      }
     } else if (!points.length || Date.now() - (points[points.length - 1]?.t ?? 0) > 15_000) {
       // Throttled insert: still hand the brain the current reading in-memory
       // so the diff span stays fresh between stored snapshots.
@@ -2323,7 +2369,7 @@ const lockReceiptSchema = z.object({
   fee: z.number(), cost: z.number(), brainVersion: z.string().nullable(),
   pointInTime: pointInTimeSummarySchema.nullable(),
 });
-function lockReceiptOf(r: typeof schema.windows.$inferSelect): z.infer<typeof lockReceiptSchema> | null {
+function lockReceiptOf(r: Pick<WindowRowLight, "trade" | "contracts" | "fee" | "askDir" | "entryCost" | "lockedAt" | "brainVersion" | "factorInputsJson">): z.infer<typeof lockReceiptSchema> | null {
   if (r.trade !== 1 || r.contracts == null || r.fee == null || r.askDir == null
     || r.entryCost == null || r.lockedAt == null || !(r.askDir > 0)) return null;
   return {
@@ -2367,8 +2413,38 @@ const HISTORY_RANGE_MS = {
   "30d": 30 * 24 * 3600_000,
 } as const;
 
+type WindowRowLight = Omit<typeof schema.windows.$inferSelect, "factorsJson" | "extremeJson">;
+const windowLightColumns = {
+  id: schema.windows.id, ticker: schema.windows.ticker,
+  openTime: schema.windows.openTime, closeTime: schema.windows.closeTime,
+  floorStrike: schema.windows.floorStrike, status: schema.windows.status,
+  direction: schema.windows.direction, probUp: schema.windows.probUp,
+  probDir: schema.windows.probDir, flipRisk: schema.windows.flipRisk,
+  askDir: schema.windows.askDir, edge: schema.windows.edge,
+  trade: schema.windows.trade, stake: schema.windows.stake,
+  contracts: schema.windows.contracts, fee: schema.windows.fee,
+  spot: schema.windows.spot, buyersPct: schema.windows.buyersPct,
+  sellersPct: schema.windows.sellersPct, recordedAt: schema.windows.recordedAt,
+  lockedAt: schema.windows.lockedAt, entryCost: schema.windows.entryCost,
+  recordMinute: schema.windows.recordMinute, late: schema.windows.late,
+  fetchMs: schema.windows.fetchMs, lockDelayMs: schema.windows.lockDelayMs,
+  graceMs: schema.windows.graceMs, gateVersion: schema.windows.gateVersion,
+  lockReceiptSource: schema.windows.lockReceiptSource,
+  factorInputsJson: schema.windows.factorInputsJson,
+  quiet: schema.windows.quiet, uncappedProbDir: schema.windows.uncappedProbDir,
+  brainVersion: schema.windows.brainVersion,
+  fillStatus: schema.windows.fillStatus, fillAskDepth: schema.windows.fillAskDepth,
+  fillPlannedContracts: schema.windows.fillPlannedContracts,
+  result: schema.windows.result, expirationValue: schema.windows.expirationValue,
+  settlementResultRaw: schema.windows.settlementResultRaw,
+  settlementValue: schema.windows.settlementValue,
+  settlementStatus: schema.windows.settlementStatus,
+  settlementTs: schema.windows.settlementTs,
+  correct: schema.windows.correct, pnl: schema.windows.pnl,
+  gradedAt: schema.windows.gradedAt, createdAt: schema.windows.createdAt,
+};
 function ledgerRowOf(
-  r: typeof schema.windows.$inferSelect,
+  r: WindowRowLight,
   quietByTicker: ReadonlyMap<string, { uncappedProbDir: number | null }>,
 ) {
   return {
@@ -2690,7 +2766,9 @@ type HistoryArgs = z.infer<typeof historyRequest>;
 
 async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof historyResponse>> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.windows).orderBy(desc(schema.windows.closeTime));
+  // H4: light columns only — factors_json blobs never enter list scans.
+  const rows = await db.select(windowLightColumns).from(schema.windows)
+    .orderBy(desc(schema.windows.closeTime));
   const quietRows = await db.select({
     ticker: schema.quietZoneLog.ticker, uncappedProbDir: schema.quietZoneLog.uncappedProbDir,
   }).from(schema.quietZoneLog).catch(() => []);
@@ -2734,7 +2812,44 @@ async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof
   };
 }
 
+// H4: evidence aggregates (calibration/factor scoreboard JSON-parse every
+// graded row) are cached behind a fingerprint of the graded set; the
+// factors_json query runs only when a new grade lands.
+let evidenceCache: { fingerprint: string; value: ReturnType<typeof buildEvidence> } | null = null;
+async function cachedEvidence(
+  ctx: Ctx,
+  rows: WindowRowLight[],
+  radarRows: Array<{ ticker: string; result: string | null; loggedMinute: number; brainUncappedProbUp: number | null; marketMidUp: number | null }>,
+): Promise<ReturnType<typeof buildEvidence>> {
+  const graded = rows.filter((r) => r.status === "graded");
+  const radarGraded = radarRows.filter((r) => r.result);
+  const fingerprint = [
+    graded.length, graded[0]?.id ?? 0, graded[graded.length - 1]?.id ?? 0,
+    graded.reduce((a, r) => a + (r.correct ?? 0) * 3 + (r.probDir ?? 0), 0).toFixed(1),
+    radarGraded.length, radarRows[0]?.ticker ?? "", rows[0]?.ticker ?? "",
+  ].join("|");
+  if (evidenceCache?.fingerprint === fingerprint) return evidenceCache.value;
+  const db = ctx.db<typeof schema>();
+  const evidenceRows = await db.select({
+    ticker: schema.windows.ticker, status: schema.windows.status,
+    direction: schema.windows.direction, probDir: schema.windows.probDir,
+    correct: schema.windows.correct, result: schema.windows.result,
+    factorsJson: schema.windows.factorsJson, brainVersion: schema.windows.brainVersion,
+    spot: schema.windows.spot, floorStrike: schema.windows.floorStrike,
+    recordMinute: schema.windows.recordMinute, late: schema.windows.late,
+  }).from(schema.windows).where(eq(schema.windows.status, "graded"))
+    .catch(() => [] as never[]);
+  const value = buildEvidence(evidenceRows, radarRows);
+  evidenceCache = { fingerprint, value };
+  return value;
+}
+
+const buildStateFlights = new WeakMap<object, Promise<z.infer<typeof stateResponse>>>();
 async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
+  // H3: concurrent polls join one buildState (one fetch/record/grade pass).
+  return singleFlight(buildStateFlights, ctx.db<typeof schema>(), () => buildStateInner(ctx));
+}
+async function buildStateInner(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   const db = ctx.db<typeof schema>();
   const fetchStartedAt = Date.now();
   const [snap, slow] = await Promise.all([
@@ -2758,34 +2873,16 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   const brain29 = computeBrain(snap, hist, slow);
   await op("gradePending", () => gradePending(ctx), { graded: 0, voided: 0 });
   await op("gradeQuietLog", () => gradeQuietLog(ctx), 0);
-
-  // Cumulative prospective stats (100 interim / 200 primary checkpoints
-  // must not roll off): fetch well past 200, slice only for display.
-  const rows = await db.select().from(schema.windows).orderBy(desc(schema.windows.closeTime));
-  const quietRows = await db.select().from(schema.quietZoneLog)
-    .orderBy(desc(schema.quietZoneLog.closeTime)).limit(2000)
-    .catch(() => [] as (typeof schema.quietZoneLog.$inferSelect)[]);
-  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
-  // C2: headline Quiet stats are on-time entries only; late entries are a
-  // separate labeled stratum (preserved, excluded from headline Brier).
-  const qOnTime = quietRows.filter((q) => isOnTimeCall({ enteredMinute: q.enteredMinute }));
-  const qLate = quietRows.filter((q) => !isOnTimeCall({ enteredMinute: q.enteredMinute }));
-  const qGraded = qOnTime.filter((q) => q.result);
-  const qLateGraded = qLate.filter((q) => q.result);
-  // Paired Brier: uncapped vs capped vs market on IDENTICAL graded windows
-  // (same entry instant). Pre-comparator rows (no market mid stored) stay
-  // in entered/graded counts but are excluded from paired Brier only.
-  const qPaired = qGraded.filter((q) => q.marketMidUp != null);
-  const qBrierOf = (rowsQ: typeof quietRows, pick: (q: (typeof quietRows)[number]) => number) => rowsQ.length
-    ? Math.round((rowsQ.reduce((a, q) => a + (pick(q) / 100 - (q.result === "UP" ? 1 : 0)) ** 2, 0) / rowsQ.length) * 1000) / 1000
-    : null;
-  const qBrier = (pick: (q: (typeof quietRows)[number]) => number) => qBrierOf(qPaired, pick);
-  // The 29-factor brain IS the call. Radar is computed from that read
-  // (flip leader = brain direction) as shadow/display weight 0 only;
-  // recording/quiet/radar logs all use the brain directly.
   const brain = brain29;
-  const radar = brain ? radarFor(snap, brain, rows.filter((r) => r.status === "graded")
-    .map((r) => ({ direction: r.direction, probDir: r.probDir, result: r.result, brainVersion: r.brainVersion }))) : null;
+  // Radar flip calibration needs graded direction/prob/result only —
+  // light columns, no factors_json (H4).
+  const gradedLight = brain ? await db.select({
+    direction: schema.windows.direction, probDir: schema.windows.probDir,
+    result: schema.windows.result, brainVersion: schema.windows.brainVersion,
+  }).from(schema.windows).where(eq(schema.windows.status, "graded"))
+    .catch(() => [] as Array<{ direction: string | null; probDir: number | null; result: string | null; brainVersion: string | null }>)
+    : [];
+  const radar = brain ? radarFor(snap, brain, gradedLight) : null;
   await op("markMissedWindows", () => markMissedWindows(ctx, snap), 0);
   const recordNote = brain
     ? await op("maybeRecord", () => maybeRecord(ctx, snap, brain, fetchMs), "record-error")
@@ -2799,20 +2896,25 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
   await op("gradeTauLog", () => gradeTauLog(ctx), 0);
   await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow), undefined);
-  // Re-read after record/grade so the ledger + record include this window.
-  const freshRows = await db.select().from(schema.windows).orderBy(desc(schema.windows.closeTime)).catch(() => rows);
-  rows.length = 0; rows.push(...freshRows);
-  const freshQuiet = await db.select().from(schema.quietZoneLog)
+  // Single light-column read after record/grade (H4): cumulative stats
+  // must not roll off, but factors_json blobs never enter the poll scan.
+  const rows = await db.select(windowLightColumns).from(schema.windows)
+    .orderBy(desc(schema.windows.closeTime));
+  const quietRows = await db.select().from(schema.quietZoneLog)
     .orderBy(desc(schema.quietZoneLog.closeTime)).limit(2000)
-    .catch(() => quietRows);
-  quietRows.length = 0; quietRows.push(...freshQuiet);
-  quietByTicker.clear();
-  for (const q of quietRows) quietByTicker.set(q.ticker, q);
-  qOnTime.length = 0; qOnTime.push(...quietRows.filter((q) => isOnTimeCall({ enteredMinute: q.enteredMinute })));
-  qLate.length = 0; qLate.push(...quietRows.filter((q) => !isOnTimeCall({ enteredMinute: q.enteredMinute })));
-  qGraded.length = 0; qGraded.push(...qOnTime.filter((q) => q.result));
-  qLateGraded.length = 0; qLateGraded.push(...qLate.filter((q) => q.result));
-  qPaired.length = 0; qPaired.push(...qGraded.filter((q) => q.marketMidUp != null));
+    .catch(() => [] as (typeof schema.quietZoneLog.$inferSelect)[]);
+  const quietByTicker = new Map(quietRows.map((q) => [q.ticker, q]));
+  // C2: headline Quiet stats are on-time entries only; late entries are a
+  // separate labeled stratum (preserved, excluded from headline Brier).
+  const qOnTime = quietRows.filter((q) => isOnTimeCall({ enteredMinute: q.enteredMinute }));
+  const qLate = quietRows.filter((q) => !isOnTimeCall({ enteredMinute: q.enteredMinute }));
+  const qGraded = qOnTime.filter((q) => q.result);
+  const qLateGraded = qLate.filter((q) => q.result);
+  const qPaired = qGraded.filter((q) => q.marketMidUp != null);
+  const qBrierOf = (rowsQ: typeof quietRows, pick: (q: (typeof quietRows)[number]) => number) => rowsQ.length
+    ? Math.round((rowsQ.reduce((a, q) => a + (pick(q) / 100 - (q.result === "UP" ? 1 : 0)) ** 2, 0) / rowsQ.length) * 1000) / 1000
+    : null;
+  const qBrier = (pick: (q: (typeof quietRows)[number]) => number) => qBrierOf(qPaired, pick);
   const radarRows = await db.select().from(schema.radarShadowLog)
     .orderBy(desc(schema.radarShadowLog.closeTime)).limit(2000)
     .catch(() => [] as (typeof schema.radarShadowLog.$inferSelect)[]);
@@ -2915,7 +3017,7 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
       staleForSec: staleForMs != null ? Math.round(staleForMs / 1000) : null,
     };
   }).sort((a, b) => Number(b.critical) - Number(a.critical) || Number(b.stale) - Number(a.stale) || a.name.localeCompare(b.name));
-  const evidence = buildEvidence(rows, radarRows);
+  const evidence = await cachedEvidence(ctx, rows, radarRows);
 
   const stateErrors = [...snap.errors, ...operationalErrors];
   return {
@@ -3535,6 +3637,71 @@ async function retryFailedSettlementAlerts(ctx: Ctx): Promise<void> {
   }
 }
 
+const recordMinute5Flights = new WeakMap<object, Promise<{
+  note: string; graded: number; voided: number; missed: number;
+  direction: string | null; probDir: number | null; errors: string[];
+}>>();
+async function recordMinute5Inner(
+  ctx: Ctx, args: { dispatchAlerts?: boolean; intervalMs?: number },
+) {
+  const intervalMs = args.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
+  try {
+    const fetchStartedAt = Date.now();
+    const [snap, slow] = await Promise.all([
+      fetchSnapshot(true),
+      fetchSlow().catch(() => null),
+    ]);
+    const fetchMs = Math.max(0, Date.now() - fetchStartedAt);
+    // H13: substep failures are collected, returned, and recorded on
+    // the scheduler heartbeat — a tick with failures is not "ok".
+    const errors: string[] = [];
+    const op = async <T,>(label: string, run: () => Promise<T>, fallback: T): Promise<T> => {
+      try { return await run(); } catch (e) {
+        const msg = `${label}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 240);
+        errors.push(msg);
+        console.error(`[kronos] ${msg}`);
+        return fallback;
+      }
+    };
+    const hist = await op("storeSnapshot", () => storeSnapshot(ctx, snap),
+      { prevImbalance: null, points: [] as BookPoint[] });
+    const brain = computeBrain(snap, hist, slow);
+    const radar = brain ? radarFor(snap, brain, []) : null;
+    const missed = await op("markMissedWindows", () => markMissedWindows(ctx, snap), 0);
+    const note = brain
+      ? await op("maybeRecord", () => maybeRecord(ctx, snap, brain, fetchMs), "record-error")
+      : "no-brain";
+    if (brain) await op("ensureQuietLog", () => ensureQuietLog(ctx, snap, brain), undefined);
+    if (brain && radar) await op("ensureRadarLog", () => ensureRadarLog(ctx, snap, brain, radar), undefined);
+    if (brain && radar) await op("ensureTauLog", () => ensureTauLog(ctx, snap, brain, radar), undefined);
+    if (brain && args.dispatchAlerts !== false) {
+      await op("dispatchWindowAlerts",
+        () => dispatchWindowAlerts(ctx, snap, brain, radar, note === "recorded-minute-5" || note === "recorded-late"),
+        undefined);
+    }
+    const gradeResult = await op("gradePending",
+      () => gradePending(ctx, { dispatchAlerts: args.dispatchAlerts !== false }),
+      { graded: 0, voided: 0 });
+    const graded = gradeResult.graded;
+    const voided = gradeResult.voided;
+    await op("gradeQuietLog", () => gradeQuietLog(ctx), 0);
+    await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
+    await op("gradeTauLog", () => gradeTauLog(ctx), 0);
+    await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow, args.dispatchAlerts !== false), undefined);
+    await noteSchedulerTick(ctx, {
+      ok: errors.length === 0, note, ticker: snap.market?.ticker ?? null, intervalMs,
+      error: errors.length ? errors.join("; ").slice(0, 300) : null,
+    }).catch(() => undefined);
+    ctx.invalidateQueries();
+    return { note, graded, voided, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null, errors };
+  } catch (error) {
+    await noteSchedulerTick(ctx, {
+      ok: false, intervalMs, error: error instanceof Error ? error.message : String(error),
+    }).catch(() => undefined);
+    throw error;
+  }
+}
+
 export const Actions = {
   getState: defineAction({
     description: "Returns Kronos's live window, original 29-factor brain call (available factors weighted, unavailable weight 0, renormalized; radar shadow weight 0), minute-5 call state, $5 paper decision, record totals, and recent ledger rows (latest 25, current window included) with settlement proof fields; full history is paged through getHistory. Records the minute-5 call and grades settled windows opportunistically.",
@@ -3562,63 +3729,10 @@ export const Actions = {
     }),
     response: z.object({ note: z.string(), graded: z.number(), voided: z.number(), missed: z.number(), direction: z.string().nullable(), probDir: z.number().nullable(), errors: z.array(z.string()) }),
     async handler(ctx, args) {
-      const intervalMs = args.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
-      try {
-        const fetchStartedAt = Date.now();
-        const [snap, slow] = await Promise.all([
-          fetchSnapshot(true),
-          fetchSlow().catch(() => null),
-        ]);
-        const fetchMs = Math.max(0, Date.now() - fetchStartedAt);
-        // H13: substep failures are collected, returned, and recorded on
-        // the scheduler heartbeat — a tick with failures is not "ok".
-        const errors: string[] = [];
-        const op = async <T,>(label: string, run: () => Promise<T>, fallback: T): Promise<T> => {
-          try { return await run(); } catch (e) {
-            const msg = `${label}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 240);
-            errors.push(msg);
-            console.error(`[kronos] ${msg}`);
-            return fallback;
-          }
-        };
-        const hist = await op("storeSnapshot", () => storeSnapshot(ctx, snap),
-          { prevImbalance: null, points: [] as BookPoint[] });
-        const brain = computeBrain(snap, hist, slow);
-        const radar = brain ? radarFor(snap, brain, []) : null;
-        const missed = await op("markMissedWindows", () => markMissedWindows(ctx, snap), 0);
-        const note = brain
-          ? await op("maybeRecord", () => maybeRecord(ctx, snap, brain, fetchMs), "record-error")
-          : "no-brain";
-        if (brain) await op("ensureQuietLog", () => ensureQuietLog(ctx, snap, brain), undefined);
-        if (brain && radar) await op("ensureRadarLog", () => ensureRadarLog(ctx, snap, brain, radar), undefined);
-        if (brain && radar) await op("ensureTauLog", () => ensureTauLog(ctx, snap, brain, radar), undefined);
-        if (brain && args.dispatchAlerts !== false) {
-          await op("dispatchWindowAlerts",
-            () => dispatchWindowAlerts(ctx, snap, brain, radar, note === "recorded-minute-5" || note === "recorded-late"),
-            undefined);
-        }
-        const gradeResult = await op("gradePending",
-          () => gradePending(ctx, { dispatchAlerts: args.dispatchAlerts !== false }),
-          { graded: 0, voided: 0 });
-        const graded = gradeResult.graded;
-        const voided = gradeResult.voided;
-        await op("gradeQuietLog", () => gradeQuietLog(ctx), 0);
-        await op("gradeRadarLog", () => gradeRadarLog(ctx), 0);
-        await op("gradeTauLog", () => gradeTauLog(ctx), 0);
-        await op("syncFeedHealth", () => syncFeedHealth(ctx, snap, slow, args.dispatchAlerts !== false), undefined);
-        await noteSchedulerTick(ctx, {
-          ok: errors.length === 0, note, ticker: snap.market?.ticker ?? null, intervalMs,
-          error: errors.length ? errors.join("; ").slice(0, 300) : null,
-        }).catch(() => undefined);
-        ctx.invalidateQueries();
-        return { note, graded, voided, missed, direction: brain?.direction ?? null, probDir: brain?.probDir ?? null, errors };
-      } catch (error) {
-        await noteSchedulerTick(ctx, {
-          ok: false, intervalMs, error: error instanceof Error ? error.message : String(error),
-        }).catch(() => undefined);
-        throw error;
-      }
-    },
+      // H3: concurrent scheduler/poll ticks join one lock/grade pass.
+      return singleFlight(recordMinute5Flights, ctx.db<typeof schema>(),
+        () => recordMinute5Inner(ctx, args));
+    }
   }),
 
   getPushKey: defineAction({

@@ -81,6 +81,7 @@ describe("C5/H1 coverage gate integration", () => {
         const body = JSON.parse(await res.text()) as { data: any };
         return body.data;
       };
+      await call("recordMinute5", { dispatchAlerts: false, intervalMs: 60_000 });
       const state = await call("getState");
       expect(state.brain.coverage.ok).toBe(false);
       expect(state.brain.coverage.state).toBe("WAIT");
