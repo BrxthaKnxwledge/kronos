@@ -121,9 +121,11 @@ describe("point-in-time input receipt", () => {
 });
 
 function pitCandles(now: number): number[][] {
-  return Array.from({ length: 30 }, (_, i) => {
-    const t = Math.floor((now - (30 - i) * 60_000) / 1000);
-    const close = 49995 + i * 0.9;
+  // Realistic 1m vol (~0.05%/min) so the coverage/sigma gate passes;
+  // a flat line would (correctly) WAIT under the K2 gate.
+  return Array.from({ length: 90 }, (_, i) => {
+    const t = Math.floor((now - (90 - i) * 60_000) / 1000);
+    const close = 50000 + Math.sin(i * 1.7) * 28 + i * 0.4;
     return [t, close - 3, close + 3, close - 1, close, 10];
   });
 }
@@ -322,7 +324,8 @@ describe("point-in-time recording and audit", () => {
       const normal = await run("KXBTC15M-PIT-CTRL-00", new Date(now).toISOString());
       expect(parsePointInTimeReceipt(normal.factorInputsJson)!.ok).toBe(true);
       expect(normal.trade).toBe(1);
-      expect(normal.stake).toBe(5);
+      expect(normal.stake).toBe(normal.entryCost!);
+      expect(normal.gateVersion).toContain("k2-");
       expect(normal.fillStatus).toBe("FILLED");
 
       const blocked = await run("KXBTC15M-PIT-BLOCK-00", new Date(now + 2 * 60_000).toISOString());
@@ -394,7 +397,7 @@ describe("point-in-time recording and audit", () => {
       expect(normal.row.trade).toBe(1);
       expect(normal.payload.title).toBe("Kronos · Minute-5 call locked");
       expect(normal.payload.body).toBe(
-        `${sideOf(normal.row.direction)} ${normal.row.probDir!.toFixed(1)}% · $5 paper trade at ${(normal.row.askDir! * 100).toFixed(1)}¢`,
+        `${sideOf(normal.row.direction)} ${normal.row.probDir!.toFixed(1)}% · $${normal.row.stake.toFixed(2)} paper trade at ${(normal.row.askDir! * 100).toFixed(1)}¢`,
       );
 
       const blocked = await run("KXBTC15M-PIT-ALERT-BLOCK-00", new Date(now + 2 * 60_000).toISOString());
@@ -403,7 +406,7 @@ describe("point-in-time recording and audit", () => {
       expect(blocked.payload.body).toBe(
         `${sideOf(blocked.row.direction)} ${blocked.row.probDir!.toFixed(1)}% · NO TRADE (input after lock)`,
       );
-      expect(String(blocked.payload.body)).not.toContain("$5 paper trade");
+      expect(String(blocked.payload.body)).not.toContain("paper trade at");
     } finally {
       globalThis.fetch = originalFetch;
       setSystemTime();
@@ -445,7 +448,7 @@ describe("point-in-time recording and audit", () => {
       expect(Date.parse(receipt!.latestTimestamp!)).toBeGreaterThan(scheduledMs);
       expect(Date.parse(receipt!.latestTimestamp!)).toBeLessThanOrEqual(cutoffMs);
       expect(row.trade).toBe(1);
-      expect(row.stake).toBe(5);
+      expect(row.stake).toBe(row.entryCost!);
       expect(row.fillStatus).toBe("FILLED");
 
       const history = await callAction(app, "getHistory", { limit: 10 });

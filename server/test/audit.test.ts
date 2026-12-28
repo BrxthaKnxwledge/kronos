@@ -207,7 +207,7 @@ describe("audit rows", () => {
   test("flags settlement proof, result, and P&L mismatches", () => {
     const wrongPnl = auditRow(baseRow({ pnl: 2 }));
     expect(wrongPnl.settlementOk).toBe(false);
-    expect(wrongPnl.settlementFailures).toContain("P&L does not match the $5 win/loss formula");
+    expect(wrongPnl.settlementFailures).toContain("P&L does not match the win/loss formula for its cohort");
 
     const wrongRaw = auditRow(baseRow({ settlementResultRaw: "no" }));
     expect(wrongRaw.settlementFailures).toContain("Raw Kalshi result does not match the recorded result");
@@ -281,7 +281,7 @@ describe("audit summary", () => {
     expect(summary.failed).toEqual([{
       ticker: "KXBTC15M-BAD-00",
       group: "settlement",
-      message: "P&L does not match the $5 win/loss formula",
+      message: "P&L does not match the win/loss formula for its cohort",
     }]);
   });
 

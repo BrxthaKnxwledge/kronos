@@ -252,9 +252,12 @@ function lockFailuresOf(r: AuditRowInput): string[] {
   const computed = r.contracts != null && r.askDir != null && r.fee != null ? r.contracts * r.askDir + r.fee : null;
   if (!sameCents(computed, cost)) f.push("Entry cost does not equal contracts × ask + fee");
   if (!sameCents(r.entryCost ?? r.cost, r.cost)) f.push("Ledger cost does not equal stored entry cost");
-  // A full $5 paper trade has stake 5.00; a partial fill keeps the real
-  // entry cost as its stake (<= $5.00). Both pass when cost matches stake.
-  const stakeOk = r.stake === 5 || (r.stake > 0 && r.stake <= 5 && sameCents(r.stake, cost));
+  // H9 prospective cohort (gateVersion set): stake must equal entry cost.
+  // Legacy rows keep the old convention (full fill stake 5.00 even when
+  // cost < 5; partial stake = cost) — history is audited as recorded.
+  const stakeOk = r.gateVersion
+    ? (r.stake > 0 && r.stake <= 5 && sameCents(r.stake, cost))
+    : (r.stake === 5 || (r.stake > 0 && r.stake <= 5 && sameCents(r.stake, cost)));
   if (cost == null || roundCents(cost) > 500 || !stakeOk) f.push("Entry cost or stake is outside the $5 rule");
   return f;
 }
@@ -316,8 +319,11 @@ function settlementFailuresOf(r: AuditRowInput): string[] {
     f.push("Recorded call is missing");
   }
   if (r.trade) {
-    const expectedPnl = r.correct == null || r.contracts == null ? null : r.correct ? r.contracts - r.stake : -r.stake;
-    if (expectedPnl == null || r.pnl == null || !sameCents(expectedPnl, r.pnl)) f.push("P&L does not match the $5 win/loss formula");
+    // Prospective cohort: win = contracts - cost, loss = -cost (stake = cost).
+    // Legacy: win = contracts - stake, loss = -stake, as recorded.
+    const basis = r.gateVersion ? (r.entryCost ?? r.cost ?? r.stake) : r.stake;
+    const expectedPnl = r.correct == null || r.contracts == null ? null : r.correct ? r.contracts - basis : -basis;
+    if (expectedPnl == null || r.pnl == null || !sameCents(expectedPnl, r.pnl)) f.push("P&L does not match the win/loss formula for its cohort");
   } else if (r.pnl != null) {
     f.push("No-trade row has P&L");
   }

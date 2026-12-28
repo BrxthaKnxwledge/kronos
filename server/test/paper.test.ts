@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { kalshiFeeCents, paperCost, paperSize, planPaperFill } from "../src/paper";
+import { evaluatePaperGate, GATE_VERSION, kalshiFeeCents, netEdge, paperCost, paperSize, planPaperFill } from "../src/paper";
 
 describe("paper sizing", () => {
   test("kalshiFeeCents rounds the Kalshi taker fee up to whole cents", () => {
@@ -39,15 +39,18 @@ describe("paper sizing", () => {
 
 describe("paper fill realism", () => {
   test("FILLED when the top ask has enough depth for the planned size", () => {
-    const plan = planPaperFill(0.55, [{ price: 0.55, size: 100 }]);
+    const plan = planPaperFill(0.55, [{ price: 0.55, size: 100 }], 5, 70);
     const expected = paperSize(0.55, 5);
     expect(plan.status).toBe("FILLED");
     expect(plan.trade).toBe(true);
     expect(plan.contracts).toBe(expected.contracts);
     expect(plan.ask).toBe(0.55);
     expect(plan.cost).toBeCloseTo(expected.cost, 6);
-    expect(plan.stake).toBe(5);
+    // H9 prospective cohort: stake = entry cost, not the $5 budget.
+    expect(plan.stake).toBe(plan.cost!);
+    expect(plan.stake).toBeLessThanOrEqual(5);
     expect(plan.depthAtAsk).toBe(100);
+    expect(plan.gateVersion).toBe(GATE_VERSION);
   });
 
   test("PARTIAL walks to worse levels and stores real entry cost as stake", () => {
@@ -55,7 +58,7 @@ describe("paper fill realism", () => {
     const plan = planPaperFill(0.55, [
       { price: 0.55, size: 2 },
       { price: 0.75, size: 20 },
-    ]);
+    ], 5, 85);
     expect(plan.status).toBe("PARTIAL");
     expect(plan.trade).toBe(true);
     expect(plan.contracts!).toBeGreaterThan(0);
@@ -69,7 +72,7 @@ describe("paper fill realism", () => {
 
   test("THIN is NO TRADE when the book has no depth", () => {
     for (const levels of [[], [{ price: 0.55, size: 0 }], [{ price: 0.80, size: -2 }]]) {
-      const plan = planPaperFill(0.55, levels);
+      const plan = planPaperFill(0.55, levels, 5, 70);
       expect(plan.status).toBe("THIN");
       expect(plan.trade).toBe(false);
       expect(plan.stake).toBe(0);
@@ -78,14 +81,52 @@ describe("paper fill realism", () => {
     }
   });
 
-  test("UNKNOWN keeps the quoted-ask fill when the book is missing", () => {
-    const plan = planPaperFill(0.60, null);
-    const expected = paperSize(0.60, 5);
+  test("C4: UNKNOWN missing book is NO TRADE, never a quoted-ask fill", () => {
+    const plan = planPaperFill(0.60, null, 5, 80);
     expect(plan.status).toBe("UNKNOWN");
-    expect(plan.trade).toBe(true);
-    expect(plan.contracts).toBe(expected.contracts);
-    expect(plan.ask).toBe(0.60);
-    expect(plan.cost).toBeCloseTo(expected.cost, 6);
+    expect(plan.trade).toBe(false);
+    expect(plan.contracts).toBeNull();
+    expect(plan.cost).toBeNull();
+    expect(plan.stake).toBe(0);
     expect(plan.depthAtAsk).toBeNull();
+  });
+
+  test("C3: VWAP gate aborts/reduces a fill that destroys net edge", () => {
+    // Quoted 55c passes at prob 62 (net edge ~5.3pts), but walking to 99c
+    // destroys it: only the gate-passing prefix may fill, labeled PARTIAL.
+    const plan = planPaperFill(0.55, [
+      { price: 0.55, size: 1 },
+      { price: 0.99, size: 100 },
+    ], 5, 62);
+    expect(plan.trade).toBe(true);
+    expect(plan.status).toBe("PARTIAL");
+    expect(plan.ask!).toBeLessThan(0.58);
+    expect(plan.gate.ok).toBe(true);
+    expect(plan.gate.netEdge!).toBeGreaterThanOrEqual(0.04);
+    // No gate-passing prefix at all -> GATE_FAIL NO TRADE.
+    const abort = planPaperFill(0.90, [{ price: 0.99, size: 100 }], 5, 95);
+    expect(abort.status).toBe("GATE_FAIL");
+    expect(abort.trade).toBe(false);
+    // VWAP above 92c band never trades even at prob 99.
+    const band = planPaperFill(0.93, [{ price: 0.93, size: 100 }], 5, 99);
+    expect(band.trade).toBe(false);
+  });
+
+  test("H8: gate uses net edge after fees, not gross", () => {
+    // Gross edge 4.5pts at 50c, fee ~1.75c/contract -> net ~2.75pts: fail.
+    const gate = evaluatePaperGate(54.5 + 5, 0.55);
+    expect(gate.grossEdge!).toBeCloseTo(0.045, 6);
+    expect(gate.netEdge!).toBeLessThan(0.04);
+    expect(gate.ok).toBe(false);
+    expect(netEdge(70, 0.55).netEdge).toBeGreaterThan(0.04);
+    expect(evaluatePaperGate(54, 0.40).ok).toBe(false); // prob < 55
+  });
+
+  test("depthAtAsk counts only levels at the ask", () => {
+    const plan = planPaperFill(0.55, [
+      { price: 0.55, size: 3 },
+      { price: 0.554, size: 100 },
+    ], 5, 70);
+    expect(plan.depthAtAsk).toBe(3);
   });
 });

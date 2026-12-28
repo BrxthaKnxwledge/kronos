@@ -323,9 +323,9 @@ describe("database-backed actions", () => {
       no_bid_dollars: "0.46",
       status: "active",
     };
-    const candles = Array.from({ length: 30 }, (_, i) => {
-      const t = Math.floor((now - (30 - i) * 60_000) / 1000);
-      const close = 49995 + i * 0.9;
+    const candles = Array.from({ length: 90 }, (_, i) => {
+      const t = Math.floor((now - (90 - i) * 60_000) / 1000);
+      const close = 50000 + Math.sin(i * 1.7) * 28 + i * 0.4;
       return [t, close - 3, close + 3, close - 1, close, 10];
     });
 
@@ -405,7 +405,7 @@ describe("database-backed actions", () => {
       expect(inputReceipt.factors.every((f) => typeof f.timestamp === "string" && /^[0-9a-f]{64}$/.test(f.fingerprint))).toBe(true);
       expect(row.closeTime.getTime()).toBe(closeTime.getTime());
       if (row.trade === 1) {
-        expect(row.stake).toBe(5);
+        expect(row.stake).toBe(row.entryCost!);
         expect(row.contracts).toBeGreaterThan(0);
         expect(row.fee).toBeGreaterThanOrEqual(0);
         expect(row.entryCost).toBeLessThanOrEqual(5.000001);

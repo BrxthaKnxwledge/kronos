@@ -37,7 +37,8 @@ import {
   ownerTokenMatches, sendWebPush, validPushEndpoint,
   type PushPayload, type VapidKeys,
 } from "./push";
-import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
+import { evaluatePaperGate, GATE_VERSION, netEdge as paperNetEdge, paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
+export { GATE_VERSION };
 import {
   MINUTE_5_FETCH_GRACE_MS, MINUTE_5_LOCK_OFFSET_MS, isOverGrace, minute5InputCutoffMs,
   summarizeAudit, summarizeTiming,
@@ -428,6 +429,21 @@ async function fetchSnapshotInner(): Promise<Snapshot> {
     v != null && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
 
   const hasArray = (v: any) => Array.isArray(v) && v.length > 0;
+  // H1: feed health is age-aware, not presence-only. A stale-but-well-formed
+  // payload is a failing feed with the age in the error.
+  const completedApprox = Date.now();
+  const spotAge = (name: string) => spots.find((x) => x.name === name)?.ageSec ?? null;
+  const candleAgeSec = (raw: any) => {
+    const cs = cbCandles(raw);
+    return cs.length ? (completedApprox - ((cs[cs.length - 1]?.t ?? 0) + 60_000)) / 1000 : null;
+  };
+  const cbCandleAge = candleAgeSec(cbCand);
+  const tradeAgeSec = trades.length
+    ? (completedApprox - Math.max(...trades.map((t) => t.time))) / 1000 : null;
+  const perpAgeSec = okxTs(okxTick?.data?.[0]?.ts) != null
+    ? (completedApprox - (okxTs(okxTick?.data?.[0]?.ts) ?? completedApprox)) / 1000 : null;
+  const staleErr = (age: number | null, max: number) =>
+    age != null && age > max ? `stale: source age ${Math.round(age)}s > ${max}s` : null;
   const probe = (key: string, name: string, critical: boolean, ok: boolean, zeroReason: string, legKey?: string): FeedProbe =>
     ({ key, name, critical, ok, zeroReason, error: ok ? null : (legKey ? legs[legKey]?.error ?? "No response" : "No response") });
   const feeds: FeedProbe[] = [
@@ -473,6 +489,20 @@ async function fetchSnapshotInner(): Promise<Snapshot> {
       "Deribit DVOL did not answer; IV-gap factors 14/23 lose this leg (weight 0).", "deribitDvol"),
   ];
 
+  const ageByKey: Record<string, { age: number | null; max: number }> = {
+    coinbase_spot: { age: spotAge("Coinbase"), max: 60 },
+    bitstamp_spot: { age: spotAge("Bitstamp"), max: 60 },
+    coinbase_candles: { age: cbCandleAge, max: 180 },
+    coinbase_trades: { age: tradeAgeSec, max: 300 },
+    okx_perp: { age: perpAgeSec, max: 180 },
+  };
+  for (const f of feeds) {
+    const a = ageByKey[f.key];
+    if (!a) continue;
+    f.ageSec = a.age;
+    const err = staleErr(a.age, a.max);
+    if (f.ok && err) { f.ok = false; f.error = err; }
+  }
   const completedAt = Date.now();
   const snap: Snapshot = {
     at: completedAt,
@@ -802,6 +832,18 @@ type Brain = {
   sigma1m: number;
   buyersPct: number | null; sellersPct: number | null;
   weightedScore: number; availableCount: number; staleWarning: string | null;
+  coverage: CoverageGate;
+};
+export type CoverageGate = {
+  ok: boolean;
+  state: "OK" | "WAIT";
+  reasons: string[];
+  availableCount: number;
+  availableWeightPct: number;
+  freshSpots: number;
+  candleCount: number;
+  sigmaKnown: boolean;
+  gateVersion: string;
 };
 export const QUIET_CAP = 58.0;
 
@@ -816,16 +858,25 @@ function buildQuiet(args: {
   const { spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol, hmmChopPct, sigma1m } = args;
   const qAsk = args.askDir;
   const edgeUncapped = qAsk != null ? args.uncappedProbDir / 100 - qAsk : null;
-  const lowEdge = edgeUncapped == null ? null : edgeUncapped < 0.04;
+  // H8: low-edge is judged on NET edge after fees.
+  const netEdgeUncapped = qAsk != null ? paperNetEdge(args.uncappedProbDir, qAsk).netEdge : null;
+  const lowEdge = netEdgeUncapped == null ? null : netEdgeUncapped < 0.04;
+  // C5 fail-closed: near target, unknown chop/low-vol caps confidence and
+  // forces NO TRADE instead of failing open. Only known-false on both
+  // clears the near-target cap.
+  const nearUnknown = nearTarget && !(chop === false && lowVol === false)
+    && !(chop === true || lowVol === true);
   const active =
     (nearTarget && (chop === true || lowVol === true)) ||
+    nearUnknown ||
     (chop === true && lowVol === true && lowEdge === true);
   const reasons: string[] = [];
   if (active) {
     if (nearTarget) reasons.push(`Near target: spot ${fmt$(spot)} is ${fmt$(Math.abs(dist))} (${distBps.toFixed(1)}bp, ${distSigma.toFixed(2)}σ of remaining move) from target ${fmt$(target)}`);
     if (chop) reasons.push(`Chop: regime HMM chop posterior ${(hmmChopPct ?? 0).toFixed(0)}% (≥45%)`);
     if (lowVol) reasons.push(`Low volatility: σ1m ${(sigma1m * 100).toFixed(3)}%/min (<0.035%) and 5m vol not expanding`);
-    if (lowEdge) reasons.push(`Low edge: uncapped edge ${((edgeUncapped ?? 0) * 100).toFixed(1)}pts vs ${((qAsk ?? 0) * 100).toFixed(1)}¢ ask (<4.0pts required)`);
+    if (nearUnknown) reasons.push(`Chop/low-vol unknown near target (chop ${chop == null ? "unknown" : chop}, low-vol ${lowVol == null ? "unknown" : lowVol}) — fail-closed cap, NO TRADE`);
+    if (lowEdge) reasons.push(`Low net edge: uncapped net edge ${((netEdgeUncapped ?? 0) * 100).toFixed(1)}pts after fees vs ${((qAsk ?? 0) * 100).toFixed(1)}¢ ask (<4.0pts required)`);
   }
   const probDir = active ? Math.min(args.uncappedProbDir, QUIET_CAP) : args.uncappedProbDir;
   return {
@@ -841,11 +892,59 @@ function buildQuiet(args: {
   };
 }
 
-function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Brain | null {
+// H1 freshness view: stale-but-well-formed payloads are unavailable
+// (weight 0), never LIVE. Source-timestamped legs are age-checked on
+// source time; untimestamped legs on receipt age. Returns a shallow copy;
+// the cached snapshot is never mutated.
+function freshView(snap: Snapshot): { s: Snapshot; freshSpots: number; candleStale: boolean } {
+  const nowMs = Date.now();
+  const legAgeSec = (key: string) => (nowMs - (snap.legs[key]?.completedAt ?? snap.completedAt)) / 1000;
+  const sourceAgeSec = (sourceAt: number | null) =>
+    sourceAt == null ? null : (snap.completedAt - sourceAt) / 1000;
+  const usableSpots = snap.spots.filter((x) =>
+    x.sourceAt != null ? (sourceAgeSec(x.sourceAt) ?? Infinity) <= 60 : legAgeSec("cbTick") <= 30);
+  const candleFresh = (cs: Candle[]) => {
+    if (!cs.length) return false;
+    const endAge = (snap.completedAt - ((cs[cs.length - 1]?.t ?? 0) + 60_000)) / 1000;
+    return endAge <= 180;
+  };
+  const candlesOk = candleFresh(snap.candles);
+  const newestTradeAge = snap.trades.length
+    ? (snap.completedAt - Math.max(...snap.trades.map((t) => t.time))) / 1000 : null;
+  const tapeOk = newestTradeAge != null && newestTradeAge <= 300;
+  const krTapeAge = snap.krakenTrades.some((t) => t.time != null)
+    ? (snap.completedAt - Math.max(...snap.krakenTrades.map((t) => t.time ?? 0))) / 1000 : null;
+  const okxTapeAge = snap.okxTrades.some((t) => t.time != null)
+    ? (snap.completedAt - Math.max(...snap.okxTrades.map((t) => t.time ?? 0))) / 1000 : null;
+  const perpAge = sourceAgeSec(snap.perpSourceAt);
+  const s: Snapshot = {
+    ...snap,
+    spots: usableSpots,
+    spot: usableSpots.length ? median(usableSpots.map((x) => x.price)) : snap.spot,
+    candles: candlesOk ? snap.candles : [],
+    ethCandles: candleFresh(snap.ethCandles) ? snap.ethCandles : [],
+    krakenCandles: candleFresh(snap.krakenCandles) ? snap.krakenCandles : [],
+    book: legAgeSec("cbBook") <= 30 ? snap.book : null,
+    trades: tapeOk ? snap.trades : [],
+    krakenTrades: krTapeAge != null && krTapeAge <= 300 ? snap.krakenTrades : [],
+    okxTrades: okxTapeAge != null && okxTapeAge <= 300 ? snap.okxTrades : [],
+    perp: perpAge == null || perpAge <= 180 ? snap.perp : null,
+    funding: (sourceAgeSec(snap.fundingSourceAt) ?? 0) <= 900 ? snap.funding : null,
+    oiUsd: (sourceAgeSec(snap.oiSourceAt) ?? 0) <= 900 ? snap.oiUsd : null,
+    longShort: (sourceAgeSec(snap.longShortSourceAt) ?? 0) <= 900 ? snap.longShort : null,
+    dvol: (sourceAgeSec(snap.dvolSourceAt) ?? 0) <= 7200 ? snap.dvol : null,
+    askLevels: legAgeSec("kalshiBook") <= 30 ? snap.askLevels : null,
+    kalshiNear: legAgeSec("kalshiBook") <= 30 ? snap.kalshiNear : null,
+  };
+  return { s, freshSpots: usableSpots.length, candleStale: snap.candles.length > 0 && !candlesOk };
+}
+
+function computeBrain(snapIn: Snapshot, hist: BookHistory, slow: SlowData | null): Brain | null {
+  const { s, freshSpots, candleStale } = freshView(snapIn);
   const prevImbalance = hist.prevImbalance;
   const m = s.market;
   if (!m || !s.spot) return null;
-  const now = s.at;
+  const now = s.completedAt;
   const target = Number(m.floor_strike);
   const openMs = new Date(m.open_time).getTime();
   const closeMs = new Date(m.close_time).getTime();
@@ -855,7 +954,12 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
 
   const rets = returns(s.candles);
   const rets60 = rets.slice(-60);
-  const sigma1m = Math.max(stdev(rets60), 0.0002); // log-return vol per minute
+  const rawSigma1m = stdev(rets60);
+  // C5: the sigma floor is a prior, not evidence. With too few returns or
+  // a degenerate (near-zero) realized vol, sigma is unknown and the
+  // coverage gate WAITs/caps instead of manufacturing confidence.
+  const sigmaKnown = rets.length >= 20 && rawSigma1m >= 0.00005;
+  const sigma1m = Math.max(rawSigma1m, 0.0002); // log-return vol per minute
   const trend15 = s.candles.length > 15
     ? Math.log((s.candles[s.candles.length - 1]?.close ?? spot) / (s.candles[s.candles.length - 16]?.close ?? spot))
     : 0;
@@ -1495,7 +1599,35 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     spot, target, dist, distBps, distSigma, nearTarget, chop, lowVol,
     hmmChopPct, sigma1m, direction, uncappedProbDir, askDir: qAsk,
   });
-  const probDir = quiet.active ? Math.min(uncappedProbDir, QUIET_CAP) : uncappedProbDir;
+  // ---- Coverage/freshness gate (C5/H1): WAIT + cap, never a confident
+  // call/trade on one spot print or a floored sigma. ----
+  const totalBase = FACTORS.reduce((a, [, , , w]) => a + w, 0);
+  const availableCount = factors.filter((f) => f.score != null).length;
+  const availableWeightPct = totalBase > 0 ? Math.round((availBase / totalBase) * 1000) / 10 : 0;
+  const coverageReasons: string[] = [];
+  if (freshSpots < 2) coverageReasons.push(`only ${freshSpots} fresh spot constituent(s), need ≥2`);
+  if (candleStale) coverageReasons.push("1m candles stale (>180s since last candle end)");
+  if (s.candles.length < 25 || rets.length < 20) {
+    coverageReasons.push(`only ${s.candles.length} fresh 1m candles (${rets.length} returns), need ≥25/≥20`);
+  }
+  if (!sigmaKnown) coverageReasons.push("sigma unknown/degenerate — floor cannot manufacture confidence");
+  if (availableCount < 8) coverageReasons.push(`only ${availableCount}/29 factors available, need ≥8`);
+  if (availableWeightPct < 40) coverageReasons.push(`available factor weight ${availableWeightPct}% < 40%`);
+  if (!s.book && s.trades.length < 50) coverageReasons.push("order book and trade tape both missing/stale");
+  if (qAsk == null) coverageReasons.push("no live Kalshi ask for the called side");
+  const coverage: CoverageGate = {
+    ok: coverageReasons.length === 0,
+    state: coverageReasons.length === 0 ? "OK" : "WAIT",
+    reasons: coverageReasons,
+    availableCount,
+    availableWeightPct,
+    freshSpots,
+    candleCount: s.candles.length,
+    sigmaKnown,
+    gateVersion: GATE_VERSION,
+  };
+  const probDir = quiet.active || !coverage.ok
+    ? Math.min(uncappedProbDir, QUIET_CAP) : uncappedProbDir;
   const cappedProbUp = direction === "UP" ? probDir : r1(100 - probDir);
 
   const buyersPct = ratios.length ? r1(mean(ratios.map((r) => r.buyPct)) * 100) : null;
@@ -1514,37 +1646,55 @@ function computeBrain(s: Snapshot, hist: BookHistory, slow: SlowData | null): Br
     buyersPct,
     sellersPct: buyersPct != null ? r1(100 - buyersPct) : null,
     weightedScore: weighted,
-    availableCount: factors.filter((f) => f.score != null).length,
-    staleWarning: stale ? "A constituent feed is stale — probability pulled toward 50." : null,
+    availableCount,
+    staleWarning: [
+      stale ? "A constituent feed is stale — probability pulled toward 50." : null,
+      !coverage.ok ? `WAIT — coverage/freshness gate: ${coverageReasons.join("; ")}. Confidence capped at ${QUIET_CAP}, NO TRADE.` : null,
+    ].filter(Boolean).join(" ") || null,
+    coverage,
   };
 }
 
 // ---------- paper book discipline ----------
-function paperDecision(probDir: number, askDir: number | null, quiet?: QuietZone) {
-  if (quiet?.active) {
-    const edge = askDir != null && askDir > 0 && askDir < 1 ? probDir / 100 - askDir : null;
+function paperDecision(
+  probDir: number, askDir: number | null, quiet?: QuietZone, coverage?: CoverageGate,
+) {
+  const base = {
+    trade: false, edge: null as number | null, netEdge: null as number | null,
+    stake: 0, contracts: null as number | null, fee: null as number | null,
+    cost: null as number | null, gateVersion: GATE_VERSION,
+  };
+  if (coverage && !coverage.ok) {
+    const gate = evaluatePaperGate(probDir, askDir);
     return {
-      trade: false, edge, stake: 0, contracts: null as number | null, fee: null as number | null, cost: null as number | null,
+      ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
+      reason: `WAIT — coverage/freshness gate (${coverage.reasons.join("; ")}) — NO TRADE`,
+    };
+  }
+  if (quiet?.active) {
+    const gate = evaluatePaperGate(probDir, askDir);
+    return {
+      ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
       reason: `QUIET ZONE — WAIT. ${quiet.reasons.join("; ")}. Confidence capped at ${quiet.cap.toFixed(1)} (uncapped shown in shadow log) — NO TRADE forced`,
     };
   }
   if (askDir == null || askDir <= 0 || askDir >= 1) {
-    return { trade: false, edge: null as number | null, stake: 0, contracts: null as number | null, fee: null as number | null, cost: null as number | null, reason: "No live ask — NO TRADE" };
+    return { ...base, reason: "No live ask — NO TRADE" };
   }
-  const edge = probDir / 100 - askDir;
-  const trade = edge >= 0.04 && askDir >= 0.05 && askDir <= 0.92 && probDir >= 55;
-  if (!trade) {
+  // H8: gate on NET edge after fees. $5 is the budget; stake = entry cost.
+  const { contracts, fee, cost } = paperSize(askDir, 5);
+  const gate = evaluatePaperGate(probDir, askDir, contracts);
+  if (!gate.ok) {
     return {
-      trade: false, edge, stake: 0, contracts: null, fee: null, cost: null,
-      reason: probDir < 55 ? "Lean too weak (<55.0) — NO TRADE"
-        : edge < 0.04 ? `Edge ${(edge * 100).toFixed(1)}pts < 4.0 required — NO TRADE, price not worth it`
-        : "Ask outside 5¢–92¢ discipline band — NO TRADE",
+      ...base, edge: gate.grossEdge, netEdge: gate.netEdge,
+      reason: `${gate.reasons.join("; ")} — NO TRADE, price not worth it`,
     };
   }
-  const stake = 5;
-  // $5 total spend incl. the cent-rounded Kalshi fee, using shared sizing math.
-  const { contracts, fee, cost } = paperSize(askDir, stake);
-  return { trade: true, edge, stake, contracts, fee, cost, reason: `Edge ${(edge * 100).toFixed(1)}pts at ${(askDir * 100).toFixed(1)}¢ — $5 paper trade` };
+  return {
+    trade: true, edge: gate.grossEdge, netEdge: gate.netEdge,
+    stake: cost, contracts, fee, cost, gateVersion: GATE_VERSION,
+    reason: `Net edge ${((gate.netEdge ?? 0) * 100).toFixed(1)}pts after fees at ${(askDir * 100).toFixed(1)}¢ — $${cost.toFixed(2)} paper trade ($5 budget)`,
+  };
 }
 
 // ---------- feed health (migration 0014) ----------
@@ -1644,7 +1794,12 @@ async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Prom
     const result = parsed.result;
     const correct = w.direction === result ? 1 : 0;
     let pnl: number | null = null;
-    if (w.trade && w.contracts != null) pnl = correct ? w.contracts - w.stake : -w.stake;
+    if (w.trade && w.contracts != null) {
+      // H9: prospective cohort win = contracts - cost, loss = -cost;
+      // legacy rows keep stake basis as recorded.
+      const basis = w.gateVersion ? (w.entryCost ?? w.stake) : w.stake;
+      pnl = correct ? w.contracts - basis : -basis;
+    }
     const settlementValueNum = mkt.settlement_value_dollars != null && mkt.settlement_value_dollars !== ""
       ? Number(mkt.settlement_value_dollars) : null;
     const settlementValue = settlementValueNum != null && isFinite(settlementValueNum) ? settlementValueNum : null;
@@ -1682,7 +1837,7 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: numb
   if (Date.now() > closeMs - 20_000) return "too-late-to-call";
   const askRaw = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
   const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
-  const dec = paperDecision(brain.probDir, askDir, brain.quiet);
+  const dec = paperDecision(brain.probDir, askDir, brain.quiet, brain.coverage);
   const lockedAt = new Date();
   // Actual lock delay from the scheduled minute-5 time, and the data fetch
   // duration passed in by the caller. These let production check the grace.
@@ -1713,7 +1868,7 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: numb
   let fillPlannedContracts: number | null = null;
   if (!inputAfterLock && dec.trade && askDir != null) {
     const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
-    const plan = planPaperFill(askDir, levels);
+    const plan = planPaperFill(askDir, levels, 5, brain.probDir);
     fillStatus = plan.status;
     fillAskDepth = plan.depthAtAsk;
     fillPlannedContracts = plan.plannedContracts;
@@ -1758,6 +1913,7 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: numb
     lockDelayMs,
     graceMs,
     lockReceiptSource: "captured",
+    gateVersion: GATE_VERSION,
     factorsJson: JSON.stringify(brain.factors),
     factorInputsJson: JSON.stringify(pointInTime),
     quiet: brain.quiet.active ? 1 : 0,
@@ -1909,7 +2065,7 @@ async function ensureQuietLog(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<v
   const existing = await db.select().from(schema.quietZoneLog).where(eq(schema.quietZoneLog.ticker, m.ticker));
   if (existing.length) return;
   const askDir = brain.quiet.askDir;
-  const would = paperDecision(brain.uncappedProbDir, askDir);
+  const would = paperDecision(brain.uncappedProbDir, askDir, undefined, brain.coverage);
   await db.insert(schema.quietZoneLog).values({
     ticker: m.ticker,
     openTime: new Date(openMs),
@@ -2379,12 +2535,25 @@ const stateResponse = z.object({
     uncappedProbUp: z.number(), uncappedProbDir: z.number(), uncappedFlipRisk: z.number(),
     version: z.string(), versionLabel: z.string(),
     quiet: quietSchema,
+    coverage: z.object({
+      ok: z.boolean(), state: z.enum(["OK", "WAIT"]), reasons: z.array(z.string()),
+      availableCount: z.number(), availableWeightPct: z.number(),
+      freshSpots: z.number(), candleCount: z.number(), sigmaKnown: z.boolean(),
+      gateVersion: z.string(),
+    }),
     factors: z.array(factorSchema),
   }).nullable(),
   decision: z.object({
-    trade: z.boolean(), edge: z.number().nullable(), stake: z.number(), reason: z.string(),
+    trade: z.boolean(), edge: z.number().nullable(), netEdge: z.number().nullable(),
+    stake: z.number(), reason: z.string(), gateVersion: z.string(),
     askDir: z.number().nullable(), contracts: z.number().nullable(), fee: z.number().nullable(), cost: z.number().nullable(),
   }).nullable(),
+  // H21 (server side): explicit snapshot staleness so clients never render
+  // an old snapshot as a live call.
+  stale: z.object({
+    snapshotAgeSec: z.number(), isStale: z.boolean(),
+    fetchStartedAt: z.string(), completedAt: z.string(),
+  }),
   recorded: z.object({
     direction: z.string().nullable(), probDir: z.number().nullable(),
     recordMinute: z.number().nullable(), late: z.boolean(), trade: z.boolean(),
@@ -2697,7 +2866,7 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   const askDir = brain && m
     ? (brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars))
     : null;
-  const dec = brain ? paperDecision(brain.probDir, askDir && isFinite(askDir) && askDir > 0 ? askDir : null, brain.quiet) : null;
+  const dec = brain ? paperDecision(brain.probDir, askDir && isFinite(askDir) && askDir > 0 ? askDir : null, brain.quiet, brain.coverage) : null;
   const schedRow = (await db.select().from(schema.schedulerState)
     .where(eq(schema.schedulerState.id, 1)).limit(1))[0] ?? null;
   const schedNow = Date.now();
@@ -2775,11 +2944,17 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
       flipRisk: brain.flipRisk, buyersPct: brain.buyersPct, sellersPct: brain.sellersPct,
       availableCount: brain.availableCount, staleWarning: brain.staleWarning,
       uncappedProbUp: brain.uncappedProbUp, uncappedProbDir: brain.uncappedProbDir,
-      uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet,
+      uncappedFlipRisk: brain.uncappedFlipRisk, quiet: brain.quiet, coverage: brain.coverage,
       version: brain.version, versionLabel: brain.versionLabel,
       factors: brain.factors,
     } : null,
-    decision: dec ? { trade: dec.trade, edge: dec.edge, stake: dec.stake, reason: dec.reason, askDir: askDir && isFinite(askDir) ? askDir : null, contracts: dec.contracts, fee: dec.fee, cost: dec.cost } : null,
+    decision: dec ? { trade: dec.trade, edge: dec.edge, netEdge: dec.netEdge, stake: dec.stake, reason: dec.reason, gateVersion: dec.gateVersion, askDir: askDir && isFinite(askDir) ? askDir : null, contracts: dec.contracts, fee: dec.fee, cost: dec.cost } : null,
+    stale: {
+      snapshotAgeSec: Math.max(0, Math.round((Date.now() - snap.completedAt) / 1000)),
+      isStale: Date.now() - snap.completedAt > 30_000,
+      fetchStartedAt: new Date(snap.fetchStartedAt).toISOString(),
+      completedAt: new Date(snap.completedAt).toISOString(),
+    },
     recorded: currentRow ? {
       direction: currentRow.direction, probDir: currentRow.probDir,
       recordMinute: currentRow.recordMinute, late: currentRow.late === 1, trade: currentRow.trade === 1,
@@ -3206,11 +3381,15 @@ export async function dispatchWindowAlerts(
         const askPct = (row.askDir * 100).toFixed(1);
         outcome = row.fillStatus === "PARTIAL"
           ? `partial $${row.stake.toFixed(2)} paper fill at ${askPct}¢`
-          : `$5 paper trade at ${askPct}¢`;
+          : `$${row.stake.toFixed(2)} paper trade at ${askPct}¢`;
       } else if (pit && !pit.ok) {
         outcome = "NO TRADE (input after lock)";
       } else if (row.fillStatus === "THIN") {
         outcome = "NO TRADE (thin book)";
+      } else if (row.fillStatus === "UNKNOWN") {
+        outcome = "NO TRADE (order book missing)";
+      } else if (row.fillStatus === "GATE_FAIL") {
+        outcome = "NO TRADE (fill price destroys net edge)";
       } else if (quiet) {
         outcome = "QUIET/WAIT — NO TRADE";
       } else {
@@ -3219,14 +3398,14 @@ export async function dispatchWindowAlerts(
     } else {
       const askRaw = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
       const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
-      const dec = paperDecision(brain.probDir, askDir, brain.quiet);
+      const dec = paperDecision(brain.probDir, askDir, brain.quiet, brain.coverage);
       outcome = brain.quiet.active ? "QUIET/WAIT — NO TRADE" : "NO TRADE";
       if (!brain.quiet.active && dec.trade && askDir != null) {
         const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
-        const plan = planPaperFill(askDir, levels);
-        outcome = !plan.trade ? "NO TRADE (thin book)"
+        const plan = planPaperFill(askDir, levels, 5, brain.probDir);
+        outcome = !plan.trade ? `NO TRADE (${plan.status === "UNKNOWN" ? "order book missing" : plan.status === "GATE_FAIL" ? "fill price destroys net edge" : "thin book"})`
           : plan.status === "PARTIAL" ? `partial $${plan.stake.toFixed(2)} paper fill at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`
-            : `$5 paper trade at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`;
+            : `$${plan.stake.toFixed(2)} paper trade at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`;
       }
     }
     pending.push({
