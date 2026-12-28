@@ -60,11 +60,15 @@ export type AuditPointInTime = {
   checked: number;
   afterLock: number[];
   latestTimestamp: string | null;
+  latestReceivedAt?: string | null;
+  latestSourceAt?: string | null;
 };
 
 export type AuditFactorInput = {
   rank: number;
   timestamp: string;
+  receivedAt?: string | null;
+  sourceAt?: string | null;
   fingerprint: string;
 };
 
@@ -91,6 +95,7 @@ export type AuditRowInput = {
   spot: number | null;
   floorStrike: number;
   brainVersion: string | null;
+  gateVersion?: string | null;
   result: string | null;
   expirationValue: number | null;
   correct: boolean | null;
@@ -123,6 +128,7 @@ export type RecordedCard = {
   quiet: boolean;
   uncappedProbDir: number | null;
   brainVersion: string | null;
+  gateVersion?: string | null;
   result: string | null;
   correct: boolean | null;
   pnl: number | null;
@@ -271,9 +277,14 @@ function inputFailuresOf(r: AuditRowInput): string[] {
   };
   const afterRanks = new Set<number>(receipt.afterLock ?? []);
   for (const input of r.factorInputs ?? []) {
-    if (isAfter(input.timestamp)) afterRanks.add(input.rank);
+    // C1: both the fetch-leg completion (receivedAt) and the source/data
+    // timestamp (sourceAt) must be at or before the cutoff.
+    if (isAfter(input.timestamp) || isAfter(input.receivedAt) || isAfter(input.sourceAt)) {
+      afterRanks.add(input.rank);
+    }
   }
-  if (isAfter(receipt.latestTimestamp) && afterRanks.size === 0) {
+  if ((isAfter(receipt.latestTimestamp) || isAfter(receipt.latestReceivedAt)
+    || isAfter(receipt.latestSourceAt)) && afterRanks.size === 0) {
     f.push("Latest factor input timestamp is after the lock time");
   }
   if (afterRanks.size > 0) {

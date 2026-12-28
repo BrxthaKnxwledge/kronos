@@ -69,7 +69,7 @@ describe("SQLite migrations", () => {
         "locked_at", "entry_cost", "quiet", "uncapped_prob_dir", "brain_version",
         "extreme_json", "settlement_result_raw", "settlement_value",
         "settlement_status", "settlement_ts", "fill_status", "fill_ask_depth", "fill_planned_contracts",
-        "factor_inputs_json", "fetch_ms", "lock_delay_ms", "grace_ms",
+        "factor_inputs_json", "fetch_ms", "lock_delay_ms", "grace_ms", "gate_version", "lock_receipt_source",
       ]));
       expect(await columnNames("push_subscriptions")).toEqual(expect.arrayContaining([
         "minute5", "flip", "quiet", "trade_settled", "feed_health",

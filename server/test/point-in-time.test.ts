@@ -60,12 +60,14 @@ describe("point-in-time input receipt", () => {
       { rank: 1, at: lockMs - 1_000, data: { spot: 50010 } },
       { rank: 2, at: lockMs, data: { spots: [50010, 50011] } },
     ], lockMs);
-    expect(receipt.version).toBe(1);
+    expect(receipt.version).toBe(2);
     expect(receipt.checked).toBe(3);
     expect(receipt.factors.map((f) => f.rank)).toEqual([1, 2, 3]);
     expect(receipt.factors[0]).toEqual({
       rank: 1,
       timestamp: "2026-12-28T00:04:59.000Z",
+      receivedAt: null,
+      sourceAt: null,
       fingerprint: fingerprintInput({ spot: 50010 }),
     });
     expect(receipt.afterLock).toEqual([3]);
@@ -78,12 +80,14 @@ describe("point-in-time input receipt", () => {
     expect(factorInputsOf(JSON.stringify(receipt))).toHaveLength(3);
     const summary = pointInTimeSummaryOf(JSON.stringify(receipt));
     expect(summary).toEqual({
-      version: 1,
+      version: 2,
       lockedAt: "2026-12-28T00:05:00.000Z",
       ok: false,
       checked: 3,
       afterLock: [3],
       latestTimestamp: "2026-12-28T00:05:00.500Z",
+      latestReceivedAt: null,
+      latestSourceAt: null,
     });
     expect(parsePointInTimeReceipt("not json")).toBeNull();
     expect(parsePointInTimeReceipt(null)).toBeNull();
@@ -265,12 +269,14 @@ describe("point-in-time recording and audit", () => {
 
       const history = await callAction(app, "getHistory", { limit: 10 });
       expect(history.rows[0].pointInTime).toEqual({
-        version: 1,
+        version: 2,
         lockedAt: receipt!.lockedAt,
         ok: false,
         checked: 29,
         afterLock: receipt!.afterLock,
         latestTimestamp: futureAt,
+        latestReceivedAt: receipt!.latestReceivedAt,
+        latestSourceAt: futureAt,
       });
       expect(history.rows[0].factorInputs).toHaveLength(29);
       expect(history.summary.allMatch).toBe(false);

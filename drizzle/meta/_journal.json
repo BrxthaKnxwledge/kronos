@@ -127,6 +127,13 @@
       "when": 1798470000000,
       "tag": "0018_push_owner_token_claim_status",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798471000000,
+      "tag": "0019_record_integrity_indexes",
+      "breakpoints": true
     }
   ]
 }

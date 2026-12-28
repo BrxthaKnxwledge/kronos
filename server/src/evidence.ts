@@ -88,6 +88,7 @@ export type EvidenceSummary = {
   factors: FactorScore[];
   totalGraded: number;
   excludedRetired: number;
+  lateExcluded: number;
   calibrationMinSample: number;
   highWeightPct: number;
   note: string;
@@ -96,6 +97,8 @@ export type EvidenceSummary = {
 export type EvidenceRow = {
   ticker: string;
   status: string;
+  recordMinute?: number | null;
+  late?: number | boolean | null;
   direction: string | null;
   probDir: number | null;
   correct: boolean | number | null;
@@ -114,6 +117,12 @@ export type RadarEvidenceRow = {
   marketMidUp: number | null;
 };
 
+// C2: headline calibration/factor evidence is on-time minute-5 only;
+// late rows are counted separately (lateExcluded), never pooled.
+export function isOnTimeEvidenceRow(r: EvidenceRow): boolean {
+  if (r.recordMinute != null && Number.isFinite(r.recordMinute)) return r.recordMinute <= 6.5;
+  return !(r.late === 1 || r.late === true);
+}
 const clamp01 = (n: number) => Math.max(0, Math.min(1, n));
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 const round1 = (n: number) => Math.round(n * 100) / 100;
@@ -135,7 +144,7 @@ function isCorrect(v: boolean | number | null): boolean | null {
 }
 
 export function buildCalibration(rows: EvidenceRow[]): { bands: CalibrationBand[]; totalEligible: number } {
-  const eligible = rows.filter((r) => r.status === "graded" && r.brainVersion !== "extreme-v2"
+  const eligible = rows.filter((r) => r.status === "graded" && isOnTimeEvidenceRow(r) && r.brainVersion !== "extreme-v2"
     && (r.direction === "UP" || r.direction === "DOWN") && r.probDir != null
     && r.probDir >= 50 && r.probDir <= 100 && isCorrect(r.correct) != null);
   return {
@@ -221,7 +230,7 @@ export function buildEdgeConfidence(rows: EvidenceRow[], radarRows: RadarEvidenc
   type Paired = { k: boolean; market: boolean; alwaysUp: boolean; momentum: boolean };
   const paired: Paired[] = [];
   for (const row of rows) {
-    if (row.status !== "graded" || row.brainVersion === "extreme-v2") continue;
+    if (row.status !== "graded" || row.brainVersion === "extreme-v2" || !isOnTimeEvidenceRow(row)) continue;
     if ((row.result !== "UP" && row.result !== "DOWN") || (row.direction !== "UP" && row.direction !== "DOWN")) continue;
     const radar = radarByTicker.get(row.ticker);
     if (!radar || radar.loggedMinute > 6.5) continue;
@@ -321,7 +330,7 @@ function parseFactors(raw: string | null): StoredFactor[] {
 }
 
 export function buildFactorScoreboard(rows: EvidenceRow[]): { factors: FactorScore[]; totalGraded: number } {
-  const graded = rows.filter((r) => r.status === "graded" && r.brainVersion !== "extreme-v2"
+  const graded = rows.filter((r) => r.status === "graded" && isOnTimeEvidenceRow(r) && r.brainVersion !== "extreme-v2"
     && (r.result === "UP" || r.result === "DOWN"));
   type Acc = {
     rank: number; name: string; baseWeight: number | null;
@@ -397,6 +406,7 @@ export function buildEvidence(rows: EvidenceRow[], radarRows: RadarEvidenceRow[]
   const edgeConfidence = buildEdgeConfidence(rows, radarRows);
   const factorBoard = buildFactorScoreboard(rows);
   const excludedRetired = rows.filter((r) => r.status === "graded" && r.brainVersion === "extreme-v2").length;
+  const lateExcluded = rows.filter((r) => r.status === "graded" && !isOnTimeEvidenceRow(r)).length;
   return {
     calibration: calibration.bands,
     headToHead: head,
@@ -404,9 +414,11 @@ export function buildEvidence(rows: EvidenceRow[], radarRows: RadarEvidenceRow[]
     factors: factorBoard.factors,
     totalGraded: factorBoard.totalGraded,
     excludedRetired,
+    lateExcluded,
     calibrationMinSample: CALIBRATION_MIN_SAMPLE,
     highWeightPct: HIGH_WEIGHT_PCT,
     note: [
+      `Headline calibration/factor evidence is on-time minute-5 calls only (record minute ≤ 6.5); ${lateExcluded} late graded call(s) are a separate stratum, excluded here and preserved in history.`,
       "Calibration compares the average stated confidence in each band with the real right/wrong rate; the range is a 95% Wilson interval.",
       `A band needs at least ${CALIBRATION_MIN_SAMPLE} graded calls before it is shown as enough data.`,
       `Factor scoreboard uses stored factors_json from graded 29-factor rows; high weight means weight ≥ ${HIGH_WEIGHT_PCT.toFixed(1)}% at minute-5 lock.`,

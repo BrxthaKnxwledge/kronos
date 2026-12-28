@@ -1,4 +1,5 @@
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { check, index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
 
 export const windows = sqliteTable("windows", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -36,6 +37,16 @@ export const windows = sqliteTable("windows", {
   // Lock grace (migration 0017): the fetch grace used by this row's input
   // check at lock time. Null on old and missed rows; never backfilled.
   graceMs: integer("grace_ms"),
+  // Prospective gate cohort (migration 0018, audit K2): null = pre-K2 rows
+  // graded/audited under the legacy stake convention; new rows carry the
+  // gate version that decided them (net-edge/VWAP/coverage, stake = cost).
+  gateVersion: text("gate_version"),
+  // Lock-receipt provenance (migration 0018, audit H14): 'captured' = locked_at/
+  // entry_cost recorded at lock time; 'legacy-backfilled-or-unknown' = rows
+  // predating receipt capture whose locked_at/entry_cost may have been
+  // backfilled by migration 0011 and are indistinguishable from captured.
+  // History is never rewritten to pretend otherwise.
+  lockReceiptSource: text("lock_receipt_source"),
   factorsJson: text("factors_json"),
   // Point-in-time input receipt (migration 0015): per-factor newest input
   // timestamp and SHA-256 input fingerprint captured at the minute-5 lock.
@@ -70,7 +81,16 @@ export const windows = sqliteTable("windows", {
   pnl: real("pnl"),
   gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
-});
+}, (t) => [
+  index("windows_status_close_time").on(t.status, t.closeTime),
+  index("windows_close_time").on(t.closeTime),
+  index("windows_late_status").on(t.late, t.status),
+  check("windows_status_check", sql`${t.status} IN ('pending','graded','missed','void')`),
+  check("windows_direction_check", sql`${t.direction} IS NULL OR ${t.direction} IN ('UP','DOWN')`),
+  check("windows_prob_dir_check", sql`${t.probDir} IS NULL OR (${t.probDir} >= 0 AND ${t.probDir} <= 100)`),
+  check("windows_stake_check", sql`${t.stake} >= 0`),
+  check("windows_trade_check", sql`${t.trade} IN (0,1)`),
+]);
 
 export const snapshots = sqliteTable("snapshots", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -86,7 +106,7 @@ export const snapshots = sqliteTable("snapshots", {
   bidNear: real("bid_near"),
   bestAsk: real("best_ask"),
   bestBid: real("best_bid"),
-});
+}, (t) => [index("snapshots_taken_at").on(t.takenAt)]);
 
 // Quiet Zone shadow log: one row per window that entered QUIET/WAIT at or
 // after minute 5. Separate from `windows` so the graded record rules and
@@ -123,12 +143,19 @@ export const quietZoneLog = sqliteTable("quiet_zone_log", {
   marketMidUp: real("market_mid_up"),
   spot: real("spot"),
   result: text("result", { enum: ["UP", "DOWN"] }),
+  // Terminal explicit-void marker (migration 0018): set only on a void/
+  // cancelled market status, never on determined-with-no-result.
+  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
   expirationValue: real("expiration_value"),
   correct: integer("correct"),
   wouldPnl: real("would_pnl"),
   gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
-});
+}, (t) => [
+  index("quiet_zone_log_result_close_time").on(t.result, t.closeTime),
+  index("quiet_zone_log_close_time").on(t.closeTime),
+  check("quiet_zone_log_result_check", sql`${t.result} IS NULL OR ${t.result} IN ('UP','DOWN')`),
+]);
 
 // Radar shadow log: one minute-5 reading per window (Flip/Lens/Weather/
 // Scalp/Shadow12), weight 0, Brier-graded vs official settlement. Separate
@@ -156,10 +183,15 @@ export const radarShadowLog = sqliteTable("radar_shadow_log", {
   shadow12Agreeing: integer("shadow12_agreeing"),
   shadow12Available: integer("shadow12_available"),
   result: text("result", { enum: ["UP", "DOWN"] }),
+  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
   expirationValue: real("expiration_value"),
   gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
-});
+}, (t) => [
+  index("radar_shadow_log_result_close_time").on(t.result, t.closeTime),
+  index("radar_shadow_log_close_time").on(t.closeTime),
+  check("radar_shadow_log_result_check", sql`${t.result} IS NULL OR ${t.result} IN ('UP','DOWN')`),
+]);
 
 // Tau_eff lens shadow log: one prospective reading per window+stratum
 // (minute-5 baseline, 120-60s pre-final, final-minute 60-45/45-30/
@@ -185,10 +217,17 @@ export const tauLensLog = sqliteTable("tau_lens_log", {
   marketMidUp: real("market_mid_up"),
   lockedPrintsEst: integer("locked_prints_est"),
   result: text("result", { enum: ["UP", "DOWN"] }),
+  voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
   expirationValue: real("expiration_value"),
   gradedAt: integer("graded_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
-});
+}, (t) => [
+  // Created by migration 0008; declared here so schema and DB no longer drift (H14).
+  uniqueIndex("tau_lens_log_ticker_stratum").on(t.ticker, t.stratum),
+  index("tau_lens_log_result_close_time").on(t.result, t.closeTime),
+  index("tau_lens_log_close_time").on(t.closeTime),
+  check("tau_lens_log_result_check", sql`${t.result} IS NULL OR ${t.result} IN ('UP','DOWN')`),
+]);
 
 // Web Push alerts (migration 0010). Device subscriptions are per browser /
 // Home Screen app; the VAPID key pair is generated once by the Space and
@@ -244,7 +283,7 @@ export const pushAlertLog = sqliteTable("push_alert_log", {
   status: text("status", { enum: ["claimed", "sent", "failed"] }).notNull().default("sent"),
   attempts: integer("attempts").notNull().default(1),
   sentAt: integer("sent_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
-});
+}, (t) => [index("push_alert_log_ticker").on(t.ticker)]);
 
 // Per-feed health (migration 0014): last success/error, failure streak, error
 // rate counters, and the reason dependent factors are weight 0 when missing.
