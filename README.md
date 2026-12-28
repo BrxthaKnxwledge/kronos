@@ -1,6 +1,6 @@
 # Kronos — paper-only BTC 15m (Space slug: kronos)
 Brain = ONLY 29 ranked factors. Available weighted, unavailable weight 0 labeled, renormalize transparently.
 Base weights %: 1:14 2:7 3:7 4:6 5:6 6:8 7:5 8:4 9:3 10:6 11:4 12:4 13:4 14:3.5 15:3.5 16:3.5 17:3 18:2.5 19:2.5 20:2 21:2 22:1.5 23:1.5 24:1.5 25:1 26:1.5 27:1.5 28:1 29:0.5 (base sum 110.5; effective weights renormalized to 100 across available)
-Live 24/29 verified 2026-12-26 ~14:57 ET. Unavailable w0: #8,#11,#22,#24. #15 arms T-60s.
+Public repository: https://github.com/BrxthaKnxwledge/kronos. Published 2026-12-28. Unavailable inputs get weight 0 and are labeled; #15 arms T-60s.
 Exact Kalshi floor_strike, final-60 BRTI avg, tie UP. Minute-5 lock, $5 paper, NO TRADE discipline. No other bot references. The standalone server locks and grades on its own minute-aligned timer, saves a fixed lock receipt for each trade, warns about late or missed locks, and can push one settlement alert with result and P&L. The full History · Audit view has filters, per-window Kalshi settlement proof, and a visible check that the call card values match the recorded row; it loads rows from a separate paged history request, while the 10-second live poll keeps only recent rows and totals.
 Runs as a Space artifact or as a standalone Bun server. See GITHUB-BUILD.md for build and run steps, and DEPLOY.md for Docker with HTTPS and a persistent SQLite disk.

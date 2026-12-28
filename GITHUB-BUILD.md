@@ -1,6 +1,6 @@
 # Building Kronos on GitHub
 
-This is the complete `kronos-latest` source: iOS Home Screen support, Web Push alerts, the test alert button, the full history and audit view, and all earlier fixes.
+This is the complete source for the public `BrxthaKnxwledge/kronos` repository: iOS Home Screen support, Web Push alerts, the test alert button, the full history and audit view, and all earlier fixes.
 
 ## Requirements
 
