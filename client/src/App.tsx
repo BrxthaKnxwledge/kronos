@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { auditRow, recordedCardOf } from "../../server/src/audit";
-import { AuditPanel } from "./AuditPanel";
+/* M21/H15: audit history is below the fold — lazy-load its chunk. */
+const AuditPanel = lazy(() => import("./AuditPanel").then((m) => ({ default: m.AuditPanel })));
 import { downloadHistoryRows, fetchAllHistoryRows } from "./history";
 
 type State = ApiResponse<typeof api, "getState">;
@@ -94,6 +95,62 @@ function useNow(stepMs = 1000) {
   return now;
 }
 
+/* H15: the 1s clock lives only in these small components (and Cockpit /
+   sticky bar), so a tick never re-renders the whole app. */
+function CountdownText({ closeTime }: { closeTime: string }) {
+  const now = useNow();
+  const secs = Math.max(0, Math.floor((new Date(closeTime).getTime() - now) / 1000));
+  return <>{Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}</>;
+}
+function ElapsedMinText({ openTime }: { openTime: string }) {
+  const now = useNow();
+  return <>{Math.max(0, (now - new Date(openTime).getTime()) / 60_000).toFixed(1)}</>;
+}
+function FreshnessLive({ d }: { d: State }) {
+  const now = useNow();
+  return <Freshness d={d} now={now} />;
+}
+function WindowProgress({ openTime, closeTime }: { openTime: string; closeTime: string }) {
+  const now = useNow();
+  const openMs = new Date(openTime).getTime(), closeMs = new Date(closeTime).getTime();
+  const progress = Math.max(0, Math.min(1, (now - openMs) / Math.max(1, closeMs - openMs)));
+  const secsLeft = Math.max(0, Math.floor((closeMs - now) / 1000));
+  return (
+    <div className="mt-3" aria-label={`Window progress ${(progress * 100).toFixed(0)} percent`}>
+      <div className="flex justify-between text-[10px] tracking-[0.18em] text-[var(--dim)]">
+        <span>{etTime(openTime)}</span><span>WINDOW</span><span>{etTime(closeTime)}</span>
+      </div>
+      <div className="relative h-2 mt-1 rounded bg-[var(--surface)] border border-[var(--border)]" aria-hidden>
+        <div className="absolute inset-y-0 left-0 rounded" style={{
+          width: `${progress * 100}%`,
+          background: "linear-gradient(90deg, var(--crimson), var(--accent))",
+          boxShadow: "0 0 10px rgba(193,39,45,.7)",
+        }} />
+        <div className="absolute inset-y-0 w-px bg-[var(--accent)]" style={{ left: `${(5 / 15) * 100}%` }} title="Minute 5" />
+      </div>
+      <p className="text-[10px] text-[var(--dim)] mt-1">gold tick = minute-5 lock · closes in {Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")}</p>
+    </div>
+  );
+}
+/* Live status line under SIGNAL: owns its clock so stale/elapsed tick
+   without re-rendering the app. */
+function SignalStatusLine({ fetchedAt, pollError, openTime, closeTime }: {
+  fetchedAt: string; pollError: boolean; openTime: string; closeTime: string;
+}) {
+  const now = useNow();
+  const stale = isStaleData(fetchedAt, now, pollError);
+  const elapsedMin = (now - new Date(openTime).getTime()) / 60_000;
+  const secsLeft = Math.max(0, Math.floor((new Date(closeTime).getTime() - now) / 1000));
+  return (
+    <p className="text-xs mt-3 text-[var(--dim)]">
+      {stale ? "⚠ STALE / WAIT — last reading shown, not a live call"
+        : elapsedMin < 5 ? `Live preview — official call locks at minute 5 (${(5 - elapsedMin).toFixed(1)}m)`
+        : secsLeft <= 0 ? "Window closed — awaiting the next window"
+        : "Recording the minute-5 call…"}
+    </p>
+  );
+}
+
 function Panel({ title, right, children, className = "", id }: {
   title: string; right?: React.ReactNode; children: React.ReactNode; className?: string; id?: string;
 }) {
@@ -153,7 +210,7 @@ function Gauge({ probDir, flipRisk, direction }: { probDir: number | null; flipR
   );
 }
 
-function FactorRow({ f }: { f: Factor }) {
+const FactorRow = memo(function FactorRow({ f }: { f: Factor }) {
   const unavailable = f.score == null;
   const pct = f.score == null ? 0 : Math.abs(f.score) * 50;
   const color = f.score == null ? "var(--dim)" : f.score >= 0 ? "var(--up)" : "var(--down)";
@@ -185,9 +242,9 @@ function FactorRow({ f }: { f: Factor }) {
       </p>
     </div>
   );
-}
+});
 
-function LedgerRowView({ r }: { r: LedgerRow }) {
+const LedgerRowView = memo(function LedgerRowView({ r }: { r: LedgerRow }) {
   const dirColor = r.direction === "UP" ? "var(--up)" : r.direction === "DOWN" ? "var(--down)" : "var(--dim)";
   return (
     <div className="py-2.5 border-b border-[var(--border)]">
@@ -239,7 +296,7 @@ function LedgerRowView({ r }: { r: LedgerRow }) {
       <LockReceiptLine receipt={r.lockReceipt} className="mt-0.5" />
     </div>
   );
-}
+});
 
 function ShadowBadge() {
   return <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--dim)]">SHADOW · WEIGHT 0</span>;
@@ -514,7 +571,7 @@ const ALERT_OPTIONS: { key: keyof PushPrefs; label: string; hint: string }[] = [
   { key: "feedHealth", label: "Stale feed warning", hint: "When a critical feed has no good reading for 10+ minutes." },
 ];
 
-function AlertsCard({ ticker }: { ticker: string | null }) {
+function AlertsCard({ ticker, refreshSignal }: { ticker: string | null; refreshSignal?: string }) {
   const [env] = useState<PushEnv>(() => (typeof navigator === "undefined" ? "unsupported" : pushEnvironment()));
   const [permission, setPermission] = useState<NotificationPermission>(() =>
     typeof Notification === "undefined" ? "default" : Notification.permission);
@@ -522,6 +579,8 @@ function AlertsCard({ ticker }: { ticker: string | null }) {
   const [active, setActive] = useState(false);
   const [prefs, setPrefs] = useState<PushPrefs>(PUSH_DEFAULT_PREFS);
   const [deliveryStatus, setDeliveryStatus] = useState<PushStatus | null>(null);
+  const [statusAsOf, setStatusAsOf] = useState<string | null>(null);
+  useEffect(() => { if (deliveryStatus) setStatusAsOf(new Date().toISOString()); }, [deliveryStatus]);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -578,6 +637,33 @@ function AlertsCard({ ticker }: { ticker: string | null }) {
     })();
     return () => { cancelled = true; };
   }, [env]);
+
+  /* H20: delivery status refreshes when the app poll sees a new window or
+     grading (refreshSignal), not only on mount. */
+  const firstSignal = useRef(true);
+  useEffect(() => {
+    if (firstSignal.current) { firstSignal.current = false; return; }
+    const endpoint = endpointRef.current;
+    const cfg = cfgRef.current;
+    if (!endpoint || !cfg || !active) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const reg = regRef.current ?? await navigator.serviceWorker.getRegistration(cfg.scope);
+        const sub = reg ? await reg.pushManager.getSubscription() : null;
+        if (!sub || cancelled) return;
+        const keys = pushKeysOf(sub);
+        if (!keys.p256dh || !keys.auth) return;
+        const res = await api.subscribePush({
+          endpoint: sub.endpoint, p256dh: keys.p256dh, auth: keys.auth,
+          openUrl: cfg.openUrl, iconUrl: cfg.iconUrl,
+        });
+        if (!cancelled && res.ok) { setPrefs(res.prefs); setDeliveryStatus(res.status ?? null); }
+      } catch { /* keep last status; as-of label shows its age */ }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal]);
 
   const enable = async () => {
     setError(null); setNote(null);
@@ -792,7 +878,7 @@ function AlertsCard({ ticker }: { ticker: string | null }) {
                 ))}
               </div>
               <div className="mt-3 rounded border border-[var(--border)] px-3 py-2.5" aria-label="Push delivery status">
-                <p className="text-[10px] tracking-[0.16em] text-[var(--dim)] font-bold">DELIVERY STATUS</p>
+                <p className="text-[10px] tracking-[0.16em] text-[var(--dim)] font-bold">DELIVERY STATUS{statusAsOf ? ` · AS OF ${new Date(statusAsOf).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: "2-digit" })} ET` : ""}</p>
                 {deliveryStatus?.lastDelivery ? (
                   <p className="text-xs mt-1 leading-snug">
                     Last send: <strong style={{ color: deliveryStatus.lastDelivery.ok ? "var(--up)" : "var(--down)" }}>{deliveryStatus.lastDelivery.ok ? "accepted" : "failed"}</strong>
@@ -880,7 +966,7 @@ function AlertsCard({ ticker }: { ticker: string | null }) {
   );
 }
 
-function EvidencePanel({ d }: { d: State }) {
+const EvidencePanel = memo(function EvidencePanel({ d }: { d: State }) {
   const ev = d.evidence;
   const ec = ev.edgeConfidence;
   const fh = d.feedHealth;
@@ -1024,7 +1110,7 @@ function EvidencePanel({ d }: { d: State }) {
       </div>
     </section>
   );
-}
+});
 
 /* ---- Menu sheet (Prophet-style, red/gold) ---- */
 const MENU_ITEMS = [
@@ -1084,7 +1170,7 @@ function MenuSheet({ open, selected, onClose, onSelect }: {
   );
 }
 
-function QuietPanel({ d }: { d: State }) {
+const QuietPanel = memo(function QuietPanel({ d }: { d: State }) {
   const brain = d.brain;
   const q = brain?.quiet;
   const log = d.quietLog;
@@ -1138,9 +1224,9 @@ function QuietPanel({ d }: { d: State }) {
       </div>
     </Panel>
   );
-}
+});
 
-function FlipPanel({ radar }: { radar: Radar }) {
+const FlipPanel = memo(function FlipPanel({ radar }: { radar: Radar }) {
   const f = radar.flip;
   const color = f.level === "Severe" ? "var(--down)" : f.level === "High" ? "var(--accent)" : "var(--up)";
   return (
@@ -1166,9 +1252,9 @@ function FlipPanel({ radar }: { radar: Radar }) {
       <Note>Shadow only, weight 0 — never moves the call. Leader = 29-factor brain read.</Note>
     </Panel>
   );
-}
+});
 
-function LensPanel({ radar }: { radar: Radar }) {
+const LensPanel = memo(function LensPanel({ radar }: { radar: Radar }) {
   const l = radar.lens;
   return (
     <Panel title="⧗ SETTLEMENT LENS" right={<ShadowBadge />}>
@@ -1204,9 +1290,9 @@ function LensPanel({ radar }: { radar: Radar }) {
       )}
     </Panel>
   );
-}
+});
 
-function WeatherPanel({ radar }: { radar: Radar }) {
+const WeatherPanel = memo(function WeatherPanel({ radar }: { radar: Radar }) {
   const w = radar.weather;
   return (
     <Panel title="⧗ WEATHER ENSEMBLE" right={<ShadowBadge />}>
@@ -1241,9 +1327,9 @@ function WeatherPanel({ radar }: { radar: Radar }) {
       <Note>Warning {w.warning.level}: {w.warning.note} {w.value.note}</Note>
     </Panel>
   );
-}
+});
 
-function ScalpPanel({ radar }: { radar: Radar }) {
+const ScalpPanel = memo(function ScalpPanel({ radar }: { radar: Radar }) {
   const sc = radar.scalp;
   const color = sc.state === "OPEN" ? "var(--up)" : sc.state === "WATCH" ? "var(--accent)" : "var(--dim)";
   return (
@@ -1269,9 +1355,9 @@ function ScalpPanel({ radar }: { radar: Radar }) {
       <Note>{sc.timeStopNote} Separate paper shadow — never the $5 book, never an order.</Note>
     </Panel>
   );
-}
+});
 
-function Shadow12Panel({ radar }: { radar: Radar }) {
+const Shadow12Panel = memo(function Shadow12Panel({ radar }: { radar: Radar }) {
   const sh = radar.shadow12;
   return (
     <Panel title="⧗ SHADOW12" right={<ShadowBadge />}>
@@ -1292,7 +1378,7 @@ function Shadow12Panel({ radar }: { radar: Radar }) {
       <Note>Agreement board over inputs the 29 factors already use — Shadow12 and the whole radar suite stay weight 0; the call comes from the 29 factors alone.</Note>
     </Panel>
   );
-}
+});
 
 /* ---- UI upgrade layer (display only — never feeds the brain) ---- */
 type KronosTheme = "olympus" | "ember" | "obsidian";
@@ -1340,14 +1426,17 @@ function Freshness({ d, now }: { d: State; now: number }) {
 }
 
 /* First-screen decision cockpit: the whole call at a glance. */
-function Cockpit({ d, card, now, secsLeft, elapsedMin, lockedTrade, currentRow, stale }: {
+const Cockpit = memo(function Cockpit({ d, card, lockedTrade, currentRow, pollError }: {
   d: State; card: CardView;
-  now: number; secsLeft: number; elapsedMin: number;
-  lockedTrade: LedgerRow | null; currentRow: LedgerRow | null; stale: boolean;
+  lockedTrade: LedgerRow | null; currentRow: LedgerRow | null; pollError: boolean;
 }) {
+  const now = useNow();
   const brain = d.brain;
   const win = d.window;
   if (!brain || !win) return null;
+  const secsLeft = Math.max(0, Math.floor((new Date(win.closeTime).getTime() - now) / 1000));
+  const elapsedMin = (now - new Date(win.openTime).getTime()) / 60_000;
+  const stale = isStaleData(d.fetchedAt, now, pollError);
   const dir = card.direction;
   const probDir = card.probDir;
   const probUp = card.probUp ?? (probDir == null ? null : dir === "UP" ? probDir : dir === "DOWN" ? Math.round((100 - probDir) * 10) / 10 : null);
@@ -1431,11 +1520,11 @@ function Cockpit({ d, card, now, secsLeft, elapsedMin, lockedTrade, currentRow, 
       </div>
     </section>
   );
-}
+});
 
 /* Chart with toggleable overlays: target, Quiet band, Lens forecast,
    Weather cone (shadow). 1m Coinbase closes already fetched for the brain. */
-function ChartPanel({ d, quietUsd }: { d: State; quietUsd: number }) {
+const ChartPanel = memo(function ChartPanel({ d, quietUsd }: { d: State; quietUsd: number }) {
   const [show, setShow] = useState({ target: true, quiet: true, lens: true, cone: true });
   const win = d.window;
   const pts = d.chart;
@@ -1531,10 +1620,10 @@ function ChartPanel({ d, quietUsd }: { d: State; quietUsd: number }) {
       <Note>Coinbase 1m closes (the series the 29 factors read) vs exact floor strike. Quiet band follows your $ slider; Lens final-average and Weather p10–p90 cone are shadow overlays, weight 0.</Note>
     </Panel>
   );
-}
+});
 
 /* Factor heatmap: all 29 at a glance, tap for detail. */
-function FactorHeatmap({ factors }: { factors: Factor[] }) {
+const FactorHeatmap = memo(function FactorHeatmap({ factors }: { factors: Factor[] }) {
   const [selected, setSelected] = useState<number | null>(null);
   const sel = factors.find((f) => f.rank === selected) ?? null;
   return (
@@ -1586,10 +1675,10 @@ function FactorHeatmap({ factors }: { factors: Factor[] }) {
       )}
     </div>
   );
-}
+});
 
 /* Radar summary cards — tap to jump to the full shadow panel. */
-function RadarCards({ radar }: { radar: Radar }) {
+const RadarCards = memo(function RadarCards({ radar }: { radar: Radar }) {
   const cards: { id: string; label: string; value: string; sub: string; color: string; badge: string }[] = [
     { id: "kronos-radar-flip", label: "FLIP RADAR", value: `${radar.flip.flipSettlePct.toFixed(1)}%`, sub: `${radar.flip.level} · flip ${radar.flip.flipSide}`, color: radar.flip.level === "Severe" ? "var(--down)" : radar.flip.level === "High" ? "var(--accent)" : "var(--up)", badge: "SHADOW · W0 ↓" },
     { id: "kronos-radar-lens", label: "SETTLEMENT LENS", value: `${radar.lens.confPct.toFixed(1)}%`, sub: `${radar.lens.side === "UP" ? "▲" : "▼"} ${radar.lens.side} · avg ${money(radar.lens.forecastAvg)}`, color: radar.lens.side === "UP" ? "var(--up)" : "var(--down)", badge: "SHADOW · W0 ↓" },
@@ -1611,21 +1700,23 @@ function RadarCards({ radar }: { radar: Radar }) {
       ))}
     </div>
   );
-}
+});
 
 /* Record sparkline: cumulative $5 book P&L from the real graded ledger. */
-function RecordSparkline({ ledger, totalPnl, gradedTotal }: { ledger: LedgerRow[]; totalPnl: number; gradedTotal: number }) {
-  const graded = [...ledger].filter((r) => r.status === "graded").reverse();
+const RecordSparkline = memo(function RecordSparkline({ ledger, totalPnl, gradedTotal }: { ledger: LedgerRow[]; totalPnl: number; gradedTotal: number }) {
+  const graded = useMemo(() => [...ledger].filter((r) => r.status === "graded").reverse(), [ledger]);
+  // The live poll carries recent rows only; start the line at the P&L before them
+  // so the last point still equals the full $5 book total.
+  const points = useMemo(() => {
+    let cum = totalPnl - graded.reduce((sum, r) => sum + (r.pnl ?? 0), 0);
+    return graded.map((r) => { cum += r.pnl ?? 0; return cum; });
+  }, [graded, totalPnl]);
   if (gradedTotal === 0) {
     return <Note>No graded windows yet — the sparkline draws itself from the real record as windows settle. Nothing backfilled.</Note>;
   }
   if (graded.length === 0) {
     return <Note>Recent live rows have no graded windows. The full record keeps earlier graded windows — open History &amp; Audit.</Note>;
   }
-  // The live poll carries recent rows only; start the line at the P&L before them
-  // so the last point still equals the full $5 book total.
-  let cum = totalPnl - graded.reduce((sum, r) => sum + (r.pnl ?? 0), 0);
-  const points = graded.map((r) => { cum += r.pnl ?? 0; return cum; });
   const W = 320, H = 84, pad = 8;
   const lo = Math.min(0, ...points), hi = Math.max(0, ...points);
   const span = Math.max(hi - lo, 1);
@@ -1665,7 +1756,7 @@ function RecordSparkline({ ledger, totalPnl, gradedTotal }: { ledger: LedgerRow[
       </div>
     </div>
   );
-}
+});
 
 /* ---- Accessibility settings: high contrast + larger text, persisted ---- */
 type A11yPref = { contrast: boolean; largeText: boolean };
@@ -1699,9 +1790,44 @@ function useOnline(onReconnect: () => void) {
   return online;
 }
 
+/* Sticky call bar: owns the 1s clock (countdown + freshness age). */
+const StickyCallBar = memo(function StickyCallBar({ card, win, fetchedAt, pollError }: {
+  card: CardView | null; win: State["window"]; fetchedAt: string | null; pollError: boolean;
+}) {
+  const now = useNow();
+  const secsLeft = win ? Math.max(0, Math.floor((new Date(win.closeTime).getTime() - now) / 1000)) : 0;
+  const elapsedMin = win ? (now - new Date(win.openTime).getTime()) / 60_000 : 0;
+  const stale = isStaleData(fetchedAt, now, pollError);
+  const dirColor = card?.direction === "UP" ? "var(--up)" : card?.direction === "DOWN" ? "var(--down)" : "var(--dim)";
+  return (
+    <button type="button"
+      aria-label={card ? `Current ${card.locked ? "recorded" : stale ? "stale, wait" : "live"} call ${card.direction ?? "unavailable"} ${card.probDir == null ? "probability unavailable" : `${card.probDir.toFixed(1)} percent`}, ${complementLabel} ${card.flipRisk == null ? "unavailable" : `${card.flipRisk.toFixed(1)} percent`}, ${stale && !card.locked ? "stale data, no live trade" : card.trade ? `${card.locked ? "locked " : ""}five dollar paper trade, ${card.contracts?.toFixed(2) ?? "—"} contracts, fee ${card.fee != null ? `$${card.fee.toFixed(2)}` : "—"}, entry cost ${card.cost != null ? `$${card.cost.toFixed(2)}` : "—"}, ${fmtPnl(card.pnl)}` : "no trade"}, closes in ${Math.floor(secsLeft / 60)} minutes ${secsLeft % 60} seconds. Jump to call.` : "Call unavailable right now. Jump to top."}
+      onClick={() => document.getElementById("kronos-call")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+      className="w-full min-h-12 flex items-center justify-center gap-x-3 gap-y-0.5 flex-wrap px-3 py-2 text-sm font-bold border-b border-[var(--border)]">
+      {card && win ? (
+        <>
+          <span style={{ color: dirColor }}>{card.direction === "UP" ? "▲ UP" : card.direction === "DOWN" ? "▼ DOWN" : "—"} {pct1(card.probDir)}</span>
+          <span>complement {pct1(card.flipRisk)}</span>
+          <span style={{ color: stale && !card.locked ? "var(--down)" : card.trade ? "var(--up)" : "var(--accent)" }}>{stale && !card.locked ? "⚠ STALE / WAIT" : card.trade ? card.locked ? "✓ $5 PAPER · LOCKED" : "✓ $5 PAPER · SERVER" : "✕ NO TRADE"}</span>
+          <span className="text-[var(--dim)]">⏱ {Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")} left</span>
+          <span style={{ color: card.quiet ? "var(--down)" : "var(--accent)" }}>
+            {stale && !card.locked ? "⚠ STALE" : card.quiet ? (card.locked ? "⧗ QUIET/WAIT · LOCKED" : "⧗ QUIET/WAIT") : card.locked ? "⧗ LOCKED" : elapsedMin < 5 ? "◐ PREVIEW · locks min 5" : secsLeft <= 0 ? "◐ CLOSED" : "◐ RECORDING"}
+          </span>
+          <span className="text-[var(--dim)] font-semibold">
+            {(() => { const raw = (now - new Date(fetchedAt ?? now).getTime()) / 1000; if (pollError) return "⚠ POLL ERROR"; if (raw < -30) return "⚠ CLOCK SKEW"; const age = Math.max(0, raw); return age <= 20 ? `● LIVE ${age.toFixed(0)}s` : age <= 45 ? `◐ AGING ${age.toFixed(0)}s` : `⚠ STALE ${age.toFixed(0)}s`; })()}
+          </span>
+        </>
+      ) : (
+        <span style={{ color: "var(--down)" }}>⚠ Call unavailable — live feeds unreachable, retrying automatically</span>
+      )}
+    </button>
+  );
+});
+
 export function App() {
   const queryClient = useQueryClient();
-  const now = useNow();
+  /* H15: no root 1s clock — ticking lives in Cockpit/sticky/small clock
+     components. Poll renders (10s) refresh everything else. */
   const [quietPref, setQuietPrefState] = useState<QuietPref>(loadQuietPref);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuSelected, setMenuSelected] = useState<MenuId>("call");
@@ -1721,10 +1847,10 @@ export function App() {
   const [pull, setPull] = useState(0);
   const pullStart = useRef<number | null>(null);
   const [quietCounters, setQuietCounters] = useState({ calls: 0, observing: 0 });
-  const setQuietPref = (p: QuietPref) => {
+  const setQuietPref = useCallback((p: QuietPref) => {
     setQuietPrefState(p);
     try { localStorage.setItem(QUIET_PREF_KEY, JSON.stringify(p)); } catch { /* preference stays for this session */ }
-  };
+  }, []);
   const selectSection = (id: MenuId) => {
     setMenuSelected(id);
     setMenuOpen(false);
@@ -1747,12 +1873,7 @@ export function App() {
   const d = state.data;
   const brain = d?.brain;
   const win = d?.window;
-  const closeMs = win ? new Date(win.closeTime).getTime() : 0;
-  const openMs = win ? new Date(win.openTime).getTime() : 0;
-  const secsLeft = Math.max(0, Math.floor((closeMs - now) / 1000));
-  const elapsedMin = win ? (now - openMs) / 60_000 : 0;
-  const progress = Math.max(0, Math.min(1, elapsedMin / 15));
-  const eff = d ? effectiveQuiet(d, quietPref) : null;
+  const eff = useMemo(() => (d ? effectiveQuiet(d, quietPref) : null), [d, quietPref]);
   const effDecision = eff?.decision ?? d?.decision ?? null;
   const ledger = d?.ledger ?? [];
   const ledgerTotal = d?.ledgerTotal ?? ledger.length;
@@ -1760,7 +1881,7 @@ export function App() {
   const recordedRow = currentRow && currentRow.status !== "missed" && currentRow.status !== "void" ? currentRow : null;
   // The call card reads live state before lock, then only the recorded row.
   // This is the single source for the cockpit and SIGNAL panel values.
-  const card: CardView | null = recordedRow
+  const card: CardView | null = useMemo(() => recordedRow
     ? recordedCardOf(recordedRow)
     : brain && win
       ? {
@@ -1787,9 +1908,11 @@ export function App() {
           correct: null,
           pnl: null,
         }
-      : null;
+      : null, [recordedRow, brain, win, eff, effDecision, d?.spot]);
   const dirColor = card?.direction === "UP" ? "var(--up)" : card?.direction === "DOWN" ? "var(--down)" : "var(--dim)";
-  const stale = d ? isStaleData(d.fetchedAt, now, state.isError) : state.isError;
+  /* Stale as of this render (poll/error); ticking stale lives in Cockpit,
+     sticky bar, and SignalStatusLine. */
+  const stale = d ? isStaleData(d.fetchedAt, Date.now(), state.isError) : state.isError;
   const lockedTrade = recordedRow?.trade ? recordedRow : null;
   const visibleLedger = ledger.slice(0, 12);
   // Real per-window counters, counted on this device from live state
@@ -1894,28 +2017,7 @@ export function App() {
         {/* Bottom menu bar — always reachable, opens upward */}
         <div className="fixed bottom-0 inset-x-0 z-40 pb-safe border-t border-[var(--accent)]"
           style={{ background: "color-mix(in srgb, var(--bg) 92%, transparent)", backdropFilter: "blur(10px)", boxShadow: "0 -8px 28px rgba(0,0,0,.55), 0 -1px 0 rgba(212,169,78,.25)" }}>
-          {/* Sticky call bar — always visible above the bottom menu, never overlapping it */}
-          <button type="button"
-            aria-label={card ? `Current ${card.locked ? "recorded" : stale ? "stale, wait" : "live"} call ${card.direction ?? "unavailable"} ${card.probDir == null ? "probability unavailable" : `${card.probDir.toFixed(1)} percent`}, ${complementLabel} ${card.flipRisk == null ? "unavailable" : `${card.flipRisk.toFixed(1)} percent`}, ${stale && !card.locked ? "stale data, no live trade" : card.trade ? `${card.locked ? "locked " : ""}five dollar paper trade, ${card.contracts?.toFixed(2) ?? "—"} contracts, fee ${card.fee != null ? `$${card.fee.toFixed(2)}` : "—"}, entry cost ${card.cost != null ? `$${card.cost.toFixed(2)}` : "—"}, ${fmtPnl(card.pnl)}` : "no trade"}, closes in ${Math.floor(secsLeft / 60)} minutes ${secsLeft % 60} seconds. Jump to call.` : "Call unavailable right now. Jump to top."}
-            onClick={() => document.getElementById("kronos-call")?.scrollIntoView({ behavior: "smooth", block: "start" })}
-            className="w-full min-h-12 flex items-center justify-center gap-x-3 gap-y-0.5 flex-wrap px-3 py-2 text-sm font-bold border-b border-[var(--border)]">
-            {card && win ? (
-              <>
-                <span style={{ color: dirColor }}>{card.direction === "UP" ? "▲ UP" : card.direction === "DOWN" ? "▼ DOWN" : "—"} {pct1(card.probDir)}</span>
-                <span>complement {pct1(card.flipRisk)}</span>
-                <span style={{ color: stale && !card.locked ? "var(--down)" : card.trade ? "var(--up)" : "var(--accent)" }}>{stale && !card.locked ? "⚠ STALE / WAIT" : card.trade ? card.locked ? "✓ $5 PAPER · LOCKED" : "✓ $5 PAPER · SERVER" : "✕ NO TRADE"}</span>
-                <span className="text-[var(--dim)]">⏱ {Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")} left</span>
-                <span style={{ color: card.quiet ? "var(--down)" : "var(--accent)" }}>
-                  {stale && !card.locked ? "⚠ STALE" : card.quiet ? (card.locked ? "⧗ QUIET/WAIT · LOCKED" : "⧗ QUIET/WAIT") : card.locked ? "⧗ LOCKED" : elapsedMin < 5 ? "◐ PREVIEW · locks min 5" : secsLeft <= 0 ? "◐ CLOSED" : "◐ RECORDING"}
-                </span>
-                <span className="text-[var(--dim)] font-semibold">
-                  {(() => { const raw = (now - new Date(d?.fetchedAt ?? now).getTime()) / 1000; if (state.isError) return "⚠ POLL ERROR"; if (raw < -30) return "⚠ CLOCK SKEW"; const age = Math.max(0, raw); return age <= 20 ? `● LIVE ${age.toFixed(0)}s` : age <= 45 ? `◐ AGING ${age.toFixed(0)}s` : `⚠ STALE ${age.toFixed(0)}s`; })()}
-                </span>
-              </>
-            ) : (
-              <span style={{ color: "var(--down)" }}>⚠ Call unavailable — live feeds unreachable, retrying automatically</span>
-            )}
-          </button>
+          <StickyCallBar card={card} win={win ?? null} fetchedAt={d?.fetchedAt ?? null} pollError={state.isError} />
         <nav aria-label="Kronos sections">
           <div className="max-w-md mx-auto px-3 py-2.5">
             <button type="button" aria-label="Open menu" aria-haspopup="dialog" aria-expanded={menuOpen}
@@ -1976,7 +2078,7 @@ export function App() {
           // Honest banner: navigator offline alone never claims feeds are
           // unreachable while fresh readings are still arriving. Show it
           // only when refreshes are actually failing or the reading is stale.
-          const ageSec = d ? (now - new Date(d.fetchedAt).getTime()) / 1000 : Infinity;
+          const ageSec = d ? (Date.now() - new Date(d.fetchedAt).getTime()) / 1000 : Infinity;
           const feedsFailing = state.isError || (d != null && !brain) || ageSec > 45;
           return (!state.isPending && feedsFailing && (!online || state.isError || (d != null && !brain) || ageSec > 45));
         })() && (
@@ -2014,7 +2116,7 @@ export function App() {
             <div className="flex items-center justify-between gap-2 flex-wrap mt-1 mb-3">
               <p className="text-sm">
                 {win ? <>{etTime(win.openTime)}–{etTime(win.closeTime)} ET window</> : "No open window"}
-                {win && <span className="text-[var(--dim)]"> · closes in <span className="text-[var(--text)] font-semibold">{Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")}</span> · minute {Math.max(0, elapsedMin).toFixed(1)}</span>}
+                {win && <span className="text-[var(--dim)]"> · closes in <span className="text-[var(--text)] font-semibold"><CountdownText closeTime={win.closeTime} /></span> · minute <ElapsedMinText openTime={win.openTime} /></span>}
               </p>
               <div className="flex items-center gap-3">
                 <p className="text-xs text-[var(--dim)]">
@@ -2034,7 +2136,7 @@ export function App() {
               spot: null, floorStrike: win?.floorStrike ?? 0, trade: false, contracts: null, fee: null, cost: null,
               quiet: false, uncappedProbDir: null, buyersPct: null, sellersPct: null, brainVersion: null,
               result: null, correct: null, pnl: null,
-            }} now={now} secsLeft={secsLeft} elapsedMin={elapsedMin} lockedTrade={lockedTrade} currentRow={recordedRow} stale={stale} />
+            }} lockedTrade={lockedTrade} currentRow={recordedRow} pollError={state.isError} />
 
             {brain && win && card ? (
               <div id="kronos-call" className="grid gap-3 md:grid-cols-2" style={{ scrollMarginTop: 16 }}>
@@ -2076,9 +2178,7 @@ export function App() {
                         {card.trade ? " · $5 paper" : " · NO TRADE"}
                       </p>
                     ) : (
-                      <p className="text-xs mt-3 text-[var(--dim)]">
-                        {stale ? "⚠ STALE / WAIT — last reading shown, not a live call" : elapsedMin < 5 ? `Live preview — official call locks at minute 5 (${(5 - elapsedMin).toFixed(1)}m)` : secsLeft <= 0 ? "Window closed — awaiting the next window" : "Recording the minute-5 call…"}
-                      </p>
+                      <SignalStatusLine fetchedAt={d.fetchedAt} pollError={state.isError} openTime={win.openTime} closeTime={win.closeTime} />
                     )}
                   </div>
                   {lockedTrade ? (
@@ -2142,7 +2242,7 @@ export function App() {
                 </Panel>
 
                 {/* LIVE TELEMETRY */}
-                <Panel title="LIVE TELEMETRY" right={<span className="text-xs text-[var(--dim)]">minute {Math.max(0, elapsedMin).toFixed(1)} / 15</span>}>
+                <Panel title="LIVE TELEMETRY" right={<span className="text-xs text-[var(--dim)]">minute <ElapsedMinText openTime={win.openTime} /> / 15</span>}>
                   <div className="grid grid-cols-2 gap-2 mt-2">
                     <Tile label="TARGET (FLOOR STRIKE)" value={money(card.floorStrike)} />
                     <Tile label="SPOT (CONSTITUENT MEDIAN)" value={money(card.spot)} />
@@ -2157,24 +2257,11 @@ export function App() {
                       Call, target, spot, ask, and P&amp;L are the recorded row values. YES/NO ask and bid remain live book quotes.
                     </p>
                   )}
-                  <div className="mt-3" aria-label={`Window progress ${(progress * 100).toFixed(0)} percent`}>
-                    <div className="flex justify-between text-[10px] tracking-[0.18em] text-[var(--dim)]">
-                      <span>{etTime(win.openTime)}</span><span>WINDOW</span><span>{etTime(win.closeTime)}</span>
-                    </div>
-                    <div className="relative h-2 mt-1 rounded bg-[var(--surface)] border border-[var(--border)]" aria-hidden>
-                      <div className="absolute inset-y-0 left-0 rounded" style={{
-                        width: `${progress * 100}%`,
-                        background: "linear-gradient(90deg, var(--crimson), var(--accent))",
-                        boxShadow: "0 0 10px rgba(193,39,45,.7)",
-                      }} />
-                      <div className="absolute inset-y-0 w-px bg-[var(--accent)]" style={{ left: `${(5 / 15) * 100}%` }} title="Minute 5" />
-                    </div>
-                    <p className="text-[10px] text-[var(--dim)] mt-1">gold tick = minute-5 lock · closes in {Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")}</p>
-                  </div>
+                  <WindowProgress openTime={win.openTime} closeTime={win.closeTime} />
                   <p className="text-xs text-[var(--dim)] mt-2 text-center">
                     {d.spots.map((s) => `${s.name} ${money(s.price)}`).join(" · ")}
                   </p>
-                  <p className="text-xs mt-1.5 text-center"><Freshness d={d} now={now} /></p>
+                  <p className="text-xs mt-1.5 text-center"><FreshnessLive d={d} /></p>
                 </Panel>
 
                 {/* ORDER FLOW */}
@@ -2215,7 +2302,7 @@ export function App() {
 
             {/* DEEP THINK QUIET ZONE CARD + DETAIL + RADAR (all radar shadow weight 0) */}
             <QuietZoneCard d={d} pref={quietPref} setPref={setQuietPref} eff={eff} counters={quietCounters} />
-            <AlertsCard ticker={win?.ticker ?? null} />
+            <AlertsCard ticker={win?.ticker ?? null} refreshSignal={`${win?.ticker ?? ""}|${ledgerTotal}|${d.record.right + d.record.wrong}`} />
             <QuietPanel d={d} />
             {d.radar ? (
               <>
@@ -2308,7 +2395,9 @@ export function App() {
             </div>
 
             {/* FULL HISTORY + AUDIT: filters, per-window settlement proof, card ↔ row check */}
-            <AuditPanel />
+            <Suspense fallback={<div className="panel p-4 mt-3 text-sm text-[var(--dim)]">Loading history &amp; audit…</div>}>
+              <AuditPanel refreshSignal={`${ledgerTotal}|${d.record.right}|${d.record.wrong}|${d.record.pending}`} />
+            </Suspense>
 
             {/* FEED HEALTH + CALIBRATION + FACTOR SCOREBOARD */}
             <EvidencePanel d={d} />

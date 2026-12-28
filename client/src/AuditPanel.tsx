@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { auditRow, isProofCaptured, proofSourceLabel, rowGraceMs, rowOverGraceMs, type AuditRowSummary } from "../../server/src/audit";
 import {
@@ -188,7 +188,8 @@ function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
   );
 }
 
-function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary; expanded: boolean; onToggle: () => void }) {
+const AuditRowCard = memo(function AuditRowCard({ r, expanded, onToggle }: { r: Row; expanded: boolean; onToggle: (ticker: string) => void }) {
+  const a = useMemo(() => auditRow(r), [r]);
   const resultColor = r.result === "UP" ? "var(--up)" : r.result === "DOWN" ? "var(--down)" : "var(--dim)";
   const checkText = r.status === "void"
     ? "void — excluded from checks"
@@ -206,7 +207,7 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
 
   return (
     <article className="border-b border-[var(--border)]" aria-label={`Audit window ${r.ticker}`}>
-      <button type="button" onClick={onToggle} aria-expanded={expanded} className="w-full text-left py-3 min-h-12">
+      <button type="button" onClick={() => onToggle(r.ticker)} aria-expanded={expanded} className="w-full text-left py-3 min-h-12">
         <div className="flex items-baseline gap-2 flex-wrap">
           <span className="text-xs text-[var(--accent)] shrink-0">{etDateTime(r.openTime)}</span>
           <span className="text-sm font-semibold">{etTime(r.openTime)}–{etTime(r.closeTime)} ET</span>
@@ -259,9 +260,12 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
       )}
     </article>
   );
-}
+});
 
-export function AuditPanel() {
+/* H19: cap rendered rows; paging the DOM is separate from fetching. */
+const RENDER_CAP_STEP = 200;
+
+export function AuditPanel({ refreshSignal }: { refreshSignal?: string }) {
   const [filters, setFilters] = useState<HistoryFilters>(DEFAULT_HISTORY_FILTERS);
   const [rows, setRows] = useState<Row[]>([]);
   const [meta, setMeta] = useState<HistoryMeta | null>(null);
@@ -270,6 +274,8 @@ export function AuditPanel() {
   const [exporting, setExporting] = useState<"json" | "csv" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [renderCap, setRenderCap] = useState(RENDER_CAP_STEP);
+  const [asOf, setAsOf] = useState<string | null>(null);
   const requestSeq = useRef(0);
 
   const loadPage = async (offset: number, append: boolean) => {
@@ -281,6 +287,7 @@ export function AuditPanel() {
       const res = await api.getHistory({ ...filters, limit: HISTORY_PAGE_SIZE, offset });
       if (seq !== requestSeq.current) return;
       setMeta(historyMetaOf(res));
+      setAsOf(new Date().toISOString());
       setRows((prev) => (append ? [...prev, ...res.rows] : res.rows));
     } catch (e) {
       if (seq === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
@@ -291,6 +298,7 @@ export function AuditPanel() {
 
   useEffect(() => {
     setExpanded(null);
+    setRenderCap(RENDER_CAP_STEP);
     void loadPage(0, false);
     // Filters are the request inputs; reload the first page when any changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -307,17 +315,57 @@ export function AuditPanel() {
     setLoadingMore(true);
     setError(null);
     try {
-      await fetchAllHistoryRows(filters, (allRows, page) => {
+      /* H19: accumulate pages locally; one setRows at the end instead of
+         re-rendering the full list after every 100-row page. */
+      let lastMeta: HistoryMeta | null = null;
+      const allRows = await fetchAllHistoryRows(filters, (_rows, page) => {
         if (seq !== requestSeq.current) return false;
-        setRows([...allRows]);
-        setMeta(historyMetaOf(page));
+        lastMeta = historyMetaOf(page);
       });
+      if (seq !== requestSeq.current) return;
+      setRows(allRows);
+      if (lastMeta) setMeta(lastMeta);
+      setAsOf(new Date().toISOString());
     } catch (e) {
       if (seq === requestSeq.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (seq === requestSeq.current) setLoadingMore(false);
     }
   };
+
+  /* H20: when the app poll sees a new/graded window, refresh the loaded
+     rows in place (same count, filters and expansion preserved). */
+  const rowsRef = useRef<Row[]>([]);
+  rowsRef.current = rows;
+  const firstSignal = useRef(true);
+  useEffect(() => {
+    if (firstSignal.current) { firstSignal.current = false; return; }
+    const count = Math.max(rowsRef.current.length, HISTORY_PAGE_SIZE);
+    const seq = ++requestSeq.current;
+    void (async () => {
+      try {
+        const collected: Row[] = [];
+        let lastMeta: HistoryMeta | null = null;
+        while (collected.length < count) {
+          const res = await api.getHistory({ ...filters, limit: Math.min(100, count - collected.length), offset: collected.length });
+          if (seq !== requestSeq.current) return;
+          collected.push(...res.rows);
+          lastMeta = historyMetaOf(res);
+          if (!res.hasMore || res.rows.length === 0) break;
+        }
+        if (seq !== requestSeq.current) return;
+        setRows(collected);
+        if (lastMeta) setMeta(lastMeta);
+        setAsOf(new Date().toISOString());
+      } catch { /* keep loaded rows; as-of label shows their age */ }
+    })();
+    // filters identity changes are handled by the filter effect above
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal]);
+
+  const toggleRow = useCallback((ticker: string) => {
+    setExpanded((cur) => (cur === ticker ? null : ticker));
+  }, []);
 
   const exportFiltered = async (kind: "json" | "csv") => {
     if (exporting) return;
@@ -347,7 +395,7 @@ export function AuditPanel() {
         <h2 className="panel-title">▤ FULL HISTORY · AUDIT</h2>
         <span className="flex items-center gap-2 flex-wrap">
           <span className="text-xs text-[var(--dim)]">
-            {meta ? `${meta.filteredTotal} of ${meta.total} windows${activeFilters ? " (filtered)" : ""}` : error ? "History unavailable" : "Loading history…"}
+            {meta ? `${meta.filteredTotal} of ${meta.total} windows${activeFilters ? " (filtered)" : ""}${asOf ? ` · as of ${etFull(asOf)} ET` : ""}` : error ? "History unavailable" : "Loading history…"}
           </span>
           <button type="button" aria-label="Refresh history" onClick={() => void loadPage(0, false)}
             disabled={loading || loadingMore}
@@ -527,16 +575,21 @@ export function AuditPanel() {
           <p className="text-sm text-[var(--dim)] py-4">No windows match these filters. Clear or change a filter to see history.</p>
         ) : (
           <>
-            {rows.map((r) => (
-              <AuditRowCard key={r.id} r={r} a={auditRow(r)} expanded={expanded === r.ticker}
-                onToggle={() => setExpanded((cur) => cur === r.ticker ? null : r.ticker)} />
+            {rows.slice(0, renderCap).map((r) => (
+              <AuditRowCard key={r.id} r={r} expanded={expanded === r.ticker} onToggle={toggleRow} />
             ))}
             <div className="flex flex-wrap items-center gap-2 mt-3">
               <span className="text-xs text-[var(--dim)]">
-                Showing {rows.length} of {meta?.filteredTotal ?? 0} matching windows · full history {meta?.total ?? 0} rows
+                Showing {Math.min(renderCap, rows.length)} rendered of {rows.length} loaded · {meta?.filteredTotal ?? 0} matching windows · full history {meta?.total ?? 0} rows
               </span>
               {error && rows.length > 0 && (
                 <span className="text-xs" style={{ color: "var(--down)" }}>Last request failed; showing loaded rows.</span>
+              )}
+              {rows.length > renderCap && (
+                <button type="button" onClick={() => setRenderCap((c) => c + RENDER_CAP_STEP)}
+                  className="px-4 py-2 min-h-12 rounded border border-[var(--border)] text-sm font-semibold">
+                  Render {Math.min(RENDER_CAP_STEP, rows.length - renderCap)} more loaded rows
+                </button>
               )}
               {hasMore && (
                 <>
