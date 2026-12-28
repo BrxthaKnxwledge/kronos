@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { auditRow, isProofCaptured, proofSourceLabel, type AuditRowSummary } from "../../server/src/audit";
+import { auditRow, isProofCaptured, MINUTE_5_FETCH_GRACE_MS, proofSourceLabel, type AuditRowSummary } from "../../server/src/audit";
 import {
   DEFAULT_HISTORY_FILTERS, HISTORY_PAGE_SIZE, downloadHistoryRows, fetchAllHistoryRows, historyMetaOf,
   type HistoryFilters, type HistoryMeta, type HistoryRow,
@@ -15,6 +15,7 @@ const pct = (n: number | null | undefined) => (n == null ? "—" : n.toFixed(1) 
 const pts = (n: number | null | undefined) => (n == null ? "—" : (n * 100).toFixed(1) + "pts");
 const fmtPnl = (pnl: number | null | undefined) =>
   pnl == null ? "P&L pending" : `P&L ${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(2)}`;
+const fmtTiming = (ms: number | null | undefined) => ms == null ? "—" : `${(ms / 1000).toFixed(2)}s`;
 const etTime = (iso: string) =>
   new Date(iso).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
 const etDateTime = (iso: string) =>
@@ -230,6 +231,11 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
             </>
           )}
         </p>
+        {(r.fetchMs != null || r.lockDelayMs != null) && (
+          <p className="text-[11px] text-[var(--dim)] mt-0.5">
+            TIMING · fetch {fmtTiming(r.fetchMs)} · lock delay {fmtTiming(r.lockDelayMs)} from minute 5 · grace {fmtTiming(MINUTE_5_FETCH_GRACE_MS)}
+          </p>
+        )}
         <p className="text-[11px] text-[var(--dim)] mt-0.5">
           {r.status === "missed" ? "Proof: none (no lock)" : r.status === "void" ? "Proof: none (market void)" : proofText}
           {" · "}<span style={{ color: "var(--accent)" }}>{expanded ? "Hide proof & checks ▴" : "Show proof & checks ▾"}</span>

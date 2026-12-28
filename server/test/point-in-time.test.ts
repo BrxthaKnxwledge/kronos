@@ -452,6 +452,58 @@ describe("point-in-time recording and audit", () => {
     }
   });
 
+  test("recordMinute5 stores fetch duration and lock delay", async () => {
+    const db = await openTempDatabase();
+    const originalFetch = globalThis.fetch;
+    const openMs = Date.parse("2026-12-28T04:00:00.000Z");
+    const scheduledMs = openMs + 5 * 60_000;
+    const fetchDelayMs = 1_500;
+    setSystemTime(new Date(scheduledMs));
+    const market = pitMarket("KXBTC15M-PIT-TIMING-00", 48000, scheduledMs);
+    const candles = pitCandles(scheduledMs);
+    const baseFetch = mockPitFetch(market, candles, new Date(scheduledMs).toISOString());
+    let shifted = false;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!shifted) {
+        shifted = true;
+        // Model a fetch that finishes 1.5 seconds after the timer tick.
+        setSystemTime(new Date(scheduledMs + fetchDelayMs));
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const app = createApp({
+        db: db.db,
+        table: createActionTable(),
+        clientDist: db.dir,
+        logger: silentLogger,
+      });
+      const result = await callAction(app, "recordMinute5", { dispatchAlerts: false, intervalMs: 60_000 });
+      expect(result.note).toBe("recorded-minute-5");
+
+      const rows = await db.db.select().from((await import("../src/schema")).windows);
+      expect(rows.length).toBe(1);
+      const row = rows[0]!;
+      expect(row.fetchMs).toBe(fetchDelayMs);
+      expect(row.lockDelayMs).toBe(fetchDelayMs);
+      expect(row.lockedAt!.getTime()).toBe(scheduledMs + fetchDelayMs);
+
+      const history = await callAction(app, "getHistory", { limit: 10 });
+      expect(history.rows[0].fetchMs).toBe(fetchDelayMs);
+      expect(history.rows[0].lockDelayMs).toBe(fetchDelayMs);
+
+      const state = await callAction(app, "getState", {});
+      const ledgerRow = state.ledger.find((r: { ticker: string }) => r.ticker === market.ticker);
+      expect(ledgerRow.fetchMs).toBe(fetchDelayMs);
+      expect(ledgerRow.lockDelayMs).toBe(fetchDelayMs);
+    } finally {
+      globalThis.fetch = originalFetch;
+      setSystemTime();
+      await db.cleanup();
+    }
+  });
+
   test("late lock checks factor inputs against the scheduled minute-5 lock time", async () => {
     const db = await openTempDatabase();
     const originalFetch = globalThis.fetch;

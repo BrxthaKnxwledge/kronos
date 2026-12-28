@@ -28,6 +28,11 @@ export const windows = sqliteTable("windows", {
   entryCost: real("entry_cost"),
   recordMinute: real("record_minute"),
   late: integer("late").notNull().default(0),
+  // Lock timing (migration 0016): fetch_ms is the data fetch duration for the
+  // lock attempt; lock_delay_ms is locked_at minus the scheduled minute-5
+  // time (open_time + 5 minutes). Null on old and missed rows; never backfilled.
+  fetchMs: integer("fetch_ms"),
+  lockDelayMs: integer("lock_delay_ms"),
   factorsJson: text("factors_json"),
   // Point-in-time input receipt (migration 0015): per-factor newest input
   // timestamp and SHA-256 input fingerprint captured at the minute-5 lock.

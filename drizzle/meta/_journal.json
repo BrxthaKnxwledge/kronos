@@ -106,6 +106,13 @@
       "when": 1798440000000,
       "tag": "0015_point_in_time_inputs",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798450000000,
+      "tag": "0016_lock_timing",
+      "breakpoints": true
     }
   ]
 }

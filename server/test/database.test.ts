@@ -68,7 +68,7 @@ describe("SQLite migrations", () => {
         "locked_at", "entry_cost", "quiet", "uncapped_prob_dir", "brain_version",
         "extreme_json", "settlement_result_raw", "settlement_value",
         "settlement_status", "settlement_ts", "fill_status", "fill_ask_depth", "fill_planned_contracts",
-        "factor_inputs_json",
+        "factor_inputs_json", "fetch_ms", "lock_delay_ms",
       ]));
       expect(await columnNames("push_subscriptions")).toEqual(expect.arrayContaining([
         "minute5", "flip", "quiet", "trade_settled", "feed_health",
@@ -85,7 +85,7 @@ describe("SQLite migrations", () => {
       ]));
 
       const migrationsResult = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsResult.rows[0]?.n)).toBe(15);
+      expect(Number(migrationsResult.rows[0]?.n)).toBe(16);
 
       await opened.db.insert(schema.windows).values({
         ticker: "KXBTC15M-PERSIST-00",
@@ -100,7 +100,7 @@ describe("SQLite migrations", () => {
       const rows = await opened.db.select().from(schema.windows);
       expect(rows.map((r) => r.ticker)).toEqual(["KXBTC15M-PERSIST-00"]);
       const migrationsAgain = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsAgain.rows[0]?.n)).toBe(15);
+      expect(Number(migrationsAgain.rows[0]?.n)).toBe(16);
     } finally {
       try { opened.client.close(); } catch { /* already closed */ }
       await rm(tempDir, { recursive: true, force: true });
@@ -227,6 +227,8 @@ describe("database-backed actions", () => {
       expect(first.rows.map((r: { ticker: string }) => r.ticker))
         .toEqual(["KXBTC15M-DB-PENDING", "KXBTC15M-DB-LOSS"]);
       expect(first.rows[0].status).toBe("pending");
+      expect(first.rows[0].fetchMs).toBeNull();
+      expect(first.rows[0].lockDelayMs).toBeNull();
       expect(first.rows[1].pnl).toBe(-5);
       expect(first.summary).toEqual({
         total: 4, checked: 3, matched: 3, mismatches: 0, allMatch: true,
@@ -345,6 +347,8 @@ describe("database-backed actions", () => {
       expect(row.recordMinute).toBeGreaterThanOrEqual(5);
       expect(row.recordMinute).toBeLessThanOrEqual(6.5);
       expect(row.late).toBe(0);
+      expect(row.fetchMs).toBe(0);
+      expect(row.lockDelayMs).toBe(0);
       expect(row.factorInputsJson).not.toBeNull();
       const inputReceipt = JSON.parse(row.factorInputsJson!) as {
         ok: boolean; checked: number; afterLock: number[];
@@ -388,6 +392,8 @@ describe("database-backed actions", () => {
       expect(history.rows[0].ticker).toBe(market.ticker);
       expect(history.rows[0].status).toBe("pending");
       expect(history.rows[0].recordMinute).toBe(row.recordMinute);
+      expect(history.rows[0].fetchMs).toBe(0);
+      expect(history.rows[0].lockDelayMs).toBe(0);
     } finally {
       globalThis.fetch = originalFetch;
       setSystemTime();

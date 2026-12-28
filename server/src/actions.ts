@@ -34,7 +34,7 @@ import * as schema from "./schema";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
 import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, type VapidKeys } from "./push";
 import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
-import { minute5InputCutoffMs, summarizeAudit } from "./audit";
+import { MINUTE_5_LOCK_OFFSET_MS, minute5InputCutoffMs, summarizeAudit } from "./audit";
 import { buildEvidence } from "./evidence";
 import {
   buildFactorInputReceipt, factorInputsOf, pointInTimeSummaryOf,
@@ -1509,7 +1509,7 @@ async function gradePending(ctx: Ctx, opts?: { dispatchAlerts?: boolean }): Prom
   return { graded, voided };
 }
 
-async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<string> {
+async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: number | null = null): Promise<string> {
   const m = snap.market;
   if (!m) return "no-market";
   const db = ctx.db<typeof schema>();
@@ -1524,6 +1524,9 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
   const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
   const dec = paperDecision(brain.probDir, askDir, brain.quiet);
   const lockedAt = new Date();
+  // Actual lock delay from the scheduled minute-5 time, and the data fetch
+  // duration passed in by the caller. These let production check the grace.
+  const lockDelayMs = Math.max(0, lockedAt.getTime() - (openMs + MINUTE_5_LOCK_OFFSET_MS));
   // Check inputs against the scheduled minute-5 lock time plus the fetch
   // grace, not the later actual record time of a late lock.
   const scheduledLockAtMs = minute5InputCutoffMs(openMs);
@@ -1589,6 +1592,8 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
     fillPlannedContracts,
     recordMinute: Math.round(elapsedMin * 10) / 10,
     late: elapsedMin > 6.5 ? 1 : 0,
+    fetchMs,
+    lockDelayMs,
     factorsJson: JSON.stringify(brain.factors),
     factorInputsJson: JSON.stringify(pointInTime),
     quiet: brain.quiet.active ? 1 : 0,
@@ -1970,6 +1975,7 @@ const windowSchema = z.object({
   lockedAt: z.string().nullable(), entryCost: z.number().nullable(), lockReceipt: lockReceiptSchema.nullable(),
   spot: z.number().nullable(), buyersPct: z.number().nullable(), sellersPct: z.number().nullable(),
   recordMinute: z.number().nullable(), late: z.boolean(),
+  fetchMs: z.number().nullable(), lockDelayMs: z.number().nullable(),
   result: z.string().nullable(), expirationValue: z.number().nullable(),
   gradedAt: z.string().nullable(),
   settlementResultRaw: z.string().nullable(), settlementValue: z.number().nullable(),
@@ -2011,6 +2017,7 @@ function ledgerRowOf(
     spot: r.spot,
     buyersPct: r.buyersPct, sellersPct: r.sellersPct,
     recordMinute: r.recordMinute, late: r.late === 1,
+    fetchMs: r.fetchMs ?? null, lockDelayMs: r.lockDelayMs ?? null,
     result: r.result, expirationValue: r.expirationValue,
     gradedAt: r.gradedAt ? r.gradedAt.toISOString() : null,
     settlementResultRaw: r.settlementResultRaw ?? null,
@@ -2315,10 +2322,12 @@ async function buildHistory(ctx: Ctx, args: HistoryArgs): Promise<z.infer<typeof
 
 async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   const db = ctx.db<typeof schema>();
+  const fetchStartedAt = Date.now();
   const [snap, slow] = await Promise.all([
     fetchSnapshot(),
     fetchSlow().catch(() => null),
   ]);
+  const fetchMs = Math.max(0, Date.now() - fetchStartedAt);
   const hist = await storeSnapshot(ctx, snap).catch(() => ({ prevImbalance: null, points: [] as BookPoint[] }));
   const brain29 = computeBrain(snap, hist, slow);
   await gradePending(ctx).catch(() => ({ graded: 0, voided: 0 }));
@@ -2346,7 +2355,7 @@ async function buildState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
   const radar = brain ? radarFor(snap, brain, rows.filter((r) => r.status === "graded")
     .map((r) => ({ direction: r.direction, probDir: r.probDir, result: r.result, brainVersion: r.brainVersion }))) : null;
   await markMissedWindows(ctx, snap).catch(() => 0);
-  const recordNote = brain ? await maybeRecord(ctx, snap, brain).catch(() => "record-error") : "no-brain";
+  const recordNote = brain ? await maybeRecord(ctx, snap, brain, fetchMs).catch(() => "record-error") : "no-brain";
   if (brain) await ensureQuietLog(ctx, snap, brain).catch(() => undefined);
   if (brain && radar) await ensureRadarLog(ctx, snap, brain, radar).catch(() => undefined);
   if (brain && radar) await ensureTauLog(ctx, snap, brain, radar).catch(() => undefined);
@@ -2927,15 +2936,17 @@ export const Actions = {
     async handler(ctx, args) {
       const intervalMs = args.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
       try {
+        const fetchStartedAt = Date.now();
         const [snap, slow] = await Promise.all([
           fetchSnapshot(true),
           fetchSlow().catch(() => null),
         ]);
+        const fetchMs = Math.max(0, Date.now() - fetchStartedAt);
         const hist = await storeSnapshot(ctx, snap).catch(() => ({ prevImbalance: null, points: [] as BookPoint[] }));
         const brain = computeBrain(snap, hist, slow);
         const radar = brain ? radarFor(snap, brain, []) : null;
         const missed = await markMissedWindows(ctx, snap).catch(() => 0);
-        const note = brain ? await maybeRecord(ctx, snap, brain) : "no-brain";
+        const note = brain ? await maybeRecord(ctx, snap, brain, fetchMs) : "no-brain";
         if (brain) await ensureQuietLog(ctx, snap, brain).catch(() => undefined);
         if (brain && radar) await ensureRadarLog(ctx, snap, brain, radar).catch(() => undefined);
         if (brain && radar) await ensureTauLog(ctx, snap, brain, radar).catch(() => undefined);
