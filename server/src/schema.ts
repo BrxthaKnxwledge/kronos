@@ -37,11 +37,11 @@ export const windows = sqliteTable("windows", {
   // Lock grace (migration 0017): the fetch grace used by this row's input
   // check at lock time. Null on old and missed rows; never backfilled.
   graceMs: integer("grace_ms"),
-  // Prospective gate cohort (migration 0018, audit K2): null = pre-K2 rows
+  // Prospective gate cohort (migration 0019, audit K2): null = pre-K2 rows
   // graded/audited under the legacy stake convention; new rows carry the
   // gate version that decided them (net-edge/VWAP/coverage, stake = cost).
   gateVersion: text("gate_version"),
-  // Lock-receipt provenance (migration 0018, audit H14): 'captured' = locked_at/
+  // Lock-receipt provenance (migration 0019, audit H14): 'captured' = locked_at/
   // entry_cost recorded at lock time; 'legacy-backfilled-or-unknown' = rows
   // predating receipt capture whose locked_at/entry_cost may have been
   // backfilled by migration 0011 and are indistinguishable from captured.
@@ -143,7 +143,7 @@ export const quietZoneLog = sqliteTable("quiet_zone_log", {
   marketMidUp: real("market_mid_up"),
   spot: real("spot"),
   result: text("result", { enum: ["UP", "DOWN"] }),
-  // Terminal explicit-void marker (migration 0018): set only on a void/
+  // Terminal explicit-void marker (migration 0019): set only on a void/
   // cancelled market status, never on determined-with-no-result.
   voidedAt: integer("voided_at", { mode: "timestamp_ms" }),
   expirationValue: real("expiration_value"),
