@@ -189,7 +189,7 @@ function RowChecks({ r, a }: { r: Row; a: AuditRowSummary }) {
 }
 
 function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary; expanded: boolean; onToggle: () => void }) {
-  const resultColor = r.result === "UP" ? "var(--up)" : "var(--down)";
+  const resultColor = r.result === "UP" ? "var(--up)" : r.result === "DOWN" ? "var(--down)" : "var(--dim)";
   const checkText = r.status === "void"
     ? "void — excluded from checks"
     : !a.cardApplicable
@@ -226,7 +226,7 @@ function AuditRowCard({ r, a, expanded, onToggle }: { r: Row; a: AuditRowSummary
             </>
           ) : (
             <>
-              call {dirText(r.direction)} {pct(r.probDir)} · flip {pct(r.flipRisk)} · ask {cents(r.askDir)} · edge {pts(r.edge)}
+              call {dirText(r.direction)} {pct(r.probDir)} · complement (100−confidence) {pct(r.flipRisk)} · ask {cents(r.askDir)} · edge {pts(r.edge)}
               {" · "}{r.trade
                 ? `${r.fillStatus === "PARTIAL" ? `✓ partial $${r.stake.toFixed(2)} paper` : "✓ $5 paper"} · ${r.contracts?.toFixed(2) ?? "—"} contracts · fee ${money(r.fee)} · entry cost ${money(r.cost)}${r.fillStatus ? ` · fill ${r.fillStatus}` : ""} · ${fmtPnl(r.pnl)}`
                 : r.fillStatus === "THIN" ? "✕ NO TRADE · thin book" : "✕ NO TRADE"}

@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
-import { paperSize } from "../../server/src/paper";
 import { auditRow, recordedCardOf } from "../../server/src/audit";
 import { AuditPanel } from "./AuditPanel";
 import { downloadHistoryRows, fetchAllHistoryRows } from "./history";
@@ -21,7 +20,7 @@ type CardView = {
   flipRisk: number | null; askDir: number | null; edge: number | null;
   spot: number | null; floorStrike: number; trade: boolean;
   contracts: number | null; fee: number | null; cost: number | null;
-  quiet: boolean; uncappedProbDir: number | null;
+  quiet: boolean; uncappedProbDir: number | null; quietCap?: number | null;
   buyersPct: number | null; sellersPct: number | null;
   brainVersion: string | null; result: string | null; correct: boolean | null; pnl: number | null;
 };
@@ -48,7 +47,20 @@ const fmtPnl = (pnl: number | null) => pnl == null ? "P&L pending" : `P&L ${pnl 
 const tradeSizeText = (contracts: number | null, fee: number | null, cost: number | null) =>
   `${contracts != null ? contracts.toFixed(2) : "—"} contracts · fee ${fee != null ? `$${fee.toFixed(2)}` : "—"} · entry cost ${cost != null ? `$${cost.toFixed(2)}` : "—"}`;
 const brainVersionLabel = (v: string | null | undefined) =>
-  v === "extreme-v2" ? "EXTREME v2 · retired" : v === "kronos29" ? "29F" : "v1 · 29F";
+  v === "extreme-v2" ? "EXTREME v2 · retired" : v === "kronos29" ? "29F" : "—";
+/* H17: the stored/live "flipRisk" is 100 - confidence (server sets it that
+   way too) — a complement, not a modeled flip probability. Label it so.
+   Modeled flip risk lives in Flip Radar (shadow). */
+const pct1 = (x: number | null | undefined) => (x == null ? "—" : `${x.toFixed(1)}%`);
+const complementLabel = "complement (100−confidence), not modeled flip risk";
+/* H21: data is stale when the poll errored, the snapshot is >45s old, or
+   the client clock is far behind the server stamp (age would clamp to 0). */
+const isStaleData = (fetchedAt: string | null | undefined, now: number, pollError: boolean) => {
+  if (pollError) return true;
+  if (!fetchedAt) return true;
+  const ageSec = (now - new Date(fetchedAt).getTime()) / 1000;
+  return ageSec > 45 || ageSec < -30;
+};
 const etTime = (iso: string) =>
   new Date(iso).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
 const etDateTime = (iso: string) =>
@@ -106,35 +118,36 @@ function Tile({ label, value, color }: { label: string; value: string; color?: s
 }
 
 /* Semicircular confidence gauge: fill = probDir, flip risk shown beneath. */
-function Gauge({ probDir, flipRisk, direction }: { probDir: number; flipRisk: number; direction: string }) {
+function Gauge({ probDir, flipRisk, direction }: { probDir: number | null; flipRisk: number | null; direction: string | null }) {
   const r = 80, cx = 100, cy = 92;
   const arc = (frac: number) => {
     const a = Math.PI * (1 - Math.max(0, Math.min(1, frac)));
     return { x: cx + r * Math.cos(a), y: cy - r * Math.sin(a) };
   };
-  const start = arc(0), end = arc(1), tip = arc(probDir / 100);
-  const color = direction === "UP" ? "var(--up)" : "var(--down)";
+  const start = arc(0), end = arc(1), tip = arc((probDir ?? 0) / 100);
+  const color = direction === "UP" ? "var(--up)" : direction === "DOWN" ? "var(--down)" : "var(--dim)";
   return (
     <div className="text-center">
       <svg viewBox="0 0 200 108" className="w-full max-w-[260px] mx-auto" role="img"
-        aria-label={`Confidence ${probDir.toFixed(1)} percent ${direction}, flip risk ${flipRisk.toFixed(1)} percent`}>
+        aria-label={probDir == null ? "Confidence unavailable" : `Confidence ${probDir.toFixed(1)} percent ${direction ?? "unavailable"}, ${complementLabel} ${flipRisk == null ? "unavailable" : `${flipRisk.toFixed(1)} percent`}`}>
         <path d={`M ${start.x} ${start.y} A ${r} ${r} 0 0 1 ${end.x} ${end.y}`} fill="none"
           stroke="var(--border)" strokeWidth="13" strokeLinecap="round" />
         <path d={`M ${start.x} ${start.y} A ${r} ${r} 0 0 1 ${tip.x} ${tip.y}`} fill="none"
           stroke={color} strokeWidth="13" strokeLinecap="round"
-          style={{ filter: `drop-shadow(0 0 7px ${direction === "UP" ? "rgba(212,169,78,.8)" : "rgba(193,39,45,.85)"})` }} />
+          style={{ filter: `drop-shadow(0 0 7px ${direction === "UP" ? "rgba(212,169,78,.8)" : direction === "DOWN" ? "rgba(193,39,45,.85)" : "transparent"})` }} />
         {[0, 0.25, 0.5, 0.75, 1].map((f) => {
           const p1 = arc(f), a = Math.PI * (1 - f);
           return <line key={f} x1={cx + (r - 12) * Math.cos(a)} y1={cy - (r - 12) * Math.sin(a)}
             x2={p1.x} y2={p1.y} stroke="var(--dim)" strokeWidth="1.5" />;
         })}
         <text x={cx} y={cy - 16} textAnchor="middle" fill="var(--text)" fontSize="30" fontWeight="700"
-          fontFamily="IBM Plex Mono, monospace">{probDir.toFixed(1)}%</text>
-        <text x={cx} y={cy + 2} textAnchor="middle" fill="var(--dim)" fontSize="10" letterSpacing="2">{direction} CONFIDENCE</text>
+          fontFamily="IBM Plex Mono, monospace">{probDir == null ? "—" : `${probDir.toFixed(1)}%`}</text>
+        <text x={cx} y={cy + 2} textAnchor="middle" fill="var(--dim)" fontSize="10" letterSpacing="2">{direction ?? "—"} CONFIDENCE</text>
       </svg>
       <p className="text-sm mt-1">
-        <span className="text-[var(--dim)]">FLIP RISK </span>
-        <strong style={{ color: flipRisk >= 35 ? "var(--down)" : "var(--accent)" }}>{flipRisk.toFixed(1)}%</strong>
+        <span className="text-[var(--dim)]">COMPLEMENT (100−CONFIDENCE) </span>
+        <strong style={{ color: flipRisk != null && flipRisk >= 35 ? "var(--down)" : "var(--accent)" }}>{pct1(flipRisk)}</strong>
+        <span className="block text-[10px] text-[var(--dim)]">not modeled flip risk — see Flip Radar (shadow)</span>
       </p>
     </div>
   );
@@ -175,7 +188,7 @@ function FactorRow({ f }: { f: Factor }) {
 }
 
 function LedgerRowView({ r }: { r: LedgerRow }) {
-  const dirColor = r.direction === "UP" ? "var(--up)" : "var(--down)";
+  const dirColor = r.direction === "UP" ? "var(--up)" : r.direction === "DOWN" ? "var(--down)" : "var(--dim)";
   return (
     <div className="py-2.5 border-b border-[var(--border)]">
       <div className="flex items-baseline gap-2 flex-wrap">
@@ -219,8 +232,8 @@ function LedgerRowView({ r }: { r: LedgerRow }) {
             {r.fillStatus && <> · fill {r.fillStatus}{r.fillAskDepth != null && <> (depth {r.fillAskDepth.toFixed(2)})</>}</>}{" · "}{fmtPnl(r.pnl)}
           </>
         ) : r.fillStatus === "THIN" ? "✕ NO TRADE · thin book" : "✕ NO TRADE"}
-        {r.flipRisk != null && <> · flip {r.flipRisk.toFixed(1)}%</>}
-        {r.buyersPct != null && <> · buyers {r.buyersPct.toFixed(1)}% / sellers {r.sellersPct?.toFixed(1)}%</>}
+        {r.flipRisk != null && <> · complement {r.flipRisk.toFixed(1)}%</>}
+        {r.buyersPct != null && <> · buyers {r.buyersPct.toFixed(1)}% / sellers {r.sellersPct != null ? `${r.sellersPct.toFixed(1)}%` : "—"}</>}
         {r.expirationValue != null && <> · settled {money(r.expirationValue)}</>}
       </p>
       <LockReceiptLine receipt={r.lockReceipt} className="mt-0.5" />
@@ -248,7 +261,7 @@ function BigRead({ label, value, color, sub }: { label: string; value: string; c
 /* ---- Deep Think Quiet Zone (user threshold wired to the brain) ----
    The slider/toggle preference persists on this device and replaces the
    near-target distance in the live Quiet Zone read: near = |BTC - target|
-   <= user $. The brain's chop / low-vol / low-edge inputs, the 58.0 cap,
+   <= user $. The brain's chop / low-vol / low-edge inputs, the server cap (q.cap),
    and forced NO TRADE are unchanged. The canonical minute-5 recorded call,
    shadow log, and graded record are never rewritten by this preference —
    a LOCKED call always shows, even inside the zone. */
@@ -290,35 +303,30 @@ function effectiveQuiet(d: State, pref: QuietPref): EffectiveQuiet | null {
   const probDir = active ? Math.min(brain.uncappedProbDir, q.cap) : brain.uncappedProbDir;
   const probUp = brain.direction === "UP" ? probDir : Math.round((100 - probDir) * 10) / 10;
   const askDir = d.decision?.askDir ?? q.askDir;
+  /* H16: the server decision is canonical. The client never fabricates a
+     $5 trade the server did not decide (it cannot see fill depth); the
+     only client override is the user's own Quiet Zone forcing WAIT. */
   let decision: EffectiveQuiet["decision"] = null;
   if (active) {
     decision = {
       trade: false, askDir, contracts: null, fee: null, cost: null,
       edge: askDir != null ? probDir / 100 - askDir : null,
-      reason: `QUIET ZONE — WAIT. ${reasons.join("; ")}. Confidence capped at ${q.cap.toFixed(1)} (uncapped ${brain.uncappedProbDir.toFixed(1)}) — NO TRADE forced`,
+      reason: `Client Quiet Zone estimate — WAIT. ${reasons.join("; ")}. Confidence capped at ${q.cap.toFixed(1)} (uncapped ${brain.uncappedProbDir.toFixed(1)}) — NO TRADE in this live read; the server's canonical minute-5 decision is unchanged`,
     };
-  } else if (askDir == null || askDir <= 0 || askDir >= 1) {
-    decision = { trade: false, edge: null, askDir, contracts: null, fee: null, cost: null, reason: "No live ask — NO TRADE" };
-  } else {
-    const edge = brain.uncappedProbDir / 100 - askDir;
-    const trade = edge >= 0.04 && askDir >= 0.05 && askDir <= 0.92 && brain.uncappedProbDir >= 55;
-    const serverSize = d.decision?.trade ? d.decision : null;
-    const size = trade
-      ? serverSize && serverSize.contracts != null && serverSize.fee != null && serverSize.cost != null
-        ? { contracts: serverSize.contracts, fee: serverSize.fee, cost: serverSize.cost }
-        : paperSize(askDir)
-      : null;
+  } else if (d.decision) {
     decision = {
-      trade, edge, askDir,
-      contracts: size?.contracts ?? null, fee: size?.fee ?? null, cost: size?.cost ?? null,
-      reason: trade
-        ? `Edge ${(edge * 100).toFixed(1)}pts at ${(askDir * 100).toFixed(1)}¢ — $5 paper trade`
-        : brain.uncappedProbDir < 55 ? "Lean too weak (<55.0) — NO TRADE"
-        : edge < 0.04 ? `Edge ${(edge * 100).toFixed(1)}pts < 4.0 required — NO TRADE, price not worth it`
-        : "Ask outside 5¢–92¢ discipline band — NO TRADE",
+      trade: d.decision.trade, edge: d.decision.edge, askDir: d.decision.askDir,
+      contracts: d.decision.contracts, fee: d.decision.fee, cost: d.decision.cost,
+      reason: `Server decision: ${d.decision.reason}`,
     };
+  } else {
+    decision = { trade: false, edge: null, askDir, contracts: null, fee: null, cost: null,
+      reason: "Server decision unavailable — NO TRADE (client does not fabricate a trade)" };
   }
-  return { active, nearUserZone, reasons, probDir, probUp, flipRisk: Math.round((100 - probDir) * 10) / 10, decision };
+  /* H17: prefer the brain's own flip field; it is the complement of
+     confidence, and the UI labels it as such. */
+  const flipRisk = active ? Math.round((100 - probDir) * 10) / 10 : (brain.uncappedFlipRisk ?? brain.flipRisk);
+  return { active, nearUserZone, reasons, probDir, probUp, flipRisk, decision };
 }
 
 function QuietZoneCard({ d, pref, setPref, eff, counters }: {
@@ -405,7 +413,7 @@ function QuietZoneCard({ d, pref, setPref, eff, counters }: {
       </div>
       <p className="text-xs text-[var(--dim)] leading-snug mt-3">
         Early mode waits while BTC is within ${pref.usd} of the target (with chop and/or low volatility, or chop + low vol + low edge),
-        then calls again once price breaks away. Inside the zone confidence is capped at 58.0 and NO TRADE is forced.
+        then calls again once price breaks away. Inside the zone confidence is capped at {q ? q.cap.toFixed(1) : "the server cap"} and NO TRADE is forced.
         A LOCKED minute-5 call always shows, even inside the zone. Paper only — exact probabilities, and the graded record is unchanged.
         Counters are counted on this device from live window state; unavailable is labeled, never invented.
       </p>
@@ -946,6 +954,10 @@ function EvidencePanel({ d }: { d: State }) {
 
       <div className="mt-4 border-t border-[var(--border)] pt-3">
         <h3 className="text-[11px] tracking-[0.16em] font-bold text-[var(--accent)]">BRAIN VS MARKET · HEAD TO HEAD</h3>
+        <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
+          Not an independent comparison: factor 16 (Prediction-market gap) reads the Kalshi market price into the brain,
+          so the brain contains market input. Kronos is not market-blind.
+        </p>
         <p className="text-sm mt-1 leading-snug">
           n={ev.headToHead.n} · brain Brier <strong>{brier(ev.headToHead.brainBrier)}</strong> · market Brier <strong>{brier(ev.headToHead.marketBrier)}</strong>
           {ev.headToHead.brainMinusMarket != null && <> · brain − market <strong style={{ color: ev.headToHead.brainMinusMarket <= 0 ? "var(--up)" : "var(--down)" }}>{ev.headToHead.brainMinusMarket >= 0 ? "+" : ""}{ev.headToHead.brainMinusMarket.toFixed(3)}</strong></>}
@@ -1109,6 +1121,7 @@ function QuietPanel({ d }: { d: State }) {
           {log.graded > 0 && <> · direction {log.right}R–{log.wrong}W · paired Brier (n={log.brierN}) uncapped {log.brierUncapped?.toFixed(3) ?? "—"} vs capped {log.brierCapped?.toFixed(3) ?? "—"} vs market {log.brierMarket?.toFixed(3) ?? "—"} · would-have-traded {log.wouldTrades} ({log.wouldPnl >= 0 ? "+" : "−"}${Math.abs(log.wouldPnl).toFixed(2)} hypothetical)</>}
         </p>
         <Note>Evidence checkpoints: 100 graded interim / 200 graded primary — no verdict before. Brier is paired on identical windows at the same entry instant; rows logged before the market comparator existed count in entered/graded but not paired Brier. One shadow row per window on first QUIET entry at/after minute 5, graded on official settlement. The graded record, direction, and history rules are unchanged; would-have P&amp;L is hypothetical shadow evidence only.</Note>
+        {log.rows.length > 0 && <p className="text-[10px] tracking-[0.18em] text-[var(--dim)] mt-3">LATEST {Math.min(6, log.rows.length)} OF {log.rows.length} SHOWN</p>}
         {log.rows.slice(0, 6).map((r: QuietLogRow) => (
           <div key={r.id} className="py-2 border-b border-[var(--border)]">
             <p className="text-sm">
@@ -1299,15 +1312,17 @@ function loadTheme(): KronosTheme {
 /* Freshness: snapshot age + per-venue constituent age. Constituent stale
    threshold matches the brain's factor-9 gate (>30s = STALE). */
 function Freshness({ d, now }: { d: State; now: number }) {
-  const ageSec = Math.max(0, (now - new Date(d.fetchedAt).getTime()) / 1000);
-  const level = ageSec <= 20 ? "LIVE" : ageSec <= 45 ? "AGING" : "STALE";
+  const rawAgeSec = (now - new Date(d.fetchedAt).getTime()) / 1000;
+  const skew = rawAgeSec < -30;
+  const ageSec = Math.max(0, rawAgeSec);
+  const level = skew ? "STALE" : ageSec <= 20 ? "LIVE" : ageSec <= 45 ? "AGING" : "STALE";
   const color = level === "LIVE" ? "var(--up)" : level === "AGING" ? "var(--accent)" : "var(--down)";
   return (
     <span className="inline-flex items-center gap-1.5 flex-wrap" aria-label={`Feed freshness ${level}, snapshot ${ageSec.toFixed(0)} seconds old`}>
       <span aria-hidden className={level === "LIVE" ? "fresh-dot inline-block w-2.5 h-2.5 rounded-full" : "inline-block w-2.5 h-2.5 rounded-full"}
         style={{ background: color, boxShadow: `0 0 8px ${color}` }} />
       <strong style={{ color }}>{level === "LIVE" ? "● LIVE" : level === "AGING" ? "◐ AGING" : "⚠ STALE"}</strong>
-      <span className="text-[var(--dim)]">{ageSec.toFixed(0)}s ago</span>
+      <span className="text-[var(--dim)]">{skew ? "clock skew vs server" : `${ageSec.toFixed(0)}s ago`}</span>
       {d.spots.map((s) => {
         const stale = s.ageSec != null && s.ageSec > 30;
         const c = s.ageSec == null ? "var(--dim)" : stale ? "var(--down)" : "var(--up)";
@@ -1325,24 +1340,26 @@ function Freshness({ d, now }: { d: State; now: number }) {
 }
 
 /* First-screen decision cockpit: the whole call at a glance. */
-function Cockpit({ d, card, now, secsLeft, elapsedMin, lockedTrade, currentRow }: {
+function Cockpit({ d, card, now, secsLeft, elapsedMin, lockedTrade, currentRow, stale }: {
   d: State; card: CardView;
   now: number; secsLeft: number; elapsedMin: number;
-  lockedTrade: LedgerRow | null; currentRow: LedgerRow | null;
+  lockedTrade: LedgerRow | null; currentRow: LedgerRow | null; stale: boolean;
 }) {
   const brain = d.brain;
   const win = d.window;
   if (!brain || !win) return null;
   const dir = card.direction;
-  const probDir = card.probDir ?? 0;
-  const probUp = card.probUp ?? (dir === "UP" ? probDir : 100 - probDir);
-  const flip = card.flipRisk ?? 0;
+  const probDir = card.probDir;
+  const probUp = card.probUp ?? (probDir == null ? null : dir === "UP" ? probDir : dir === "DOWN" ? Math.round((100 - probDir) * 10) / 10 : null);
+  const flip = card.flipRisk;
   const dist = card.spot != null ? card.spot - card.floorStrike : null;
-  const paperTrade = card.trade;
-  const dirColor = dir === "UP" ? "var(--up)" : "var(--down)";
+  /* H21: stale/poll-error data never renders as a live trade. A locked
+     recorded trade stays labeled recorded, with STALE shown beside it. */
+  const paperTrade = card.trade && (card.locked || !stale);
+  const dirColor = dir === "UP" ? "var(--up)" : dir === "DOWN" ? "var(--down)" : "var(--dim)";
   const cells: { label: string; value: string; color?: string }[] = [
-    { label: "FLIP RISK", value: `${flip.toFixed(1)}%`, color: flip >= 35 ? "var(--down)" : "var(--accent)" },
-    { label: `ASK ${dir === "DOWN" ? "DOWN" : "UP"}`, value: cents(card.askDir) },
+    { label: "COMPLEMENT", value: pct1(flip), color: flip != null && flip >= 35 ? "var(--down)" : "var(--accent)" },
+    { label: `ASK ${dir ?? "—"}`, value: cents(card.askDir) },
     { label: "EDGE", value: card.edge != null ? `${(card.edge * 100).toFixed(1)}pts` : "—", color: card.edge != null ? (card.edge >= 0.04 ? "var(--up)" : "var(--down)") : undefined },
     { label: "SPOT VS TARGET", value: dist == null ? "—" : `${dist >= 0 ? "+" : "−"}$${Math.abs(dist).toFixed(2)}`, color: dist == null ? undefined : dist >= 0 ? "var(--up)" : "var(--down)" },
     { label: "CLOSES IN", value: `${Math.floor(secsLeft / 60)}:${String(secsLeft % 60).padStart(2, "0")}` },
@@ -1355,14 +1372,14 @@ function Cockpit({ d, card, now, secsLeft, elapsedMin, lockedTrade, currentRow }
           <span className={`font-engraved text-5xl font-black leading-none ${dir === "UP" ? "glow-gold" : "glow-red"}`} style={{ color: dirColor }}>
             {dir === "UP" ? "▲ UP" : dir === "DOWN" ? "▼ DOWN" : "—"}
           </span>
-          <span className="text-4xl font-bold whitespace-nowrap">{probDir.toFixed(1)}<span className="text-lg text-[var(--dim)]">%</span></span>
+          <span className="text-4xl font-bold whitespace-nowrap">{probDir == null ? "—" : <>{probDir.toFixed(1)}<span className="text-lg text-[var(--dim)]">%</span></>}</span>
         </div>
         <div className="text-right">
           <span className="text-xs font-bold px-2.5 py-1 rounded border whitespace-nowrap"
             style={paperTrade
               ? { borderColor: "var(--accent)", color: "var(--up)" }
               : { borderColor: "var(--border)", color: "var(--accent)" }}>
-            {paperTrade ? "✓ $5 PAPER TRADE" : "✕ NO TRADE"}
+            {stale && !card.locked ? "⚠ STALE / WAIT — NO LIVE TRADE" : paperTrade ? `✓ $5 PAPER TRADE${card.locked ? "" : " · SERVER"}` : "✕ NO TRADE"}
           </span>
           {card.locked ? (
             <div className="text-[11px] font-semibold mt-1">
@@ -1382,7 +1399,7 @@ function Cockpit({ d, card, now, secsLeft, elapsedMin, lockedTrade, currentRow }
             </div>
           )}
           <div className="text-[11px] tracking-[0.14em] text-[var(--dim)] mt-1.5 whitespace-nowrap">
-            UP {probUp.toFixed(1)} · DOWN {(100 - probUp).toFixed(1)}
+            UP {probUp == null ? "—" : probUp.toFixed(1)} · DOWN {probUp == null ? "—" : (100 - probUp).toFixed(1)}
           </div>
         </div>
       </div>
@@ -1404,10 +1421,10 @@ function Cockpit({ d, card, now, secsLeft, elapsedMin, lockedTrade, currentRow }
         <span className="font-semibold" style={{ color: card.quiet ? "var(--down)" : "var(--accent)" }}>
           {card.locked
             ? card.quiet ? "⧗ LOCKED · QUIET / WAIT · NO TRADE" : `⧗ LOCKED ${card.direction ?? "—"} ${card.probDir?.toFixed(1) ?? "—"}`
-            : card.quiet ? "⧗ QUIET / WAIT · capped 58.0" : elapsedMin < 5 ? `Preview · locks min 5 (${(5 - elapsedMin).toFixed(1)}m)` : "Recording…"}
+            : stale ? "⚠ STALE / WAIT — last reading, not live" : card.quiet ? `⧗ QUIET / WAIT · capped ${card.quietCap != null ? card.quietCap.toFixed(1) : "at server cap"}` : elapsedMin < 5 ? `Preview · locks min 5 (${(5 - elapsedMin).toFixed(1)}m)` : secsLeft <= 0 ? "Window closed — awaiting next window" : "Recording…"}
         </span>
         <span>
-          <strong style={{ color: "var(--up)" }}>{d.record.right}R</strong>–<strong style={{ color: "var(--down)" }}>{d.record.wrong}W</strong>
+          <span className="text-[var(--dim)]">ALL-TIME </span><strong style={{ color: "var(--up)" }}>{d.record.right}R</strong>–<strong style={{ color: "var(--down)" }}>{d.record.wrong}W</strong>
           {" · $5 "}<strong style={{ color: d.record.pnl >= 0 ? "var(--up)" : "var(--down)" }}>{d.record.pnl >= 0 ? "+" : "−"}${Math.abs(d.record.pnl).toFixed(2)}</strong>
         </span>
         <Freshness d={d} now={now} />
@@ -1618,11 +1635,11 @@ function RecordSparkline({ ledger, totalPnl, gradedTotal }: { ledger: LedgerRow[
   return (
     <div className="mt-3">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[10px] tracking-[0.18em] text-[var(--dim)]">$5 BOOK · CUMULATIVE P&amp;L · {gradedTotal} GRADED</span>
+        <span className="text-[10px] tracking-[0.18em] text-[var(--dim)]">$5 BOOK · RECENT {graded.length} OF {gradedTotal} GRADED · LINE OFFSET TO ALL-TIME TOTAL</span>
         <strong style={{ color }}>{totalPnl >= 0 ? "+" : "−"}${Math.abs(totalPnl).toFixed(2)}</strong>
       </div>
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full mt-1" role="img"
-        aria-label={`Cumulative paper P and L ${totalPnl.toFixed(2)} dollars over ${gradedTotal} graded windows`}>
+        aria-label={`Recent ${graded.length} of ${gradedTotal} graded windows, cumulative paper P and L offset to the all-time total ${totalPnl.toFixed(2)} dollars`}>
         <line x1={pad} x2={W - pad} y1={Y(0)} y2={Y(0)} stroke="var(--border)" strokeWidth="1" strokeDasharray="3 3" />
         {graded.length > 1 && (
           <polyline points={points.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(" ")}
@@ -1761,6 +1778,7 @@ export function App() {
           fee: effDecision?.fee ?? null,
           cost: effDecision?.cost ?? null,
           quiet: !!eff?.active,
+          quietCap: brain.quiet.cap,
           uncappedProbDir: brain.uncappedProbDir,
           buyersPct: brain.buyersPct,
           sellersPct: brain.sellersPct,
@@ -1770,7 +1788,8 @@ export function App() {
           pnl: null,
         }
       : null;
-  const dirColor = card?.direction === "UP" ? "var(--up)" : "var(--down)";
+  const dirColor = card?.direction === "UP" ? "var(--up)" : card?.direction === "DOWN" ? "var(--down)" : "var(--dim)";
+  const stale = d ? isStaleData(d.fetchedAt, now, state.isError) : state.isError;
   const lockedTrade = recordedRow?.trade ? recordedRow : null;
   const visibleLedger = ledger.slice(0, 12);
   // Real per-window counters, counted on this device from live state
@@ -1805,20 +1824,22 @@ export function App() {
         ? prev : { calls: stored.calls, observing: stored.observing });
   }, [counterTicker, counterCategory, hasRecorded]);
   const [announce, setAnnounce] = useState("");
+  const announceProb = card?.probDir ?? eff?.probDir ?? brain?.probDir ?? null;
   const announceKey = brain && win
-    ? `${win.ticker}|${brain.direction}|${eff?.active ? "quiet" : "active"}|${d?.recorded ? "locked" : "preview"}|${effDecision?.trade ? "paper" : "notrade"}`
+    ? `${win.ticker}|${brain.direction}|${eff?.active ? "quiet" : "active"}|${d?.recorded ? "locked" : "preview"}|${effDecision?.trade ? "paper" : "notrade"}|${stale ? "stale" : "live"}|p${announceProb == null ? "—" : Math.round(announceProb / 5) * 5}`
     : null;
   const lastAnnounceKey = useRef<string | null>(null);
   useEffect(() => {
     if (!announceKey || !brain || announceKey === lastAnnounceKey.current) return;
     lastAnnounceKey.current = announceKey;
     setAnnounce(
-      `Kronos call ${card?.direction ?? brain.direction} ${(card?.probDir ?? (eff?.probDir ?? brain.probDir)).toFixed(1)} percent, flip risk ${(card?.flipRisk ?? (eff?.flipRisk ?? brain.flipRisk)).toFixed(1)} percent. ` +
+      `Kronos call ${card?.direction ?? brain.direction} ${announceProb == null ? "probability unavailable" : `${announceProb.toFixed(1)} percent`}, ${complementLabel} ${(card?.flipRisk ?? (eff?.flipRisk ?? brain.flipRisk)).toFixed(1)} percent. ` +
+      `${stale && !card?.locked ? "Data is stale, wait, no live trade. " : ""}` +
       `${(card?.quiet ?? eff?.active) ? "Quiet Zone, wait, confidence capped, no trade. " : ""}` +
       `${card?.locked ? "Minute-5 call locked. " : "Live preview, locks at minute 5. "}` +
       `${(card?.trade ?? effDecision?.trade) ? "Five dollar paper trade." : "No trade."}`,
     );
-    // announceKey captures every announced change; prob ticks alone never re-announce.
+    // announceKey includes a 5-point probability bucket, so large swings re-announce.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [announceKey]);
   const tiers = ["S", "A", "B", "C"] as const;
@@ -1875,20 +1896,20 @@ export function App() {
           style={{ background: "color-mix(in srgb, var(--bg) 92%, transparent)", backdropFilter: "blur(10px)", boxShadow: "0 -8px 28px rgba(0,0,0,.55), 0 -1px 0 rgba(212,169,78,.25)" }}>
           {/* Sticky call bar — always visible above the bottom menu, never overlapping it */}
           <button type="button"
-            aria-label={card ? `Current ${card.locked ? "recorded" : "live"} call ${card.direction ?? "unavailable"} ${(card.probDir ?? 0).toFixed(1)} percent, flip risk ${(card.flipRisk ?? 0).toFixed(1)} percent, ${card.trade ? `${card.locked ? "locked " : ""}five dollar paper trade, ${card.contracts?.toFixed(2) ?? "—"} contracts, fee ${card.fee != null ? `$${card.fee.toFixed(2)}` : "—"}, entry cost ${card.cost != null ? `$${card.cost.toFixed(2)}` : "—"}, ${fmtPnl(card.pnl)}` : "no trade"}, closes in ${Math.floor(secsLeft / 60)} minutes ${secsLeft % 60} seconds. Jump to call.` : "Call unavailable right now. Jump to top."}
+            aria-label={card ? `Current ${card.locked ? "recorded" : stale ? "stale, wait" : "live"} call ${card.direction ?? "unavailable"} ${card.probDir == null ? "probability unavailable" : `${card.probDir.toFixed(1)} percent`}, ${complementLabel} ${card.flipRisk == null ? "unavailable" : `${card.flipRisk.toFixed(1)} percent`}, ${stale && !card.locked ? "stale data, no live trade" : card.trade ? `${card.locked ? "locked " : ""}five dollar paper trade, ${card.contracts?.toFixed(2) ?? "—"} contracts, fee ${card.fee != null ? `$${card.fee.toFixed(2)}` : "—"}, entry cost ${card.cost != null ? `$${card.cost.toFixed(2)}` : "—"}, ${fmtPnl(card.pnl)}` : "no trade"}, closes in ${Math.floor(secsLeft / 60)} minutes ${secsLeft % 60} seconds. Jump to call.` : "Call unavailable right now. Jump to top."}
             onClick={() => document.getElementById("kronos-call")?.scrollIntoView({ behavior: "smooth", block: "start" })}
             className="w-full min-h-12 flex items-center justify-center gap-x-3 gap-y-0.5 flex-wrap px-3 py-2 text-sm font-bold border-b border-[var(--border)]">
             {card && win ? (
               <>
-                <span style={{ color: dirColor }}>{card.direction === "UP" ? "▲ UP" : card.direction === "DOWN" ? "▼ DOWN" : "—"} {(card.probDir ?? 0).toFixed(1)}%</span>
-                <span>flip {(card.flipRisk ?? 0).toFixed(1)}%</span>
-                <span style={{ color: card.trade ? "var(--up)" : "var(--accent)" }}>{card.trade ? card.locked ? "✓ $5 PAPER · LOCKED" : "✓ $5 PAPER" : "✕ NO TRADE"}</span>
+                <span style={{ color: dirColor }}>{card.direction === "UP" ? "▲ UP" : card.direction === "DOWN" ? "▼ DOWN" : "—"} {pct1(card.probDir)}</span>
+                <span>complement {pct1(card.flipRisk)}</span>
+                <span style={{ color: stale && !card.locked ? "var(--down)" : card.trade ? "var(--up)" : "var(--accent)" }}>{stale && !card.locked ? "⚠ STALE / WAIT" : card.trade ? card.locked ? "✓ $5 PAPER · LOCKED" : "✓ $5 PAPER · SERVER" : "✕ NO TRADE"}</span>
                 <span className="text-[var(--dim)]">⏱ {Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")} left</span>
                 <span style={{ color: card.quiet ? "var(--down)" : "var(--accent)" }}>
-                  {card.quiet ? (card.locked ? "⧗ QUIET/WAIT · LOCKED" : "⧗ QUIET/WAIT") : card.locked ? "⧗ LOCKED" : elapsedMin < 5 ? "◐ PREVIEW · locks min 5" : "◐ RECORDING"}
+                  {stale && !card.locked ? "⚠ STALE" : card.quiet ? (card.locked ? "⧗ QUIET/WAIT · LOCKED" : "⧗ QUIET/WAIT") : card.locked ? "⧗ LOCKED" : elapsedMin < 5 ? "◐ PREVIEW · locks min 5" : secsLeft <= 0 ? "◐ CLOSED" : "◐ RECORDING"}
                 </span>
                 <span className="text-[var(--dim)] font-semibold">
-                  {(() => { const age = Math.max(0, (now - new Date(d?.fetchedAt ?? now).getTime()) / 1000); return age <= 20 ? `● LIVE ${age.toFixed(0)}s` : age <= 45 ? `◐ AGING ${age.toFixed(0)}s` : `⚠ STALE ${age.toFixed(0)}s`; })()}
+                  {(() => { const raw = (now - new Date(d?.fetchedAt ?? now).getTime()) / 1000; if (state.isError) return "⚠ POLL ERROR"; if (raw < -30) return "⚠ CLOCK SKEW"; const age = Math.max(0, raw); return age <= 20 ? `● LIVE ${age.toFixed(0)}s` : age <= 45 ? `◐ AGING ${age.toFixed(0)}s` : `⚠ STALE ${age.toFixed(0)}s`; })()}
                 </span>
               </>
             ) : (
@@ -1924,7 +1945,7 @@ export function App() {
                 </button>
               ))}
             </div>
-            <span className="hidden sm:inline text-[10px] tracking-[0.22em] text-[var(--dim)] shrink-0">PAPER ONLY</span>
+            <span className="text-[10px] tracking-[0.22em] text-[var(--dim)] shrink-0 font-bold">PAPER ONLY</span>
           </div>
           <h1 className="font-engraved text-3xl font-black tracking-[0.3em] mt-2 text-[var(--accent)] glow-gold">
             <span className="text-[var(--crimson)] glow-red" aria-hidden>⧗ </span>KRONOS
@@ -2013,7 +2034,7 @@ export function App() {
               spot: null, floorStrike: win?.floorStrike ?? 0, trade: false, contracts: null, fee: null, cost: null,
               quiet: false, uncappedProbDir: null, buyersPct: null, sellersPct: null, brainVersion: null,
               result: null, correct: null, pnl: null,
-            }} now={now} secsLeft={secsLeft} elapsedMin={elapsedMin} lockedTrade={lockedTrade} currentRow={recordedRow} />
+            }} now={now} secsLeft={secsLeft} elapsedMin={elapsedMin} lockedTrade={lockedTrade} currentRow={recordedRow} stale={stale} />
 
             {brain && win && card ? (
               <div id="kronos-call" className="grid gap-3 md:grid-cols-2" style={{ scrollMarginTop: 16 }}>
@@ -2033,7 +2054,7 @@ export function App() {
                       </span>
                       <p className="text-xs text-[var(--dim)] mt-1 leading-snug">
                         {recordedRow?.quiet
-                          ? `Recorded Quiet Zone: confidence capped at 58.0${card.uncappedProbDir != null ? ` (uncapped ${card.uncappedProbDir.toFixed(1)}%)` : ""} — NO TRADE forced.`
+                          ? `Recorded Quiet Zone: confidence was capped at lock${card.uncappedProbDir != null ? ` (uncapped ${card.uncappedProbDir.toFixed(1)}%)` : ""} — NO TRADE forced.`
                           : eff?.reasons.join(" · ")}
                       </p>
                     </div>
@@ -2042,21 +2063,21 @@ export function App() {
                     <div className={`font-engraved text-7xl font-black tracking-wide ${card.direction === "UP" ? "glow-gold" : "glow-red"}`} style={{ color: dirColor }}>
                       {card.direction === "UP" ? "▲ UP" : card.direction === "DOWN" ? "▼ DOWN" : "—"}
                     </div>
-                    <div className="text-4xl font-bold mt-2">{(card.probDir ?? 0).toFixed(1)}<span className="text-xl text-[var(--dim)]">%</span></div>
+                    <div className="text-4xl font-bold mt-2">{card.probDir == null ? "—" : <>{card.probDir.toFixed(1)}<span className="text-xl text-[var(--dim)]">%</span></>}</div>
                     <p className="text-xs text-[var(--dim)] mt-1">
-                      UP {(card.probUp ?? (card.direction === "UP" ? card.probDir ?? 0 : 100 - (card.probDir ?? 0))).toFixed(1)}% · DOWN {(100 - (card.probUp ?? (card.direction === "UP" ? card.probDir ?? 0 : 100 - (card.probDir ?? 0)))).toFixed(1)}% · flip risk {(card.flipRisk ?? 0).toFixed(1)}%
-                      {card.quiet && <> · capped at 58.0{card.uncappedProbDir != null ? ` (uncapped ${card.uncappedProbDir.toFixed(1)})` : ""}</>}
+                      UP {pct1(card.probUp)} · DOWN {card.probUp == null ? "—" : `${(100 - card.probUp).toFixed(1)}%`} · {complementLabel} {pct1(card.flipRisk)}
+                      {card.quiet && <> · capped {card.locked ? "at lock" : `at ${card.quietCap != null ? card.quietCap.toFixed(1) : "server cap"}`}{card.uncappedProbDir != null ? ` (uncapped ${card.uncappedProbDir.toFixed(1)})` : ""}</>}
                     </p>
                     {card.locked ? (
                       <p className="text-xs mt-3 text-[var(--accent)]">
                         ⧗ LOCKED · Minute-5 call locked: {card.direction === "UP" ? "▲" : "▼"} {card.direction} {card.probDir?.toFixed(1)}
-                        {card.brainVersion === "extreme-v2" ? " · EXTREME v2 · retired" : card.brainVersion === "kronos29" ? " · 29F" : " · v1 · 29F"}
+                        {` · ${brainVersionLabel(card.brainVersion)}`}
                         {recordedRow?.late ? ` (recorded late, min ${recordedRow.recordMinute?.toFixed(1)})` : ` (min ${recordedRow?.recordMinute?.toFixed(1)})`}
                         {card.trade ? " · $5 paper" : " · NO TRADE"}
                       </p>
                     ) : (
                       <p className="text-xs mt-3 text-[var(--dim)]">
-                        {elapsedMin < 5 ? `Live preview — official call locks at minute 5 (${(5 - elapsedMin).toFixed(1)}m)` : "Recording the minute-5 call…"}
+                        {stale ? "⚠ STALE / WAIT — last reading shown, not a live call" : elapsedMin < 5 ? `Live preview — official call locks at minute 5 (${(5 - elapsedMin).toFixed(1)}m)` : secsLeft <= 0 ? "Window closed — awaiting the next window" : "Recording the minute-5 call…"}
                       </p>
                     )}
                   </div>
@@ -2082,10 +2103,15 @@ export function App() {
                       <span className="font-engraved font-bold tracking-[0.25em]" style={{ color: "var(--accent)" }}>✕ NO TRADE</span>
                       <p className="text-xs text-[var(--dim)] mt-1">Locked minute-5 call recorded NO TRADE. The call and its confidence stay fixed even if the live price moves away.</p>
                     </div>
+                  ) : stale ? (
+                    <div className="mt-2 rounded border border-[var(--crimson)] px-4 py-3 text-center">
+                      <span className="font-engraved font-bold tracking-[0.25em]" style={{ color: "var(--down)" }}>⚠ STALE / WAIT — NO LIVE TRADE</span>
+                      <p className="text-xs text-[var(--dim)] mt-1">Data is stale or the poll failed. The last reading above is not a live trade decision.</p>
+                    </div>
                   ) : effDecision && (
                     <div className={`mt-2 rounded border px-4 py-3 text-center ${effDecision.trade ? "border-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
                       <span className="font-engraved font-bold tracking-[0.25em]" style={{ color: effDecision.trade ? "var(--up)" : "var(--accent)" }}>
-                        {effDecision.trade ? "✓ $5 PAPER TRADE" : "✕ NO TRADE"}
+                        {effDecision.trade ? "✓ $5 PAPER TRADE · SERVER DECISION" : "✕ NO TRADE"}
                       </span>
                       {effDecision.trade && effDecision.contracts != null && effDecision.fee != null && effDecision.cost != null && (
                         <p className="text-sm font-bold mt-1" style={{ color: "var(--up)" }}>
@@ -2101,14 +2127,14 @@ export function App() {
                 {/* CONFIDENCE */}
                 <Panel title="CONFIDENCE" right={<span className="text-xs text-[var(--dim)]">{card.locked ? "recorded row" : "exact 1-decimal"}</span>}>
                   <div className="py-2">
-                    <Gauge probDir={card.probDir ?? 0} flipRisk={card.flipRisk ?? 0} direction={card.direction ?? "UP"} />
+                    <Gauge probDir={card.probDir} flipRisk={card.flipRisk} direction={card.direction} />
                     <div className="grid grid-cols-2 gap-2 mt-3">
-                      <Tile label="UP" value={`${(card.probUp ?? (card.direction === "UP" ? card.probDir ?? 0 : 100 - (card.probDir ?? 0))).toFixed(1)}%`} color="var(--up)" />
-                      <Tile label="DOWN" value={`${(100 - (card.probUp ?? (card.direction === "UP" ? card.probDir ?? 0 : 100 - (card.probDir ?? 0)))).toFixed(1)}%`} color="var(--down)" />
+                      <Tile label="UP" value={pct1(card.probUp)} color="var(--up)" />
+                      <Tile label="DOWN" value={card.probUp == null ? "—" : `${(100 - card.probUp).toFixed(1)}%`} color="var(--down)" />
                     </div>
                     <p className="text-xs text-[var(--dim)] mt-3 text-center">
                       {card.quiet
-                        ? `Quiet Zone cap: gauge shows capped ${(card.probDir ?? 0).toFixed(1)} — uncapped brain read ${(card.uncappedProbDir ?? 0).toFixed(1)} is shadow-logged, never displayed as high confidence in chop.`
+                        ? `Quiet Zone cap${card.locked ? " (at lock)" : card.quietCap != null ? ` ${card.quietCap.toFixed(1)}` : ""}: gauge shows capped ${pct1(card.probDir)} — uncapped brain read ${pct1(card.uncappedProbDir)} is shadow-logged, never displayed as high confidence in chop.`
                         : "A ~50% lean is a coin flip. NO TRADE never means no call — it means the price wasn't worth $5."}
                       {card.locked ? " Values come from the recorded row." : ""}
                     </p>
@@ -2237,8 +2263,8 @@ export function App() {
 
             {/* RECORD + INITIAL CALL LIVE FEED */}
             <div className="grid gap-3 md:grid-cols-2 mt-3 items-start">
-              <Panel id="kronos-record" title="⧗ THE RECORD" right={<span className="text-xs text-[var(--dim)]">official settlement</span>}>
-                <p className="text-xs text-[var(--dim)] mt-1">Starts today · graded on official settlement (final-60s BRTI average, tie = UP)</p>
+              <Panel id="kronos-record" title="⧗ THE RECORD" right={<span className="text-xs text-[var(--dim)]">all-time · official settlement</span>}>
+                <p className="text-xs text-[var(--dim)] mt-1">All-time record · graded on official settlement (final-60s BRTI average, tie = UP)</p>
                 <div className="flex flex-wrap gap-x-6 gap-y-1 mt-3 text-base">
                   <span><strong style={{ color: "var(--up)" }}>{d.record.right}R</strong>–<strong style={{ color: "var(--down)" }}>{d.record.wrong}W</strong>
                     {d.record.right + d.record.wrong > 0 && <span className="text-[var(--dim)] text-sm"> ({((d.record.right / (d.record.right + d.record.wrong)) * 100).toFixed(1)}%)</span>}
@@ -2264,7 +2290,7 @@ export function App() {
                 )}
               </Panel>
 
-              <Panel title="INITIAL CALL · LIVE FEED" right={<span className="text-xs text-[var(--dim)]">{ledgerTotal} calls</span>}>
+              <Panel title="INITIAL CALL · LIVE FEED" right={<span className="text-xs text-[var(--dim)]">latest {Math.min(12, ledgerTotal)} of {ledgerTotal} calls</span>}>
                 {ledgerTotal === 0 ? (
                   <p className="text-sm text-[var(--dim)] py-4">No calls recorded yet. The first minute-5 call starts the record — nothing backfilled, nothing invented.</p>
                 ) : (
@@ -2292,7 +2318,9 @@ export function App() {
               <Panel id="kronos-brain" title="THE 29 FACTORS" className="mt-3"
                 right={<span className="text-xs text-[var(--dim)]">{brain.availableCount} live now</span>}>
                 <p className="text-xs text-[var(--dim)] leading-snug mt-1">
-                  All 29 factors form the brain — the call comes from these alone. {brain.availableCount} live now;
+                  All 29 factors form the brain — the call comes from these alone. Kronos is not market-blind:
+                  factor 16 (Prediction-market gap) reads the Kalshi market price, so brain-vs-market comparisons
+                  are not independent. {brain.availableCount} live now;
                   unavailable factors carry weight 0.0%, are labeled, and are never invented —
                   weights renormalize transparently over the live factors. Score + = UP pressure, − = DOWN.
                 </p>
@@ -2311,9 +2339,9 @@ export function App() {
             )}
 
             <footer id="kronos-more" style={{ scrollMarginTop: 16 }} className="mt-6 text-xs text-[var(--dim)] leading-relaxed border-t border-[var(--border)] pt-3">
-              <p>⧗ Paper only — no orders, no keys, public feeds only (Kalshi, Coinbase, Kraken, Bitstamp, Gemini, OKX incl. liquidation orders, Deribit, mempool.space, DeFiLlama, GDELT, CoinDesk/Cointelegraph RSS). Factors 8/11/22/24 are labeled proxies — snapshot-diff book depth (not a true cancel feed), OKX-only liquidations, sampled whale txs + stablecoin supply, news tone/velocity (ETF flows not included, no keyless source). Spot is the constituent median, an approximation of BRTI; grading uses Kalshi's official settlement only.</p>
-              <p className="mt-1">Quiet Zone: your $ threshold (default $40, Kronos pick) replaces the near-target distance in the live read; canonical brain near target (≤5bp/≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min), or chop+low vol+low edge (&lt;4.0pts) → QUIET/WAIT, confidence capped at 58.0, NO TRADE forced, exact reasons labeled, uncapped vs capped shadow-logged and graded on official settlement. Record rules unchanged.</p>
-              <p className="mt-1">Brain: the original 29 factors alone — available factors weighted, unavailable weight 0, labeled, never invented, renormalized transparently. Flip Radar, Settlement Lens, Weather Ensemble (10,000 paths), Scalp Radar, Shadow12, and the τ<sub>eff</sub> lens are shadow/display weight 0 and never move the call, $5 book, or record; minute-5 radar readings are logged and Brier-graded. Earlier windows keep their recorded brain tag and graded history exactly as recorded — nothing rewritten or regraded.</p>
+              <p>⧗ Paper only — no orders, no keys, public feeds only (Kalshi, Coinbase, Kraken, Bitstamp, Gemini, OKX incl. liquidation orders, Deribit, mempool.space, DeFiLlama, GDELT, CoinDesk/Cointelegraph RSS). Factor 16 (Prediction-market gap) reads the Kalshi market price — Kronos is not market-blind, and brain-vs-market Brier is not an independent comparison. Factors 8/11/22/24 are labeled proxies — snapshot-diff book depth (not a true cancel feed), OKX-only liquidations, sampled whale txs + stablecoin supply, news tone/velocity (ETF flows not included, no keyless source). Spot is the constituent median, an approximation of BRTI; grading uses Kalshi's official settlement only.</p>
+              <p className="mt-1">Quiet Zone: your $ threshold (default $40, Kronos pick) replaces the near-target distance in the live read; canonical brain near target (≤5bp/≤0.35σ) with chop (HMM ≥45%) and/or low vol (σ1m &lt;0.035%/min), or chop+low vol+low edge (&lt;4.0pts) → QUIET/WAIT, confidence capped at the server Quiet cap{brain ? ` (currently ${brain.quiet.cap.toFixed(1)})` : ""}, NO TRADE forced, exact reasons labeled, uncapped vs capped shadow-logged and graded on official settlement. Record rules unchanged.</p>
+              <p className="mt-1">Brain: the original 29 factors alone (including factor 16's Kalshi market-price input) — available factors weighted, unavailable weight 0, labeled, never invented, renormalized transparently. Flip Radar, Settlement Lens, Weather Ensemble (10,000 paths), Scalp Radar, Shadow12, and the τ<sub>eff</sub> lens are shadow/display weight 0 and never move the call, $5 book, or record; minute-5 radar readings are logged and Brier-graded. Earlier windows keep their recorded brain tag and graded history exactly as recorded — nothing rewritten or regraded.</p>
               <p className="mt-1">A ~50% lean is a coin flip. NO TRADE never means no call — it means the price wasn't worth $5.</p>
             </footer>
           </>
