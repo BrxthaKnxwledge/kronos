@@ -1,1 +1,1 @@
-Kronos static GitHub Pages preview. Paper only. Local record only; locks/grading only while page open. No push/Discord alerts. Separate from Space Kronos.
+Kronos static GitHub Pages preview. Paper only. Local record only; locks/grading only while page open. Discord minute-5 alerts optional while page open; no push. Separate from Space Kronos.
