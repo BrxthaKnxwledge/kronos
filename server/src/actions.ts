@@ -1525,21 +1525,25 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain): Promise<stri
   const dec = paperDecision(brain.probDir, askDir, brain.quiet);
   const lockedAt = new Date();
   const pointInTime = buildFactorInputReceipt(brain.inputProbes, lockedAt.getTime());
+  // A factor input after the lock time is look-ahead data. Block the new
+  // paper trade: the call is still recorded, but trade stays 0 with no paper
+  // terms. Old rows are untouched.
+  const inputAfterLock = !pointInTime.ok;
   // Paper fill check against the ask ladder. Missing book data keeps the
   // quoted-ask fill and labels it UNKNOWN; a thin book is NO TRADE; a partial
   // fill keeps only affordable contracts and stores the real entry cost as
   // stake. Old rows are untouched (columns stay null).
-  let trade = dec.trade;
-  let stake = dec.stake;
-  let contracts = dec.contracts;
-  let fee = dec.fee;
-  let cost = dec.cost;
+  let trade = dec.trade && !inputAfterLock;
+  let stake = inputAfterLock ? 0 : dec.stake;
+  let contracts = inputAfterLock ? null : dec.contracts;
+  let fee = inputAfterLock ? null : dec.fee;
+  let cost = inputAfterLock ? null : dec.cost;
   let entryAsk = askDir;
   let edge = dec.edge;
   let fillStatus: string | null = null;
   let fillAskDepth: number | null = null;
   let fillPlannedContracts: number | null = null;
-  if (dec.trade && askDir != null) {
+  if (!inputAfterLock && dec.trade && askDir != null) {
     const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
     const plan = planPaperFill(askDir, levels);
     fillStatus = plan.status;
@@ -2748,23 +2752,49 @@ export async function dispatchWindowAlerts(
   const pending: PendingAlert[] = [];
 
   if (justRecorded && wants("minute5") && !loggedKinds.has("call_lock")) {
-    const askRaw = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
-    const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
-    const dec = paperDecision(brain.probDir, askDir, brain.quiet);
-    const side = brain.direction === "UP" ? "▲ UP" : "▼ DOWN";
-    let outcome = brain.quiet.active ? "QUIET/WAIT — NO TRADE" : "NO TRADE";
-    if (!brain.quiet.active && dec.trade && askDir != null) {
-      const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
-      const plan = planPaperFill(askDir, levels);
-      outcome = !plan.trade ? "NO TRADE (thin book)"
-        : plan.status === "PARTIAL" ? `partial $${plan.stake.toFixed(2)} paper fill at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`
-          : `$5 paper trade at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`;
+    // Read the recorded row so the alert matches what was locked: the fill
+    // status, paper terms, quiet state, and point-in-time block come from the
+    // stored row, not a fresh decision.
+    const row = (await db.select().from(schema.windows)
+      .where(eq(schema.windows.ticker, ticker)).limit(1))[0];
+    const side = (row?.direction ?? brain.direction) === "UP" ? "▲ UP" : "▼ DOWN";
+    const probDir = row?.probDir ?? brain.probDir;
+    let outcome: string;
+    if (row) {
+      const pit = pointInTimeSummaryOf(row.factorInputsJson);
+      const quiet = row.quiet == null ? brain.quiet.active : row.quiet === 1;
+      if (row.trade === 1 && row.askDir != null) {
+        const askPct = (row.askDir * 100).toFixed(1);
+        outcome = row.fillStatus === "PARTIAL"
+          ? `partial $${row.stake.toFixed(2)} paper fill at ${askPct}¢`
+          : `$5 paper trade at ${askPct}¢`;
+      } else if (pit && !pit.ok) {
+        outcome = "NO TRADE (input after lock)";
+      } else if (row.fillStatus === "THIN") {
+        outcome = "NO TRADE (thin book)";
+      } else if (quiet) {
+        outcome = "QUIET/WAIT — NO TRADE";
+      } else {
+        outcome = "NO TRADE";
+      }
+    } else {
+      const askRaw = brain.direction === "UP" ? Number(m.yes_ask_dollars) : Number(m.no_ask_dollars);
+      const askDir = isFinite(askRaw) && askRaw > 0 ? askRaw : null;
+      const dec = paperDecision(brain.probDir, askDir, brain.quiet);
+      outcome = brain.quiet.active ? "QUIET/WAIT — NO TRADE" : "NO TRADE";
+      if (!brain.quiet.active && dec.trade && askDir != null) {
+        const levels = snap.askLevels ? snap.askLevels[brain.direction] : null;
+        const plan = planPaperFill(askDir, levels);
+        outcome = !plan.trade ? "NO TRADE (thin book)"
+          : plan.status === "PARTIAL" ? `partial $${plan.stake.toFixed(2)} paper fill at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`
+            : `$5 paper trade at ${((plan.ask ?? askDir) * 100).toFixed(1)}¢`;
+      }
     }
     pending.push({
       kind: "call_lock", logKey: `${ticker}:call_lock`, pref: "minute5",
       payload: {
         title: "Kronos · Minute-5 call locked",
-        body: `${side} ${brain.probDir.toFixed(1)}% · ${outcome}`,
+        body: `${side} ${probDir.toFixed(1)}% · ${outcome}`,
       },
     });
   }

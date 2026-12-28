@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createDecipheriv, createECDH, createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -99,60 +100,125 @@ describe("point-in-time input receipt", () => {
   });
 });
 
+function pitCandles(now: number): number[][] {
+  return Array.from({ length: 30 }, (_, i) => {
+    const t = Math.floor((now - (30 - i) * 60_000) / 1000);
+    const close = 49995 + i * 0.9;
+    return [t, close - 3, close + 3, close - 1, close, 10];
+  });
+}
+
+function pitMarket(ticker: string, floorStrike: number, now: number) {
+  const openTime = new Date(now - 5.5 * 60_000);
+  const closeTime = new Date(openTime.getTime() + 15 * 60_000);
+  return {
+    ticker,
+    open_time: openTime.toISOString(),
+    close_time: closeTime.toISOString(),
+    floor_strike: floorStrike,
+    yes_ask_dollars: "0.55",
+    no_ask_dollars: "0.45",
+    yes_bid_dollars: "0.54",
+    no_bid_dollars: "0.46",
+    status: "active",
+  };
+}
+
+type PushCapture = { endpoint: string; bodies: Buffer[] };
+
+function makePushKeys() {
+  const ua = createECDH("prime256v1");
+  ua.generateKeys();
+  const authSecret = randomBytes(16);
+  return {
+    ua, authSecret,
+    p256dh: ua.getPublicKey().toString("base64url"),
+    auth: authSecret.toString("base64url"),
+  };
+}
+
+function decryptPush(body: Buffer, keys: ReturnType<typeof makePushKeys>): Record<string, unknown> {
+  const salt = body.subarray(0, 16);
+  const asPublic = body.subarray(21, 86);
+  const encrypted = body.subarray(86);
+  const ecdh = createECDH("prime256v1");
+  ecdh.setPrivateKey(keys.ua.getPrivateKey());
+  const shared = ecdh.computeSecret(asPublic);
+  const prkKey = createHmac("sha256", keys.authSecret).update(shared).digest();
+  const ikm = createHmac("sha256", prkKey)
+    .update(Buffer.from("WebPush: info\0", "utf8"))
+    .update(keys.ua.getPublicKey())
+    .update(asPublic)
+    .update(Buffer.from([1]))
+    .digest()
+    .subarray(0, 32);
+  const prk = createHmac("sha256", salt).update(ikm).digest();
+  const cek = createHmac("sha256", prk)
+    .update(Buffer.from("Content-Encoding: aes128gcm\0", "utf8"))
+    .update(Buffer.from([1]))
+    .digest()
+    .subarray(0, 16);
+  const nonce = createHmac("sha256", prk)
+    .update(Buffer.from("Content-Encoding: nonce\0", "utf8"))
+    .update(Buffer.from([1]))
+    .digest()
+    .subarray(0, 12);
+  const tag = encrypted.subarray(encrypted.length - 16);
+  const ciphertext = encrypted.subarray(0, encrypted.length - 16);
+  const decipher = createDecipheriv("aes-128-gcm", cek, nonce);
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return JSON.parse(plain.subarray(0, plain.length - 1).toString("utf8")) as Record<string, unknown>;
+}
+
+function mockPitFetch(
+  market: Record<string, unknown>, candles: number[][], coinbaseTime: string, push?: PushCapture,
+): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (push && url === push.endpoint) {
+      push.bodies.push(Buffer.from(init?.body as Uint8Array));
+      return new Response(null, { status: 201 });
+    }
+    if (url.includes("series_ticker=KXBTC15M&status=open")) return Response.json({ markets: [market] });
+    if (url.includes("series_ticker=KXBTC15M&status=settled")) return Response.json({ markets: [] });
+    if (url.includes("/products/BTC-USD/ticker")) {
+      return Response.json({ price: "50020.0", time: coinbaseTime });
+    }
+    if (url.includes("api.kraken.com/0/public/Ticker")) {
+      return Response.json({ result: { XXBTZUSD: { c: ["50021.0"] } } });
+    }
+    if (url.includes("bitstamp.net/api/v2/ticker/btcusd")) {
+      return Response.json({ last: "50019.0", timestamp: String(Math.floor(Date.now() / 1000)) });
+    }
+    if (url.includes("api.gemini.com/v1/pubticker/btcusd")) return Response.json({ last: "50020.0" });
+    if (url.includes("/products/BTC-USD/candles")) return Response.json(candles);
+    if (url.includes("/products/ETH-USD/candles")) return Response.json([]);
+    if (url.includes("/products/BTC-USD/book")) {
+      return Response.json({
+        bids: [["50019.0", "2.0"], ["50000.0", "3.0"]],
+        asks: [["50021.0", "1.5"], ["50040.0", "2.0"]],
+      });
+    }
+    if (url.includes("/products/BTC-USD/trades")) return Response.json([]);
+    if (url.includes("/orderbook")) {
+      return Response.json({
+        orderbook_fp: { yes_dollars: [["0.55", "100"]], no_dollars: [["0.45", "100"]] },
+      });
+    }
+    return new Response("offline", { status: 503 });
+  }) as unknown as typeof fetch;
+}
+
 describe("point-in-time recording and audit", () => {
   test("recordMinute5 stores 29 factor timestamps and fingerprints, and history audits a future feed time", async () => {
     const db = await openTempDatabase();
     const originalFetch = globalThis.fetch;
     const now = Date.now();
-    const openTime = new Date(now - 5.5 * 60_000);
-    const closeTime = new Date(openTime.getTime() + 15 * 60_000);
     const futureAt = new Date(Date.now() + 2 * 60_000).toISOString();
-    const market = {
-      ticker: "KXBTC15M-PIT-00",
-      open_time: openTime.toISOString(),
-      close_time: closeTime.toISOString(),
-      floor_strike: 50000,
-      yes_ask_dollars: "0.55",
-      no_ask_dollars: "0.45",
-      yes_bid_dollars: "0.54",
-      no_bid_dollars: "0.46",
-      status: "active",
-    };
-    const candles = Array.from({ length: 30 }, (_, i) => {
-      const t = Math.floor((now - (30 - i) * 60_000) / 1000);
-      const close = 49995 + i * 0.9;
-      return [t, close - 3, close + 3, close - 1, close, 10];
-    });
-    globalThis.fetch = (async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.includes("series_ticker=KXBTC15M&status=open")) return Response.json({ markets: [market] });
-      if (url.includes("series_ticker=KXBTC15M&status=settled")) return Response.json({ markets: [] });
-      if (url.includes("/products/BTC-USD/ticker")) {
-        return Response.json({ price: "50020.0", time: futureAt });
-      }
-      if (url.includes("api.kraken.com/0/public/Ticker")) {
-        return Response.json({ result: { XXBTZUSD: { c: ["50021.0"] } } });
-      }
-      if (url.includes("bitstamp.net/api/v2/ticker/btcusd")) {
-        return Response.json({ last: "50019.0", timestamp: String(Math.floor(Date.now() / 1000)) });
-      }
-      if (url.includes("api.gemini.com/v1/pubticker/btcusd")) return Response.json({ last: "50020.0" });
-      if (url.includes("/products/BTC-USD/candles")) return Response.json(candles);
-      if (url.includes("/products/ETH-USD/candles")) return Response.json([]);
-      if (url.includes("/products/BTC-USD/book")) {
-        return Response.json({
-          bids: [["50019.0", "2.0"], ["50000.0", "3.0"]],
-          asks: [["50021.0", "1.5"], ["50040.0", "2.0"]],
-        });
-      }
-      if (url.includes("/products/BTC-USD/trades")) return Response.json([]);
-      if (url.includes("/orderbook")) {
-        return Response.json({
-          orderbook_fp: { yes_dollars: [["0.55", "100"]], no_dollars: [["0.45", "100"]] },
-        });
-      }
-      return new Response("offline", { status: 503 });
-    }) as unknown as typeof fetch;
+    const market = pitMarket("KXBTC15M-PIT-00", 50000, now);
+    const candles = pitCandles(now);
+    globalThis.fetch = mockPitFetch(market, candles, futureAt);
 
     try {
       const app = createApp({
@@ -199,6 +265,120 @@ describe("point-in-time recording and audit", () => {
     } finally {
       globalThis.fetch = originalFetch;
       await db.cleanup();
+    }
+  });
+
+  test("blocks a new paper trade when a factor input is after the lock time", async () => {
+    const originalFetch = globalThis.fetch;
+    const now = Date.now();
+    const candles = pitCandles(now);
+    // Floor strike far below spot: without the input check this call would
+    // pass the edge, confidence, and fill gates and record a $5 paper trade.
+    const run = async (ticker: string, coinbaseTime: string) => {
+      const db = await openTempDatabase();
+      globalThis.fetch = mockPitFetch(pitMarket(ticker, 48000, now), candles, coinbaseTime);
+      try {
+        const app = createApp({
+          db: db.db,
+          table: createActionTable(),
+          clientDist: db.dir,
+          logger: silentLogger,
+        });
+        const result = await callAction(app, "recordMinute5", { dispatchAlerts: false, intervalMs: 60_000 });
+        expect(result.note).toBe("recorded-minute-5");
+        const rows = await db.db.select().from((await import("../src/schema")).windows);
+        expect(rows.length).toBe(1);
+        return rows[0]!;
+      } finally {
+        await db.cleanup();
+      }
+    };
+    try {
+      const normal = await run("KXBTC15M-PIT-CTRL-00", new Date(now).toISOString());
+      expect(parsePointInTimeReceipt(normal.factorInputsJson)!.ok).toBe(true);
+      expect(normal.trade).toBe(1);
+      expect(normal.stake).toBe(5);
+      expect(normal.fillStatus).toBe("FILLED");
+
+      const blocked = await run("KXBTC15M-PIT-BLOCK-00", new Date(now + 2 * 60_000).toISOString());
+      const receipt = parsePointInTimeReceipt(blocked.factorInputsJson);
+      expect(receipt).not.toBeNull();
+      expect(receipt!.ok).toBe(false);
+      expect(receipt!.afterLock.length).toBeGreaterThan(0);
+      expect(blocked.trade).toBe(0);
+      expect(blocked.stake).toBe(0);
+      expect(blocked.contracts).toBeNull();
+      expect(blocked.fee).toBeNull();
+      expect(blocked.entryCost).toBeNull();
+      expect(blocked.fillStatus).toBeNull();
+      expect(blocked.lockedAt).toBeInstanceOf(Date);
+      expect(blocked.direction).toBe(normal.direction);
+      expect(blocked.probDir).toBe(normal.probDir);
+      expect(blocked.quiet).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("minute-5 call alert matches the recorded row when the input check blocks the trade", async () => {
+    const originalFetch = globalThis.fetch;
+    const now = Date.now();
+    const candles = pitCandles(now);
+    const endpoint = "https://web.push.apple.com/test/pit";
+    const run = async (ticker: string, coinbaseTime: string) => {
+      const db = await openTempDatabase();
+      const keys = makePushKeys();
+      const bodies: Buffer[] = [];
+      globalThis.fetch = mockPitFetch(
+        pitMarket(ticker, 48000, now), candles, coinbaseTime, { endpoint, bodies },
+      );
+      try {
+        const app = createApp({
+          db: db.db,
+          table: createActionTable(),
+          clientDist: db.dir,
+          logger: silentLogger,
+        });
+        const subscribed = await callAction(app, "subscribePush", {
+          endpoint, p256dh: keys.p256dh, auth: keys.auth,
+          openUrl: "https://kronos.example/", iconUrl: "https://kronos.example/icon.png",
+        });
+        expect(subscribed.ok).toBe(true);
+        const updated = await callAction(app, "updatePushPrefs", {
+          endpoint,
+          prefs: { minute5: true, flip: false, quiet: false, tradeSettled: false, feedHealth: false },
+        });
+        expect(updated.ok).toBe(true);
+        const result = await callAction(app, "recordMinute5", { dispatchAlerts: true, intervalMs: 60_000 });
+        expect(result.note).toBe("recorded-minute-5");
+        const rows = await db.db.select().from((await import("../src/schema")).windows);
+        expect(rows.length).toBe(1);
+        expect(bodies.length).toBe(1);
+        const payload = decryptPush(bodies[0]!, keys);
+        return { row: rows[0]!, payload };
+      } finally {
+        globalThis.fetch = originalFetch;
+        await db.cleanup();
+      }
+    };
+    const sideOf = (direction: string | null) => direction === "UP" ? "▲ UP" : "▼ DOWN";
+    try {
+      const normal = await run("KXBTC15M-PIT-ALERT-CTRL-00", new Date(now).toISOString());
+      expect(normal.row.trade).toBe(1);
+      expect(normal.payload.title).toBe("Kronos · Minute-5 call locked");
+      expect(normal.payload.body).toBe(
+        `${sideOf(normal.row.direction)} ${normal.row.probDir!.toFixed(1)}% · $5 paper trade at ${(normal.row.askDir! * 100).toFixed(1)}¢`,
+      );
+
+      const blocked = await run("KXBTC15M-PIT-ALERT-BLOCK-00", new Date(now + 2 * 60_000).toISOString());
+      expect(blocked.row.trade).toBe(0);
+      expect(blocked.payload.title).toBe("Kronos · Minute-5 call locked");
+      expect(blocked.payload.body).toBe(
+        `${sideOf(blocked.row.direction)} ${blocked.row.probDir!.toFixed(1)}% · NO TRADE (input after lock)`,
+      );
+      expect(String(blocked.payload.body)).not.toContain("$5 paper trade");
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });
