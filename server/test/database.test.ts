@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as schema from "../src/schema";
+import { MINUTE_5_FETCH_GRACE_MS } from "../src/audit";
 import {
   createActionTable, createApp, openDatabase,
   type AppHandler, type Logger, type OpenedDatabase,
@@ -68,7 +69,7 @@ describe("SQLite migrations", () => {
         "locked_at", "entry_cost", "quiet", "uncapped_prob_dir", "brain_version",
         "extreme_json", "settlement_result_raw", "settlement_value",
         "settlement_status", "settlement_ts", "fill_status", "fill_ask_depth", "fill_planned_contracts",
-        "factor_inputs_json", "fetch_ms", "lock_delay_ms",
+        "factor_inputs_json", "fetch_ms", "lock_delay_ms", "grace_ms",
       ]));
       expect(await columnNames("push_subscriptions")).toEqual(expect.arrayContaining([
         "minute5", "flip", "quiet", "trade_settled", "feed_health",
@@ -85,7 +86,7 @@ describe("SQLite migrations", () => {
       ]));
 
       const migrationsResult = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsResult.rows[0]?.n)).toBe(16);
+      expect(Number(migrationsResult.rows[0]?.n)).toBe(17);
 
       await opened.db.insert(schema.windows).values({
         ticker: "KXBTC15M-PERSIST-00",
@@ -100,7 +101,7 @@ describe("SQLite migrations", () => {
       const rows = await opened.db.select().from(schema.windows);
       expect(rows.map((r) => r.ticker)).toEqual(["KXBTC15M-PERSIST-00"]);
       const migrationsAgain = await opened.client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
-      expect(Number(migrationsAgain.rows[0]?.n)).toBe(16);
+      expect(Number(migrationsAgain.rows[0]?.n)).toBe(17);
     } finally {
       try { opened.client.close(); } catch { /* already closed */ }
       await rm(tempDir, { recursive: true, force: true });
@@ -229,6 +230,7 @@ describe("database-backed actions", () => {
       expect(first.rows[0].status).toBe("pending");
       expect(first.rows[0].fetchMs).toBeNull();
       expect(first.rows[0].lockDelayMs).toBeNull();
+      expect(first.rows[0].graceMs).toBeNull();
       expect(first.rows[1].pnl).toBe(-5);
       expect(first.summary).toEqual({
         total: 4, checked: 3, matched: 3, mismatches: 0, allMatch: true,
@@ -349,6 +351,7 @@ describe("database-backed actions", () => {
       expect(row.late).toBe(0);
       expect(row.fetchMs).toBe(0);
       expect(row.lockDelayMs).toBe(0);
+      expect(row.graceMs).toBe(MINUTE_5_FETCH_GRACE_MS);
       expect(row.factorInputsJson).not.toBeNull();
       const inputReceipt = JSON.parse(row.factorInputsJson!) as {
         ok: boolean; checked: number; afterLock: number[];
@@ -394,6 +397,7 @@ describe("database-backed actions", () => {
       expect(history.rows[0].recordMinute).toBe(row.recordMinute);
       expect(history.rows[0].fetchMs).toBe(0);
       expect(history.rows[0].lockDelayMs).toBe(0);
+      expect(history.rows[0].graceMs).toBe(MINUTE_5_FETCH_GRACE_MS);
     } finally {
       globalThis.fetch = originalFetch;
       setSystemTime();

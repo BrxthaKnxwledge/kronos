@@ -34,7 +34,7 @@ import * as schema from "./schema";
 import { computeRadar, type KalshiNear, type Radar } from "./radar";
 import { generateVapidKeys, sendWebPush, validPushEndpoint, type PushPayload, type VapidKeys } from "./push";
 import { paperCost, paperSize, planPaperFill, type AskLevel } from "./paper";
-import { MINUTE_5_LOCK_OFFSET_MS, minute5InputCutoffMs, summarizeAudit } from "./audit";
+import { MINUTE_5_FETCH_GRACE_MS, MINUTE_5_LOCK_OFFSET_MS, minute5InputCutoffMs, summarizeAudit } from "./audit";
 import { buildEvidence } from "./evidence";
 import {
   buildFactorInputReceipt, factorInputsOf, pointInTimeSummaryOf,
@@ -1528,8 +1528,10 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: numb
   // duration passed in by the caller. These let production check the grace.
   const lockDelayMs = Math.max(0, lockedAt.getTime() - (openMs + MINUTE_5_LOCK_OFFSET_MS));
   // Check inputs against the scheduled minute-5 lock time plus the fetch
-  // grace, not the later actual record time of a late lock.
-  const scheduledLockAtMs = minute5InputCutoffMs(openMs);
+  // grace, not the later actual record time of a late lock. Store the grace
+  // used for this row so later grace changes do not re-audit old rows.
+  const graceMs = MINUTE_5_FETCH_GRACE_MS;
+  const scheduledLockAtMs = minute5InputCutoffMs(openMs, graceMs);
   const pointInTime = buildFactorInputReceipt(brain.inputProbes, lockedAt.getTime(), scheduledLockAtMs);
   // A factor input after the minute-5 lock time is look-ahead data. Block the
   // new paper trade: the call is still recorded, but trade stays 0 with no
@@ -1594,6 +1596,7 @@ async function maybeRecord(ctx: Ctx, snap: Snapshot, brain: Brain, fetchMs: numb
     late: elapsedMin > 6.5 ? 1 : 0,
     fetchMs,
     lockDelayMs,
+    graceMs,
     factorsJson: JSON.stringify(brain.factors),
     factorInputsJson: JSON.stringify(pointInTime),
     quiet: brain.quiet.active ? 1 : 0,
@@ -1975,7 +1978,7 @@ const windowSchema = z.object({
   lockedAt: z.string().nullable(), entryCost: z.number().nullable(), lockReceipt: lockReceiptSchema.nullable(),
   spot: z.number().nullable(), buyersPct: z.number().nullable(), sellersPct: z.number().nullable(),
   recordMinute: z.number().nullable(), late: z.boolean(),
-  fetchMs: z.number().nullable(), lockDelayMs: z.number().nullable(),
+  fetchMs: z.number().nullable(), lockDelayMs: z.number().nullable(), graceMs: z.number().nullable(),
   result: z.string().nullable(), expirationValue: z.number().nullable(),
   gradedAt: z.string().nullable(),
   settlementResultRaw: z.string().nullable(), settlementValue: z.number().nullable(),
@@ -2017,7 +2020,7 @@ function ledgerRowOf(
     spot: r.spot,
     buyersPct: r.buyersPct, sellersPct: r.sellersPct,
     recordMinute: r.recordMinute, late: r.late === 1,
-    fetchMs: r.fetchMs ?? null, lockDelayMs: r.lockDelayMs ?? null,
+    fetchMs: r.fetchMs ?? null, lockDelayMs: r.lockDelayMs ?? null, graceMs: r.graceMs ?? null,
     result: r.result, expirationValue: r.expirationValue,
     gradedAt: r.gradedAt ? r.gradedAt.toISOString() : null,
     settlementResultRaw: r.settlementResultRaw ?? null,

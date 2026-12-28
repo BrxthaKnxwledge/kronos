@@ -171,6 +171,39 @@ describe("audit rows", () => {
     }]);
   });
 
+  test("uses each row's stored grace so later grace changes do not re-audit old rows", () => {
+    const lockedAt = "2026-12-28T00:05:20.000Z";
+    const receipt = {
+      version: 1, lockedAt, ok: true, checked: 29, afterLock: [],
+      latestTimestamp: "2026-12-28T00:05:10.000Z",
+    };
+    const factorAt = (timestamp: string) => [{ rank: 2, timestamp, fingerprint: "abc" }];
+    // Stored grace 5s: an input 10s after minute 5 is after this row's cutoff.
+    const narrow = auditRow(baseRow({
+      lockedAt, graceMs: 5_000, pointInTime: receipt,
+      factorInputs: factorAt("2026-12-28T00:05:10.000Z"),
+    }));
+    expect(narrow.inputOk).toBe(false);
+    expect(narrow.inputFailures).toContain("Factor input is after the lock time (rank 2)");
+
+    // Stored grace 30s: an input 25s after minute 5 passes for this row, even
+    // though the current default grace is 20s.
+    const wideReceipt = { ...receipt, latestTimestamp: "2026-12-28T00:05:25.000Z" };
+    const wide = auditRow(baseRow({
+      lockedAt, graceMs: 30_000, pointInTime: wideReceipt,
+      factorInputs: factorAt("2026-12-28T00:05:25.000Z"),
+    }));
+    expect(wide.inputOk).toBe(true);
+
+    // Legacy rows without a stored grace keep the original fixed 20s grace.
+    const legacy = auditRow(baseRow({
+      lockedAt, pointInTime: wideReceipt,
+      factorInputs: factorAt("2026-12-28T00:05:25.000Z"),
+    }));
+    expect(legacy.inputOk).toBe(false);
+    expect(legacy.inputFailures).toContain("Factor input is after the lock time (rank 2)");
+  });
+
   test("flags settlement proof, result, and P&L mismatches", () => {
     const wrongPnl = auditRow(baseRow({ pnl: 2 }));
     expect(wrongPnl.settlementOk).toBe(false);

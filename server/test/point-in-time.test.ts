@@ -7,7 +7,7 @@ import {
   buildFactorInputReceipt, canonicalJson, factorInputsOf, fingerprintInput,
   parsePointInTimeReceipt, pointInTimeSummaryOf,
 } from "../src/point-in-time";
-import { minute5InputCutoffMs } from "../src/audit";
+import { MINUTE_5_FETCH_GRACE_MS, minute5InputCutoffMs } from "../src/audit";
 import {
   createActionTable, createApp, openDatabase,
   type AppHandler, type Logger, type OpenedDatabase,
@@ -487,19 +487,71 @@ describe("point-in-time recording and audit", () => {
       const row = rows[0]!;
       expect(row.fetchMs).toBe(fetchDelayMs);
       expect(row.lockDelayMs).toBe(fetchDelayMs);
+      expect(row.graceMs).toBe(MINUTE_5_FETCH_GRACE_MS);
       expect(row.lockedAt!.getTime()).toBe(scheduledMs + fetchDelayMs);
 
       const history = await callAction(app, "getHistory", { limit: 10 });
       expect(history.rows[0].fetchMs).toBe(fetchDelayMs);
       expect(history.rows[0].lockDelayMs).toBe(fetchDelayMs);
+      expect(history.rows[0].graceMs).toBe(MINUTE_5_FETCH_GRACE_MS);
 
       const state = await callAction(app, "getState", {});
       const ledgerRow = state.ledger.find((r: { ticker: string }) => r.ticker === market.ticker);
       expect(ledgerRow.fetchMs).toBe(fetchDelayMs);
       expect(ledgerRow.lockDelayMs).toBe(fetchDelayMs);
+      expect(ledgerRow.graceMs).toBe(MINUTE_5_FETCH_GRACE_MS);
     } finally {
       globalThis.fetch = originalFetch;
       setSystemTime();
+      await db.cleanup();
+    }
+  });
+
+  test("history uses each row's stored grace for the input audit", async () => {
+    const db = await openTempDatabase();
+    try {
+      const openMs = Date.parse("2026-12-28T04:00:00.000Z");
+      const lockedMs = openMs + 5 * 60_000 + 25_000;
+      const lockedAt = new Date(lockedMs);
+      const receipt = buildFactorInputReceipt(
+        [{ rank: 2, at: lockedMs, data: { spots: [48000, 48001] } }],
+        lockedMs,
+        minute5InputCutoffMs(openMs, 30_000),
+      );
+      expect(receipt.ok).toBe(true);
+      const base = {
+        openTime: new Date(openMs), closeTime: new Date(openMs + 15 * 60_000),
+        floorStrike: 48000, status: "pending" as const, direction: "UP" as const,
+        probUp: 60, probDir: 60, flipRisk: 40, askDir: 0.55, edge: 0.05,
+        trade: 0, stake: 0, spot: 50000, brainVersion: "kronos29", quiet: 0,
+        uncappedProbDir: 60, recordedAt: lockedAt, lockedAt, recordMinute: 5.4, late: 0,
+        fetchMs: 25_000, lockDelayMs: 25_000,
+        factorsJson: "[]", factorInputsJson: JSON.stringify(receipt),
+      };
+      const { windows } = await import("../src/schema");
+      await db.db.insert(windows).values([
+        { ...base, ticker: "KXBTC15M-PIT-GRACE-WIDE", graceMs: 30_000 },
+        { ...base, ticker: "KXBTC15M-PIT-GRACE-NARROW", graceMs: 20_000 },
+      ]);
+      const app = createApp({
+        db: db.db,
+        table: createActionTable(),
+        clientDist: db.dir,
+        logger: silentLogger,
+      });
+      const history = await callAction(app, "getHistory", { limit: 10 });
+      const wide = history.rows.find((r: { ticker: string }) => r.ticker === "KXBTC15M-PIT-GRACE-WIDE");
+      const narrow = history.rows.find((r: { ticker: string }) => r.ticker === "KXBTC15M-PIT-GRACE-NARROW");
+      expect(wide.graceMs).toBe(30_000);
+      expect(narrow.graceMs).toBe(20_000);
+      expect(wide.pointInTime.ok).toBe(true);
+      expect(narrow.pointInTime.ok).toBe(true);
+      expect(history.summary.inputMismatches).toBe(1);
+      expect(history.summary.failed).toContainEqual({
+        ticker: "KXBTC15M-PIT-GRACE-NARROW", group: "inputs",
+        message: "Factor input is after the lock time (rank 2)",
+      });
+    } finally {
       await db.cleanup();
     }
   });

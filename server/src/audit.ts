@@ -60,6 +60,7 @@ export type AuditFactorInput = {
 export type AuditRowInput = {
   ticker: string;
   openTime?: string | null;
+  graceMs?: number | null;
   status: string;
   direction: string | null;
   probUp?: number | null;
@@ -120,9 +121,20 @@ export const MINUTE_5_LOCK_OFFSET_MS = 5 * 60_000;
 // parallel feed timeouts can take about 20 seconds in the worst case) without
 // weakening the look-ahead check. Inputs after the cutoff are after lock.
 export const MINUTE_5_FETCH_GRACE_MS = 20_000;
+// Rows recorded before grace_ms was stored keep this fixed 20-second grace.
+// It is separate from the current constant so a later grace change cannot
+// relabel or re-audit those rows.
+export const LEGACY_MINUTE_5_FETCH_GRACE_MS = 20_000;
 
-export function minute5InputCutoffMs(openMs: number): number {
-  return openMs + MINUTE_5_LOCK_OFFSET_MS + MINUTE_5_FETCH_GRACE_MS;
+export function rowGraceMs(r: { graceMs?: number | null }): number {
+  const stored = r.graceMs;
+  return typeof stored === "number" && Number.isFinite(stored) && stored >= 0
+    ? stored
+    : LEGACY_MINUTE_5_FETCH_GRACE_MS;
+}
+
+export function minute5InputCutoffMs(openMs: number, graceMs: number = MINUTE_5_FETCH_GRACE_MS): number {
+  return openMs + MINUTE_5_LOCK_OFFSET_MS + graceMs;
 }
 
 const roundCents = (n: number) => Math.round(n * 100);
@@ -220,10 +232,11 @@ function inputFailuresOf(r: AuditRowInput): string[] {
   const receipt = r.pointInTime ?? null;
   if (!receipt) return [];
   const f: string[] = [];
-  // New rows are checked against the scheduled minute-5 lock time plus the
-  // fetch grace, not the later actual record time. Rows without an open time
-  // keep the old cutoff.
-  const scheduledMs = r.openTime ? minute5InputCutoffMs(Date.parse(r.openTime)) : NaN;
+  // Check against the scheduled minute-5 lock time plus the grace stored on
+  // this row at lock time, not the later actual record time or a later grace
+  // constant. Legacy rows without a stored value keep the original 20s grace.
+  // Rows without an open time keep the old cutoff.
+  const scheduledMs = r.openTime ? minute5InputCutoffMs(Date.parse(r.openTime), rowGraceMs(r)) : NaN;
   const lockMs = Number.isFinite(scheduledMs) ? scheduledMs : (r.lockedAt ? Date.parse(r.lockedAt) : NaN);
   const isAfter = (timestamp: string | null | undefined): boolean => {
     if (!timestamp) return false;

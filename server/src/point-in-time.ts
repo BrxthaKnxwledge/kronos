@@ -2,8 +2,8 @@
 // timestamp of the newest input it used and a SHA-256 fingerprint of the
 // canonical input values at the lock. The receipt check rejects any factor
 // input timestamp later than the scheduled minute-5 lock time (open time +
-// 5 minutes, plus the small fetch grace), not the later actual record time on
-// a late lock.
+// 5 minutes, plus the fetch grace stored on the row at lock time), not the
+// later actual record time on a late lock.
 import { createHash } from "node:crypto";
 
 export type FactorInputProbe = {

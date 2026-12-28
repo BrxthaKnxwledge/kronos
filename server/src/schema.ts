@@ -33,6 +33,9 @@ export const windows = sqliteTable("windows", {
   // time (open_time + 5 minutes). Null on old and missed rows; never backfilled.
   fetchMs: integer("fetch_ms"),
   lockDelayMs: integer("lock_delay_ms"),
+  // Lock grace (migration 0017): the fetch grace used by this row's input
+  // check at lock time. Null on old and missed rows; never backfilled.
+  graceMs: integer("grace_ms"),
   factorsJson: text("factors_json"),
   // Point-in-time input receipt (migration 0015): per-factor newest input
   // timestamp and SHA-256 input fingerprint captured at the minute-5 lock.
